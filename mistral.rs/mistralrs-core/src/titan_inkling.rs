@@ -11,6 +11,13 @@ const ATTN_TARGET_BLOCKS: usize = 512;
 const ATTN_MIN_KEYS: usize = 64;
 /// Chunks of at least this many queries use the tiled prefill kernel (`INKLING_FA=0`: never).
 const FA_MIN_T: usize = 16;
+/// Query heads per KV head of the multi-row decode kernel (`ink_attn_rows_g3`, cuda-oxide).
+const ROWS_G: usize = 3;
+/// Query rows per block of `ink_attn_rows_g3`.
+const ROWS_PER_BLOCK: usize = 4;
+/// oxide-kernels/ink-attn-rows (gated bit-identical to `ink_attn_split` row by row); see its export_ptx.sh.
+#[cfg(feature = "cuda")]
+const ROWS_PTX: &str = include_str!("ink_attn_rows_oxide.ptx");
 
 #[cfg(feature = "cuda")]
 const SRC: &str = r#"
@@ -767,18 +774,30 @@ mod imp {
         let (out, out_p) = alloc(&dev, t * h * d)?;
         let (ti, hi, hkvi, li, exti) = (t as i32, h as i32, hkv as i32, l as i32, ext as i32);
         let (st, fk, sw, nsw) = (start as i32, first_key as i32, i32::from(swa.is_some()), swa.unwrap_or(0) as i32);
+        // verification rows: K/V read once per 4 rows, each row split and summed exactly as its one-row decode step
+        let rows = t > 1 && g == ROWS_G && mistralrs_quant::titan_cfg::flag("INKLING_ATTN_ROWS", true);
         // enough (kv head, query, split) blocks to fill the GPU, each split at least ATTN_MIN_KEYS keys
-        let splits = (ATTN_TARGET_BLOCKS / (hkv * t).max(1)).clamp(1, l.div_ceil(ATTN_MIN_KEYS).max(1));
+        let per_query = if rows { 1 } else { t };
+        let splits = (ATTN_TARGET_BLOCKS / (hkv * per_query).max(1)).clamp(1, l.div_ceil(ATTN_MIN_KEYS).max(1));
         let si = splits as i32;
         let (part, part_p) = alloc(&dev, t * h * splits * 130)?;
-        let f = dev.get_or_load_custom_func("ink_attn_split", "titan_inkling", ptx()?)?;
-        let mut b = f.builder();
-        b.arg(&q_p).arg(&k_p).arg(&v_p).arg(&kh).arg(&kj).arg(&vh).arg(&vj).arg(&t_p).arg(&part_p);
-        b.arg(&ti).arg(&hi).arg(&hkvi).arg(&li).arg(&exti).arg(&st).arg(&fk).arg(&sw).arg(&nsw).arg(&scale).arg(&si).arg(&fp8i);
-        unsafe {
-            b.launch(LaunchConfig { grid_dim: (hkv as u32, t as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+        if rows {
+            let f = dev.get_or_load_custom_func("ink_attn_rows_g3", "titan_inkling_rows", ROWS_PTX)?;
+            let mut b = f.builder();
+            b.arg(&q_p).arg(&k_p).arg(&v_p).arg(&kh).arg(&kj).arg(&vh).arg(&vj).arg(&t_p).arg(&part_p);
+            b.arg(&ti).arg(&hi).arg(&hkvi).arg(&li).arg(&exti).arg(&st).arg(&fk).arg(&sw).arg(&nsw).arg(&scale).arg(&si).arg(&fp8i);
+            let groups = t.div_ceil(ROWS_PER_BLOCK) as u32;
+            unsafe { b.launch(LaunchConfig { grid_dim: (hkv as u32, splits as u32, groups), block_dim: (128, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+        } else {
+            let f = dev.get_or_load_custom_func("ink_attn_split", "titan_inkling", ptx()?)?;
+            let mut b = f.builder();
+            b.arg(&q_p).arg(&k_p).arg(&v_p).arg(&kh).arg(&kj).arg(&vh).arg(&vj).arg(&t_p).arg(&part_p);
+            b.arg(&ti).arg(&hi).arg(&hkvi).arg(&li).arg(&exti).arg(&st).arg(&fk).arg(&sw).arg(&nsw).arg(&scale).arg(&si).arg(&fp8i);
+            unsafe {
+                b.launch(LaunchConfig { grid_dim: (hkv as u32, t as u32, splits as u32), block_dim: (128, 1, 1), shared_mem_bytes: 0 })
+            }
+            .w()?;
         }
-        .w()?;
         let f = dev.get_or_load_custom_func("ink_attn_combine", "titan_inkling", ptx()?)?;
         let mut b = f.builder();
         b.arg(&part_p).arg(&out_p).arg(&hi).arg(&si);

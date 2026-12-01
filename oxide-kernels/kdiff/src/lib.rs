@@ -144,6 +144,38 @@ impl Harness {
         d
     }
 
+    /// Launch `name` in one module on a private copy of `buffers` and return buffer `out` afterwards.
+    pub fn launch_out(&self, module_is_oxide: bool, name: &str, grid: (u32, u32, u32), block: (u32, u32, u32), args: &[Arg], buffers: &[Vec<u8>], out: usize) -> Vec<u8> {
+        let bufs: Vec<DeviceBuffer<u8>> = buffers
+            .iter()
+            .map(|b| DeviceBuffer::from_host(&self.stream, if b.is_empty() { &[0u8][..] } else { b }).unwrap())
+            .collect();
+        let mut vals: Vec<[u8; 8]> = args
+            .iter()
+            .map(|a| match a {
+                Arg::Buf(i) => bufs[*i].cu_deviceptr().to_le_bytes(),
+                Arg::Null => 0u64.to_le_bytes(),
+                Arg::U64(v) => v.to_le_bytes(),
+                Arg::I64(v) => v.to_le_bytes(),
+                Arg::U32(v) => (*v as u64).to_le_bytes(),
+                Arg::I32(v) => (*v as u32 as u64).to_le_bytes(),
+                Arg::F32(v) => (v.to_bits() as u64).to_le_bytes(),
+                Arg::F64(v) => v.to_bits().to_le_bytes(),
+                Arg::B16(v) => (*v as u64).to_le_bytes(),
+                Arg::B8(v) => (*v as u64).to_le_bytes(),
+            })
+            .collect();
+        let mut ptrs: Vec<*mut c_void> = vals.iter_mut().map(|v| v.as_mut_ptr() as *mut c_void).collect();
+        let m = if module_is_oxide { &self.oxide } else { &self.reference };
+        let f = m.load_function(name).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        unsafe {
+            cuda_core::simt::launch_kernel_on_stream(&f, grid, block, 0, &self.stream, &mut ptrs)
+                .unwrap_or_else(|e| panic!("launch {name}: {e:?}"));
+        }
+        self.stream.synchronize().unwrap_or_else(|e| panic!("sync after {name}: {e:?}"));
+        bufs[out].to_host_vec(&self.stream).unwrap()
+    }
+
     pub fn has(&self, module_is_oxide: bool, name: &str) -> bool {
         let m = if module_is_oxide { &self.oxide } else { &self.reference };
         m.load_function(name).is_ok()

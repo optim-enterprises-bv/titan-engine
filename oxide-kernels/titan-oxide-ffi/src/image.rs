@@ -42,9 +42,10 @@ embed!(quant_a, "titan_oxide_ffi_ptx_quant_a", "mistralrs-quant-a/mistralrs_quan
 embed!(quant_b, "titan_oxide_ffi_ptx_quant_b", "mistralrs-quant-b/mistralrs_quant_b.ptx");
 embed!(quant_b_marlin, "titan_oxide_ffi_ptx_quant_b_marlin", "mistralrs-quant-b/marlin-kernels/marlin_kernels.ptx");
 embed!(quant_c, "titan_oxide_ffi_ptx_quant_c", "mistralrs-quant-c/mistralrs_quant_c.ptx");
+embed!(dflash, "titan_oxide_ffi_ptx_dflash", "dflash/dflash.ptx");
 
 /// Every embedded module (name, NUL-terminated PTX), for tools and the gate.
-pub fn all() -> [(&'static str, &'static [u8]); 8] {
+pub fn all() -> [(&'static str, &'static [u8]); 9] {
     [
         ("candle_moe", candle_moe()),
         ("core_cuda", core_cuda()),
@@ -54,11 +55,12 @@ pub fn all() -> [(&'static str, &'static [u8]); 8] {
         ("quant_b", quant_b()),
         ("quant_b_marlin", quant_b_marlin()),
         ("quant_c", quant_c()),
+        ("dflash", dflash()),
     ]
 }
 
 /// The PTX files embedded above, relative to the oxide-kernels directory (for build.rs).
-pub const FILES: [&str; 8] = [
+pub const FILES: [&str; 9] = [
     "candle-moe/candle_moe.ptx",
     "mistralrs-core-cuda/mistralrs_core_cuda.ptx",
     "mistralrs-paged-attn-a/mistralrs_paged_attn_a.ptx",
@@ -67,4 +69,5 @@ pub const FILES: [&str; 8] = [
     "mistralrs-quant-b/mistralrs_quant_b.ptx",
     "mistralrs-quant-b/marlin-kernels/marlin_kernels.ptx",
     "mistralrs-quant-c/mistralrs_quant_c.ptx",
+    "dflash/dflash.ptx",
 ];

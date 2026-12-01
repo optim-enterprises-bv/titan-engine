@@ -211,7 +211,8 @@ pub(crate) fn q1_0_workspace(ws: &'static OnceLock<Q1WsMap>, dev: &CudaDevice, b
         match g.get(&dev.id()).copied() {
             Some(s) => s,
             None => {
-                let slice = unsafe { dev.alloc::<u8>(bytes.max(1))? };
+                // long-lived: from titan's own pool, not between a prompt's temporaries
+                let slice = crate::gguf::titan_static_pool::alloc_zeros::<u8>(dev, bytes.max(1))?;
                 let s = Box::leak(Box::new(Mutex::new(Q1Workspace { slice, cap: bytes.max(1), tag: None, retired: Vec::new() })));
                 g.insert(dev.id(), s);
                 s
@@ -220,7 +221,7 @@ pub(crate) fn q1_0_workspace(ws: &'static OnceLock<Q1WsMap>, dev: &CudaDevice, b
     };
     let mut g = slot.lock().unwrap();
     if g.cap < bytes {
-        let old = std::mem::replace(&mut g.slice, unsafe { dev.alloc::<u8>(bytes)? });
+        let old = std::mem::replace(&mut g.slice, crate::gguf::titan_static_pool::alloc_zeros::<u8>(dev, bytes)?);
         g.retired.push(old);
         g.cap = bytes;
         g.tag = None;

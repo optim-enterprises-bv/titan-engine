@@ -857,6 +857,11 @@ fn mul_mat_via_q8_1(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Largest batch `indexed_moe_forward` runs through the warp-per-row kernels (`indexed_moe_forward_wr_*`).
+const INDEXED_MOE_WARP_ROWS_MAX_BATCH: usize = 16;
+/// Output rows per block of the warp-per-row kernels (one per warp of the 32 x 4 block).
+const INDEXED_MOE_WARP_ROWS_PER_BLOCK: u32 = 4;
+
 fn indexed_moe_forward_fused_q8_1_input(
     weight: &CudaView<u8>,
     w_shape: &crate::Shape, //[num_experts, n, k]
@@ -911,8 +916,19 @@ fn indexed_moe_forward_fused_q8_1_input(
         GgmlDType::NVFP4 => "indexed_moe_forward_nvfp4_q8_1",
         _ => crate::bail!("unsupported dtype for indexed_moe_forward {w_dtype:?}"),
     };
+    // decode and short verification batches: one warp per output row (the per-task kernel spends a block of 128
+    // threads on each row and idles most of them on short rows); a verification row then sums exactly like the decode
+    // row it checks
+    let warp_rows = batch <= INDEXED_MOE_WARP_ROWS_MAX_BATCH;
+    let warp_rows_name;
+    let (kernel_name, rows_per_block) = if warp_rows {
+        warp_rows_name = kernel_name.replacen("indexed_moe_forward_", "indexed_moe_forward_wr_", 1);
+        (warp_rows_name.as_str(), INDEXED_MOE_WARP_ROWS_PER_BLOCK)
+    } else {
+        (kernel_name, 1)
+    };
     let func = dev.get_or_load_func(kernel_name, &candle_kernels::QUANTIZED)?;
-    let (nblocks, nwarps) = (n as u32, 4);
+    let (nblocks, nwarps) = ((n as u32).div_ceil(rows_per_block), 4);
     let cfg = cudarc::driver::LaunchConfig {
         grid_dim: (nblocks, batch as u32, topk as u32),
         block_dim: (WARP_SIZE as u32, nwarps, 1),
@@ -1453,6 +1469,19 @@ impl QCudaStorage {
         out_shape.pop();
         out_shape.push(n);
         Ok((out, out_shape.into()))
+    }
+}
+
+impl QCudaStorage {
+    /// `bytes` of `dtype` blocks in `inner`, an allocation of at least `padded_len(bytes.len(), dtype)` bytes whose
+    /// padding is zeroed: storage over memory the caller allocated (e.g. from a pool of its own).
+    pub fn from_padded_slice(inner: CudaSlice<u8>, len: usize, device: CudaDevice, dtype: GgmlDType) -> Self {
+        Self { data: PaddedCudaSlice { inner, len }, device, dtype }
+    }
+
+    /// Bytes a [`QCudaStorage`] of `len` data bytes of `dtype` allocates (the matmul kernels read past the last row).
+    pub fn padded_len(len: usize, dtype: GgmlDType) -> usize {
+        len + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size()
     }
 }
 

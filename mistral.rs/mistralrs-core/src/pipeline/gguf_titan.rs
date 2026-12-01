@@ -978,6 +978,9 @@ impl Pipeline for TitanGGUFPipeline {
         &mut self,
         config: crate::speculative::SpeculativeConfig,
     ) -> Result<(), candle_core::Error> {
+        if matches!(&self.model, Model::Inkling2(m) if m.has_dflash()) {
+            return Ok(());
+        }
         match config {
             crate::speculative::SpeculativeConfig::Off => Ok(()),
             crate::speculative::SpeculativeConfig::Mtp(cfg) => match self.mtp_model() {
@@ -1000,7 +1003,7 @@ impl Pipeline for TitanGGUFPipeline {
     }
 
     fn verifies_unpaged_speculation(&self) -> bool {
-        self.mtp_model().is_some()
+        self.mtp_model().is_some() || self.dflash_model().is_some()
     }
 
     fn hybrid_prefix_restore(&self, seq: &mut Sequence) -> Result<(), candle_core::Error> {
@@ -1038,7 +1041,11 @@ impl Pipeline for TitanGGUFPipeline {
         _metadata: Option<crate::pipeline::text_models_inputs_processor::PagedAttentionMeta>,
         logger: &crate::IntervalLogger,
     ) -> Result<bool, candle_core::Error> {
-        let Some(rollback) = self.mtp_model().map(|m| m.spec_rollback()) else {
+        let rollback = match self.dflash_model() {
+            Some(m) => m.spec_rollback(),
+            None => self.mtp_model().map(|m| m.spec_rollback()),
+        };
+        let Some(rollback) = rollback else {
             crate::speculative::driver::clear_staged_speculative_tokens(seqs);
             return Ok(false);
         };
@@ -1150,6 +1157,14 @@ impl TitanGGUFPipeline {
             Ok(ForwardInputsResult::CausalGeneration { logits })
         }
     }
+    /// The inkling2 model when it drafts with a DFlash drafter (unpaged caches only).
+    fn dflash_model(&self) -> Option<&QInkling2> {
+        match &self.model {
+            Model::Inkling2(m) if m.has_dflash() && self.metadata.cache_engine.is_none() => Some(m),
+            _ => None,
+        }
+    }
+
     /// The qwen35moe model when it drafts with its MTP block (unpaged caches only).
     fn mtp_model(&self) -> Option<&QQwen35MoE> {
         match &self.model {
@@ -1161,12 +1176,16 @@ impl TitanGGUFPipeline {
 
 impl crate::speculative::driver::SpeculativePipelineExt for TitanGGUFPipeline {
     fn has_speculative_proposer(&self) -> bool {
-        self.mtp_model().is_some()
+        self.mtp_model().is_some() || self.dflash_model().is_some()
     }
 
     /// A plan at the TITAN_MTP draft length for one sequence, or with host KV for a batch whose verification
     /// rows fit the row-exact matmul. The MTP block keeps each sequence's trunk hidden rows itself.
     fn speculative_plan(&self, batch_size: usize) -> Option<crate::speculative::SpeculativeBatchPlan> {
+        if let Some(m) = self.dflash_model() {
+            let draft = m.dflash_draft_len()?;
+            return (batch_size == 1).then(|| crate::speculative::SpeculativeBatchPlan::new(draft).without_target_hiddens());
+        }
         let m = self.mtp_model()?;
         let draft = m.mtp_draft_len()?;
         let batched = self.supports_ragged_completion_batch() && batch_size * (draft + 1) <= MAX_VERIFY_ROWS;
@@ -1198,6 +1217,21 @@ impl crate::speculative::driver::SpeculativePipelineExt for TitanGGUFPipeline {
         &mut self,
         ctx: crate::speculative::SpeculativeProposeBatchCtx<'_>,
     ) -> candle_core::Result<Option<crate::speculative::SpeculativeProposalBatch>> {
+        if let Some(m) = self.dflash_model() {
+            let proposals = ctx
+                .sequences
+                .iter()
+                .zip(ctx.base_lens)
+                .map(|(seq, &pos_c)| {
+                    let draft = match seq.recurrent_state_idx() {
+                        Some(slot) => m.speculative_draft(slot, seq.get_toks(), pos_c, ctx.proposal_len)?,
+                        None => Vec::new(),
+                    };
+                    Ok(crate::speculative::SpeculativeProposal::new(draft))
+                })
+                .collect::<candle_core::Result<Vec<_>>>()?;
+            return Ok(Some(crate::speculative::SpeculativeProposalBatch::new(proposals)));
+        }
         let Some(m) = self.mtp_model() else {
             return Ok(None);
         };
