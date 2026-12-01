@@ -201,7 +201,7 @@ impl RotatingCache {
             .max(keep);
         let mut shape = retained.dims().to_vec();
         shape[snapshot.dim] = capacity_seq_len;
-        let all_data = Tensor::zeros(shape, retained.dtype(), retained.device())?;
+        let all_data = super::single_cache::kv_zeros(shape, retained.dtype(), retained.device())?;
         if keep > 0 {
             all_data.slice_set(&retained, snapshot.dim, 0)?;
         }
@@ -283,7 +283,7 @@ impl RotatingCache {
         if self.all_data.is_none() {
             let mut shape = src.dims().to_vec();
             shape[self.dim] = self.capacity_seq_len;
-            self.all_data = Some(Tensor::zeros(shape, src.dtype(), src.device())?);
+            self.all_data = Some(super::single_cache::kv_zeros(shape, src.dtype(), src.device())?);
         }
 
         let retained_len = self.retained_len();
@@ -312,7 +312,7 @@ impl RotatingCache {
                 self.capacity_seq_len = self.max_seq_len;
                 let mut shape = src.dims().to_vec();
                 shape[self.dim] = self.capacity_seq_len;
-                self.all_data = Some(Tensor::zeros(shape, src.dtype(), src.device())?);
+                self.all_data = Some(super::single_cache::kv_zeros(shape, src.dtype(), src.device())?);
             }
             let to_copy = src
                 .narrow(self.dim, seq_len - self.max_seq_len, self.max_seq_len)?
@@ -355,7 +355,7 @@ impl RotatingCache {
                     let mut shape = src.dims().to_vec();
                     shape[self.dim] = self.capacity_seq_len;
                     let old = self.all_data.take().unwrap();
-                    let ad = Tensor::zeros(shape, src.dtype(), src.device())?;
+                    let ad = super::single_cache::kv_zeros(shape, src.dtype(), src.device())?;
                     if keep_len > 0 {
                         let retained = old.narrow(self.dim, keep_start, keep_len)?.contiguous()?;
                         ad.slice_set(&retained, self.dim, 0)?;

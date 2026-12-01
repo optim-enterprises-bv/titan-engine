@@ -297,7 +297,7 @@ impl SingleCache {
 
 /// A KV buffer: from titan's long-lived CUDA pool (`titan_static_pool`) when the cache is a titan one
 /// (TITAN_KV_PREALLOC): resizing it must not leave holes among the step temporaries of the default pool.
-fn kv_zeros(shape: Vec<usize>, dtype: candle_core::DType, device: &candle_core::Device) -> Result<Tensor> {
+pub(super) fn kv_zeros(shape: Vec<usize>, dtype: candle_core::DType, device: &candle_core::Device) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     if let (candle_core::Device::Cuda(dev), true) = (device, super::cuda_kv_prealloc()) {
         use candle_core::cuda::CudaStorage;

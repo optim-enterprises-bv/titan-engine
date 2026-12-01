@@ -289,6 +289,7 @@ impl Qwen3_5Model {
                 device: &self.text.device,
                 dtype: self.text.dtype,
                 host_selector_codebooks: false,
+                parkable_weights: false,
             },
             false,
         )?;

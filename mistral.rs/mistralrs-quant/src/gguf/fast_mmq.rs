@@ -374,7 +374,9 @@ fn workspace_ensure<'a>(
         match guard.get(&key).copied() {
             Some(mtx) => mtx,
             None => {
-                let slice = unsafe { dev.alloc::<u8>(capacity)? };
+                // titan's long-lived pool: a workspace lives for the process, and from the step pool it pinned a block
+                // among the prompt's temporaries that the pool could then never hand back
+                let slice = crate::gguf::titan_static_pool::alloc_zeros::<u8>(dev, capacity)?;
                 // CUDA graph replay requires process-stable workspace addresses.
                 let leaked = Box::leak(Box::new(Mutex::new(WorkspaceSlot { slice })));
                 guard.insert(key, leaked);

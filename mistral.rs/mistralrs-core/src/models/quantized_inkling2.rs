@@ -1002,6 +1002,19 @@ fn moe_scratch(slot: usize, rows: usize, cols: usize, dev: &Device) -> Result<Te
             return t.narrow(0, 0, need);
         }
     }
+    // long-lived: from titan's own pool, so it does not pin a block among a prompt's temporaries
+    #[cfg(feature = "cuda")]
+    let t = match dev {
+        Device::Cuda(d) => Tensor::from((
+            candle_core::Storage::Cuda(candle_core::cuda::CudaStorage::wrap_cuda_slice(
+                mistralrs_quant::titan_static_pool::alloc_zeros::<f32>(d, need)?,
+                d.clone(),
+            )),
+            candle_core::Shape::from(need),
+        )),
+        _ => Tensor::zeros(need, DType::F32, dev)?,
+    };
+    #[cfg(not(feature = "cuda"))]
     let t = Tensor::zeros(need, DType::F32, dev)?;
     s[slot] = Some(t.clone());
     Ok(t)
@@ -1202,6 +1215,12 @@ impl ModelWeights {
             // pool memory freed by earlier requests back to the device: a prompt step at 128k context has ~800 MiB to
             // work in, and part of its scratch does not come from the stream pool that holds it
             crate::titan_swap::trim_pool(&self.device);
+        }
+        if prefill {
+            if let Some(spec) = &self.spec {
+                let rows = input_ids.dim(1)?;
+                spec.park_for_prompt(ctx.seqlen_offsets().first().copied().unwrap_or(0) + rows, rows, &self.device)?;
+            }
         }
         if prefill && input_ids.dim(1)? > prefill_chunk() {
             return self.forward_chunked(input_ids, ctx);
@@ -1535,6 +1554,8 @@ impl ModelWeights {
         let (k_all, v_all) = if fused_attn { kv.append_raw(&k_new, &v_new)? } else { kv.append(&k_new, &v_new)? };
         prof.mark("attend");
         let attn = self.attend(&q, &k_all, &v_all, &table, swa, pos)?; // (n, t, H*D)
+        drop((k_all, v_all));
+        kv.clear_last_append_result();
 
         prof.mark("out");
         let gate = candle_nn::ops::sigmoid(&fwd(&a.wgate, &inputs[0])?)?;
@@ -1799,6 +1820,10 @@ impl ModelWeights {
     /// Host copies of the caches of `seq`, which just finished: full-attention KV, the state at its end and the
     /// points saved during its prompt passes.
     pub(crate) fn prefix_export(&self, seq: &crate::sequence::Sequence) -> Result<Option<HybridPrefixEntry>> {
+        if let Some(spec) = &self.spec {
+            // the finished sequence no longer drafts: the export's host copies get the drafter's VRAM
+            spec.park(&self.device)?;
+        }
         if !crate::prefix_cacher::hybrid_prefix_cache_on() {
             return Ok(None);
         }
@@ -1972,6 +1997,21 @@ fn dflash_time() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_DEBUG").is_ok_and(|v| v == "time"))
 }
 
+/// `TITAN_DFLASH_PARK_CONTEXT`: prompt steps ending at or past this position park the drafter (default 8192).
+fn dflash_park_context() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_PARK_CONTEXT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DFLASH_PARK_CONTEXT))
+}
+
+/// `TITAN_DFLASH_PARK_ROWS`: fewest prompt rows that park the drafter (default 64).
+fn dflash_park_rows() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_PARK_ROWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DFLASH_PARK_ROWS))
+}
+
+const DFLASH_PARK_CONTEXT: usize = 8192;
+const DFLASH_PARK_ROWS: usize = 64;
+
 /// Context rows the drafter keeps: its sliding window plus a block.
 const DRAFT_CONTEXT_ROWS: usize = 2048 + 16;
 /// Verification steps between acceptance log lines.
@@ -1994,6 +2034,8 @@ struct SpecRows {
     steps: u64,
     drafted: u64,
     accepted: u64,
+    /// The drafter's weights are parked (`Spec::park_for_prompt`).
+    parked: bool,
     /// `TITAN_DFLASH_DEBUG=time`: synchronized wall time of drafting and of verification forwards.
     draft_secs: f64,
     verify_secs: f64,
@@ -2050,6 +2092,8 @@ impl Spec {
                 dtype: DType::BF16,
                 // 206 MiB of codebooks would leave too little VRAM for a long prompt next to a 128k KV cache
                 host_selector_codebooks: true,
+                // and its weights step aside for long prompts (`Spec::park`)
+                parkable_weights: true,
             },
             false,
         )?;
@@ -2070,13 +2114,51 @@ impl Spec {
             "inkling2: DFlash drafter {dir} (block {block}, {n_draft} drafts, taps {ids:?}, selector {})",
             drafter.has_selector()
         );
+        // parked from the start: the first draft brings the weights back from host memory into titan's long-lived pool
+        drafter.park_weights()?;
+        crate::titan_swap::trim_pool(device);
         Ok(Some(Self {
             drafter,
             n_draft,
             tap_visits: ids[..ids.len() - 1].to_vec(),
             vocab_mask: Tensor::from_vec(mask, vocab, device)?,
-            rows: Arc::new(Mutex::new(SpecRows::default())),
+            rows: Arc::new(Mutex::new(SpecRows { parked: true, ..SpecRows::default() })),
         }))
+    }
+
+    /// Before a prompt step of `rows` rows ending at position `end`: past `TITAN_DFLASH_PARK_CONTEXT` (and with at least
+    /// `TITAN_DFLASH_PARK_ROWS` rows), the drafter's weights and contexts give their VRAM to the prompt's working set
+    /// (next to a 128k KV cache on 16 GB the two do not fit together); the first draft afterwards restores them.
+    fn park_for_prompt(&self, end: usize, rows: usize, device: &Device) -> Result<()> {
+        if end < dflash_park_context() || rows < dflash_park_rows() {
+            return Ok(());
+        }
+        self.park(device)
+    }
+
+    /// Park unconditionally (between requests).
+    fn park(&self, device: &Device) -> Result<()> {
+        let mut st = self.rows.lock().expect("spec rows poisoned");
+        if st.parked {
+            return Ok(());
+        }
+        st.parked = true;
+        drop(st);
+        self.drafter.park_weights()?;
+        crate::titan_swap::trim_pool(device);
+        Ok(())
+    }
+
+    /// Restore parked weights (first draft after a long prompt).
+    fn unpark(&self) -> Result<()> {
+        let mut st = self.rows.lock().expect("spec rows poisoned");
+        if !st.parked {
+            return Ok(());
+        }
+        st.parked = false;
+        drop(st);
+        crate::titan_swap::trim_pool(self.drafter.device());
+        self.drafter.unpark_weights()
     }
 
     /// A new sequence in `slot`: its rows start over.
@@ -2121,24 +2203,21 @@ impl Spec {
         if from >= end {
             return Ok(());
         }
-        // one append for the whole window (joined where it lies): growing the context piece by piece after a long
-        // prompt fragmented the freshly trimmed pool until a small allocation failed
+        // one append per pushed piece (a prompt chunk at most): the context ring takes them in place, so the only
+        // scratch is one piece's projections (a whole window at once needed ~150 MiB right after a long prompt)
         let dev = drafter.device().clone();
-        let on_host = list.iter().any(|(_, rows)| rows.device().is_cpu());
-        let mut parts = Vec::with_capacity(list.len());
         for (start, rows) in &list {
             let len = rows.dim(0)?;
             if start + len <= from {
                 continue;
             }
             let skip = from.saturating_sub(*start);
-            let part = rows.narrow(0, skip, len - skip)?;
-            parts.push(if on_host { part.to_device(&Device::Cpu)? } else { part });
+            let part = rows.narrow(0, skip, len - skip)?.to_device(&dev)?; // (R, taps, E)
+            let r = part.dim(0)?;
+            let taps = (0..part.dim(1)?).map(|i| part.narrow(1, i, 1)?.squeeze(1)?.unsqueeze(0)).collect::<Result<Vec<_>>>()?;
+            drafter.append_ctx_batch(&taps, (0..r as u32).collect(), &[CtxAppend { seq_id: slot, rows: r, start_pos: start + skip }])?;
         }
-        let all = Tensor::cat(&parts, 0)?.to_device(&dev)?; // (R, taps, E)
-        let r = all.dim(0)?;
-        let taps = (0..all.dim(1)?).map(|i| all.narrow(1, i, 1)?.squeeze(1)?.unsqueeze(0)).collect::<Result<Vec<_>>>()?;
-        drafter.append_ctx_batch(&taps, (0..r as u32).collect(), &[CtxAppend { seq_id: slot, rows: r, start_pos: from }])
+        Ok(())
     }
 
     /// Tap rows `(rows, taps, E)` of positions `start..` from a forward; keeps the drafter's context window of them.
@@ -2183,6 +2262,7 @@ impl ModelWeights {
         if memlog {
             tracing::info!("inkling2 dflash memlog: draft at {pos_c}, before feed {} MiB free", device_free_bytes(&self.device).unwrap_or(0) >> 20);
         }
+        spec.unpark()?;
         spec.feed(slot, pos_c)?;
         if memlog {
             tracing::info!("inkling2 dflash memlog: draft at {pos_c}, after feed {} MiB free", device_free_bytes(&self.device).unwrap_or(0) >> 20);

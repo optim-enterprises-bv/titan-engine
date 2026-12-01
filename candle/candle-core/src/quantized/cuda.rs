@@ -1472,6 +1472,19 @@ impl QCudaStorage {
     }
 }
 
+impl QCudaStorage {
+    /// `bytes` of `dtype` blocks in `inner`, an allocation of at least `padded_len(bytes.len(), dtype)` bytes whose
+    /// padding is zeroed: storage over memory the caller allocated (e.g. from a pool of its own).
+    pub fn from_padded_slice(inner: CudaSlice<u8>, len: usize, device: CudaDevice, dtype: GgmlDType) -> Self {
+        Self { data: PaddedCudaSlice { inner, len }, device, dtype }
+    }
+
+    /// Bytes a [`QCudaStorage`] of `len` data bytes of `dtype` allocates (the matmul kernels read past the last row).
+    pub fn padded_len(len: usize, dtype: GgmlDType) -> usize {
+        len + MATRIX_ROW_PADDING * dtype.type_size() / dtype.block_size()
+    }
+}
+
 pub fn load_quantized<T: super::GgmlType + Send + Sync + 'static>(
     device: &CudaDevice,
     data: &[T],

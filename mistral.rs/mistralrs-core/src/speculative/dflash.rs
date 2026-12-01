@@ -242,6 +242,8 @@ pub struct DFlashLoadTarget<'a> {
     /// Keep the selector codebooks in mapped pinned host memory instead of VRAM (a draft reads ~17 rows of them per
     /// position, over PCIe); CUDA greedy selection only.
     pub host_selector_codebooks: bool,
+    /// Wrap the quantized weights in [`Parkable`] so `park_weights` can hand their VRAM back during long prompts.
+    pub parkable_weights: bool,
 }
 
 impl DFlashConfig {
@@ -912,12 +914,26 @@ struct CtxRing {
     len: usize,
 }
 
+/// Zeros from titan's long-lived pool on CUDA (BF16 only; other dtypes and devices: the default allocator).
+fn long_lived_zeros(shape: &[usize], dtype: DType, device: &Device) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if let (Device::Cuda(dev), DType::BF16) = (device, dtype) {
+        let n = shape.iter().product::<usize>();
+        let slice = mistralrs_quant::titan_static_pool::alloc_zeros::<half::bf16>(dev, n)?;
+        return Ok(Tensor::from((
+            candle_core::Storage::Cuda(candle_core::cuda_backend::CudaStorage::wrap_cuda_slice(slice, dev.clone())),
+            candle_core::Shape::from_dims(shape),
+        )));
+    }
+    Tensor::zeros(shape, dtype, device)
+}
+
 impl CtxRing {
     fn new(capacity: usize, rows: (usize, usize, usize), dtype: DType, device: &Device) -> Result<Self> {
         let (layers, heads, hd) = rows;
         Ok(Self {
-            k: Tensor::zeros((capacity, layers, heads, hd), dtype, device)?,
-            v: Tensor::zeros((capacity, layers, heads, hd), dtype, device)?,
+            k: long_lived_zeros(&[capacity, layers, heads, hd], dtype, device)?,
+            v: long_lived_zeros(&[capacity, layers, heads, hd], dtype, device)?,
             off: 0,
             len: 0,
         })
@@ -1430,6 +1446,8 @@ pub struct DFlashDraftModel {
     ctx_cache: Mutex<HashMap<usize, SeqCtxCache>>,
     /// Shared chunk buffers of the context rings' relocations (`CtxRing::append`).
     ring_scratch: Mutex<Option<(Tensor, Tensor)>>,
+    /// The quantized weights `park_weights` hands back (empty unless loaded with `parkable_weights`).
+    parked: Vec<Arc<Parkable>>,
     #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
     windowed_pool: Option<Mutex<WindowedKvPool>>,
     dormant_seqs: Mutex<HashSet<usize>>,
@@ -2157,6 +2175,123 @@ fn load_linear(
     linear_from_weight(weight, isq, device)
 }
 
+/// A drafter weight whose VRAM is handed back while the target runs a long prompt: `park` keeps a host copy of the
+/// quantized bytes (made once) and drops the device tensor, `unpark` rebuilds it (~200 MiB over PCIe for
+/// Inkling-2-Mini-DFlash2 at Q4K, tens of milliseconds). Forwards while parked fail.
+#[derive(Debug)]
+pub(crate) struct Parkable {
+    inner: std::sync::RwLock<Option<Arc<dyn QuantMethod>>>,
+    host: Mutex<Option<(Vec<u8>, candle_core::quantized::GgmlDType, candle_core::Shape, Device)>>,
+}
+
+impl Parkable {
+    fn wrap(inner: Arc<dyn QuantMethod>) -> Arc<Self> {
+        Arc::new(Self { inner: std::sync::RwLock::new(Some(inner)), host: Mutex::new(None) })
+    }
+
+    fn get(&self) -> Result<Arc<dyn QuantMethod>> {
+        self.inner
+            .read()
+            .expect("parkable poisoned")
+            .clone()
+            .ok_or_else(|| candle_core::Error::msg("DFlash drafter weight used while parked"))
+    }
+
+    /// Drop the device weight (quantized weights only; others stay).
+    fn park(&self) -> Result<()> {
+        let mut inner = self.inner.write().expect("parkable poisoned");
+        let Some(q) = inner.as_ref() else {
+            return Ok(());
+        };
+        let Some(qt) = q.get_qtensor() else {
+            return Ok(());
+        };
+        let mut host = self.host.lock().expect("parkable poisoned");
+        if host.is_none() {
+            *host = Some((qt.data()?.into_owned(), qt.dtype(), qt.shape().clone(), qt.device()));
+        }
+        *inner = None;
+        Ok(())
+    }
+
+    fn unpark(&self) -> Result<()> {
+        let mut inner = self.inner.write().expect("parkable poisoned");
+        if inner.is_some() {
+            return Ok(());
+        }
+        let host = self.host.lock().expect("parkable poisoned");
+        let (bytes, dtype, shape, device) = host.as_ref().expect("a parked weight keeps its host copy");
+        let storage = match device {
+            // titan's long-lived pool: parking hands whole blocks back to the driver instead of leaving holes between
+            // the prompt's temporaries in the default pool
+            #[cfg(feature = "cuda")]
+            Device::Cuda(dev) => {
+                use candle_core::quantized::cuda::QCudaStorage;
+                let padded = QCudaStorage::padded_len(bytes.len(), *dtype);
+                let mut inner = mistralrs_quant::titan_static_pool::alloc_zeros::<u8>(dev, padded)?;
+                dev.memcpy_htod(bytes.as_slice(), &mut inner.slice_mut(..bytes.len()))?;
+                candle_core::quantized::QStorage::Cuda(QCudaStorage::from_padded_slice(inner, bytes.len(), dev.clone(), *dtype))
+            }
+            _ => candle_core::quantized::QStorage::from_data(std::borrow::Cow::Borrowed(bytes), device, *dtype)?,
+        };
+        let qt = candle_core::quantized::QTensor::new(storage, shape.clone())?;
+        *inner = Some(Arc::new(mistralrs_quant::GgufMatMul::new(QuantMethodConfig::Gguf { q_weight: Arc::new(qt), b: None })?));
+        Ok(())
+    }
+}
+
+impl mistralrs_quant::QuantizedSerde for Parkable {
+    fn name(&self) -> &'static str {
+        "dflash-parkable"
+    }
+}
+
+impl QuantMethod for Parkable {
+    fn new(_method: QuantMethodConfig) -> Result<Self> {
+        candle_core::bail!("Parkable wraps a built layer")
+    }
+    fn dequantize_w(&self) -> Result<Tensor> {
+        self.get()?.dequantize_w()
+    }
+    fn forward(&self, a: &Tensor) -> Result<Tensor> {
+        self.get()?.forward(a)
+    }
+    fn forward_raw(&self, a: &Tensor) -> Result<Tensor> {
+        self.get()?.forward_raw(a)
+    }
+    fn get_qtensor(&self) -> Option<Arc<candle_core::quantized::QTensor>> {
+        self.get().ok()?.get_qtensor()
+    }
+    fn quantized_act_type(&self) -> Option<DType> {
+        self.get().ok()?.quantized_act_type()
+    }
+    fn dtype_and_device(&self) -> (DType, Device) {
+        match self.get() {
+            Ok(q) => q.dtype_and_device(),
+            Err(_) => {
+                let host = self.host.lock().expect("parkable poisoned");
+                (DType::BF16, host.as_ref().map_or(Device::Cpu, |h| h.3.clone()))
+            }
+        }
+    }
+    fn plan_isq(&self, _request: &mistralrs_quant::IsqRequest) -> Result<mistralrs_quant::IsqPlanParams> {
+        candle_core::bail!("DFlash drafter weights are quantized at load")
+    }
+    fn add_delta_w(&self, _delta: &Tensor) -> Result<Arc<dyn QuantMethod>> {
+        candle_core::bail!("DFlash drafter weights take no deltas")
+    }
+    fn apply_isq(
+        self: Arc<Self>,
+        _dtype: Option<IsqType>,
+        _device: Device,
+        _n_quantized: &std::sync::atomic::AtomicUsize,
+        _imatrix_weight: Option<Vec<f32>>,
+        _guard: QuantizeOntoGuard,
+    ) -> Result<Arc<dyn QuantMethod>> {
+        candle_core::bail!("DFlash drafter weights are quantized at load")
+    }
+}
+
 fn linear_from_weight(
     weight: Tensor,
     isq: Option<IsqType>,
@@ -2307,7 +2442,17 @@ impl DFlashDraftModel {
             device,
             dtype,
             host_selector_codebooks,
+            parkable_weights,
         } = target;
+        let mut parked: Vec<Arc<Parkable>> = Vec::new();
+        let mut keep = |q: Arc<dyn QuantMethod>| -> Arc<dyn QuantMethod> {
+            if !parkable_weights {
+                return q;
+            }
+            let p = Parkable::wrap(q);
+            parked.push(p.clone());
+            p
+        };
         let path = config.resolve_path()?;
         let raw = fs::read_to_string(path.join("config.json"))
             .map_err(|e| candle_core::Error::Msg(format!("failed to read DFlash config: {e}")))?;
@@ -2417,14 +2562,14 @@ impl DFlashDraftModel {
                 .get((cfg.intermediate_size, hidden), "weight")?;
             let gate_up_weight = Tensor::cat(&[&gate_weight, &up_weight], 0)?;
             layers.push(DFlashLayer {
-                qkv_proj: linear_from_weight(qkv_weight, isq, device)?,
-                o_proj: load_linear(
+                qkv_proj: keep(linear_from_weight(qkv_weight, isq, device)?),
+                o_proj: keep(load_linear(
                     &vb_attn,
                     (cfg.num_attention_heads * head_dim, hidden),
                     "o_proj",
                     isq,
                     device,
-                )?,
+                )?),
                 q_norm: RmsNorm::new(head_dim, eps, vb_attn.pp("q_norm"))?,
                 k_norm: RmsNorm::new(head_dim, eps, vb_attn.pp("k_norm"))?,
                 input_layernorm: RmsNorm::new(hidden, eps, vb_l.pp("input_layernorm"))?,
@@ -2433,14 +2578,14 @@ impl DFlashDraftModel {
                     eps,
                     vb_l.pp("post_attention_layernorm"),
                 )?,
-                gate_up_proj: linear_from_weight(gate_up_weight, isq, device)?,
-                down_proj: load_linear(
+                gate_up_proj: keep(linear_from_weight(gate_up_weight, isq, device)?),
+                down_proj: keep(load_linear(
                     &vb_mlp,
                     (cfg.intermediate_size, hidden),
                     "down_proj",
                     isq,
                     device,
-                )?,
+                )?),
                 attention_conv: cfg
                     .is_v2()
                     .then(|| DynamicConv::load(vb_l.pp("attention_conv"), &cfg))
@@ -2454,7 +2599,7 @@ impl DFlashDraftModel {
             });
         }
         let context_kv_weight = Tensor::cat(&context_kv_weights.iter().collect::<Vec<_>>(), 0)?;
-        let context_kv_proj = linear_from_weight(context_kv_weight, isq, device)?;
+        let context_kv_proj = keep(linear_from_weight(context_kv_weight, isq, device)?);
         #[cfg(feature = "cuda")]
         let context_k_norm_weights = if device.is_cuda() {
             let weights = layers
@@ -2465,13 +2610,13 @@ impl DFlashDraftModel {
         } else {
             None
         };
-        let fc = load_linear(
+        let fc = keep(load_linear(
             &vb,
             (target_layer_ids.len() * hidden, hidden),
             "fc",
             isq,
             device,
-        )?;
+        )?);
         let selector = cfg
             .is_v2()
             .then(|| {
@@ -2524,6 +2669,7 @@ impl DFlashDraftModel {
             device: device.clone(),
             ctx_cache: Mutex::new(HashMap::new()),
             ring_scratch: Mutex::new(None),
+            parked,
             #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
             windowed_pool: None,
             dormant_seqs: Mutex::new(HashSet::new()),
@@ -3280,8 +3426,8 @@ impl DFlashDraftModel {
                 let shape = (self.layers.len(), self.num_kv_heads, self.head_dim);
                 let mut scratch = self.ring_scratch.lock().expect("dflash ring scratch poisoned");
                 if scratch.is_none() {
-                    let rows = (CTX_RING_SLACK, shape.0, shape.1, shape.2);
-                    *scratch = Some((Tensor::zeros(rows, self.dtype, &self.device)?, Tensor::zeros(rows, self.dtype, &self.device)?));
+                    let rows = [CTX_RING_SLACK, shape.0, shape.1, shape.2];
+                    *scratch = Some((long_lived_zeros(&rows, self.dtype, &self.device)?, long_lived_zeros(&rows, self.dtype, &self.device)?));
                 }
                 let scratch = scratch.as_ref().expect("just made");
                 if cache.get(&e.seq_id).is_some_and(|entry| entry.next_pos != e.start_pos) {
@@ -3894,6 +4040,28 @@ impl DFlashDraftModel {
 
     pub(crate) fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Hand the quantized weights' and every context cache's VRAM back (a long prompt is about to run); the next
+    /// `unpark_weights` restores the weights, and contexts start over.
+    pub(crate) fn park_weights(&self) -> Result<()> {
+        for p in &self.parked {
+            p.park()?;
+        }
+        self.ctx_cache.lock().expect("dflash cache poisoned").clear();
+        *self.ring_scratch.lock().expect("dflash ring scratch poisoned") = None;
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(dev) = &self.device {
+            mistralrs_quant::titan_static_pool::trim(dev);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn unpark_weights(&self) -> Result<()> {
+        for p in &self.parked {
+            p.unpark()?;
+        }
+        Ok(())
     }
 
     /// Greedy drafts from logits the caller computed (a target head with its own vocabulary handling).

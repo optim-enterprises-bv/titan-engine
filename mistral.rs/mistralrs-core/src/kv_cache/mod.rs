@@ -302,6 +302,15 @@ impl KvCache {
         Ok((k, v))
     }
 
+    /// Drop a sliding cache's copy of its last append (a prompt chunk's window plus rows, kept for shared-KV layers):
+    /// callers that never read it free it at once instead of holding it until the next append.
+    pub fn clear_last_append_result(&mut self) {
+        if let Self::Rotating { k, v } = self {
+            k.last_append_result = None;
+            v.last_append_result = None;
+        }
+    }
+
     pub fn current_seq_len(&self) -> usize {
         match self {
             Self::Normal { k, .. } => k.current_seq_len(),
