@@ -18,6 +18,7 @@ mod image;
 
 pub mod candle_moe;
 pub mod core_cuda;
+pub mod dflash;
 pub mod paged_attn_a;
 pub mod paged_attn_b;
 pub mod quant_a;

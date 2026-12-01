@@ -239,6 +239,9 @@ pub struct DFlashLoadTarget<'a> {
     pub yarn_rope_config: Option<&'a YarnRopeConfig>,
     pub device: &'a Device,
     pub dtype: DType,
+    /// Keep the selector codebooks in mapped pinned host memory instead of VRAM (a draft reads ~17 rows of them per
+    /// position, over PCIe); CUDA greedy selection only.
+    pub host_selector_codebooks: bool,
 }
 
 impl DFlashConfig {
@@ -572,8 +575,46 @@ fn validate_candidate_selector_cuda(
     Ok(())
 }
 
+/// Flags of `cuMemHostAlloc`: portable across contexts, mapped into the device address space.
+#[cfg(feature = "cuda")]
+const HOST_ALLOC_PORTABLE_DEVICEMAP: u32 = 0x1 | 0x2;
+
+/// `name` (a `[vocab, rank]` BF16 tensor of the drafter's safetensors) in mapped pinned host memory, as a CUDA tensor
+/// the kernels read over PCIe. Loaded once per file and name and kept for the process: the slice wraps host memory,
+/// which the device allocator must never free.
+#[cfg(feature = "cuda")]
+fn host_mapped_codebook(files: &[std::path::PathBuf], name: &str, device: &Device) -> Result<Tensor> {
+    use candle_core::cuda_backend::cudarc::driver::{result, sys};
+    type Cache = Mutex<HashMap<(Vec<std::path::PathBuf>, String), Tensor>>;
+    static CACHE: std::sync::OnceLock<Cache> = std::sync::OnceLock::new();
+    let key = (files.to_vec(), name.to_string());
+    let mut cache = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock().expect("codebook cache poisoned");
+    if let Some(t) = cache.get(&key) {
+        return Ok(t.clone());
+    }
+    let st = unsafe { candle_core::safetensors::MmapedSafetensors::multi(files)? };
+    let cpu = st.load(name, &Device::Cpu)?.to_dtype(DType::BF16)?;
+    let (rows, rank) = cpu.dims2()?;
+    let values = cpu.flatten_all()?.to_vec1::<half::bf16>()?;
+    let cuda = device.as_cuda_device()?;
+    let bytes = values.len() * std::mem::size_of::<half::bf16>();
+    let tensor = unsafe {
+        let host = result::malloc_host(bytes, HOST_ALLOC_PORTABLE_DEVICEMAP).map_err(candle_core::Error::wrap)?;
+        std::ptr::copy_nonoverlapping(values.as_ptr() as *const u8, host as *mut u8, bytes);
+        let mut dptr: sys::CUdeviceptr = 0;
+        sys::cuMemHostGetDevicePointer_v2(&mut dptr, host, 0).result().map_err(candle_core::Error::wrap)?;
+        let slice = cuda.cuda_stream().upgrade_device_ptr::<half::bf16>(dptr, values.len());
+        Tensor::from((
+            candle_core::Storage::Cuda(candle_core::cuda_backend::CudaStorage::wrap_cuda_slice(slice, cuda.clone())),
+            candle_core::Shape::from_dims(&[rows, rank]),
+        ))
+    };
+    cache.insert(key, tensor.clone());
+    Ok(tensor)
+}
+
 impl CandidateSelector {
-    fn load(vb: ShardedVarBuilder, cfg: &DFlashConfig) -> Result<Self> {
+    fn load(vb: ShardedVarBuilder, cfg: &DFlashConfig, host_files: Option<&[std::path::PathBuf]>, device: &Device) -> Result<Self> {
         let rank = cfg
             .dflash_config
             .selector_rank
@@ -582,9 +623,16 @@ impl CandidateSelector {
             .dflash_config
             .selector_top_k
             .ok_or_else(|| candle_core::Error::msg("DFlash2 config has no selector_top_k"))?;
+        let codebook = |name: &str| -> Result<Tensor> {
+            match host_files {
+                #[cfg(feature = "cuda")]
+                Some(files) if device.is_cuda() => host_mapped_codebook(files, &format!("candidate_selector.{name}"), device),
+                _ => vb.get_unchecked(name),
+            }
+        };
         Ok(Self {
-            predecessor_codebook: vb.get_unchecked("predecessor_codebook")?,
-            successor_codebook: vb.get_unchecked("successor_codebook")?,
+            predecessor_codebook: codebook("predecessor_codebook")?,
+            successor_codebook: codebook("successor_codebook")?,
             hidden_projection: vb
                 .pp("hidden_projection")
                 .get((rank, cfg.hidden_size), "weight")?,
@@ -847,6 +895,80 @@ struct SeqCtxCache {
     v: Tensor,
     start_pos: usize,
     next_pos: usize,
+    /// Sliding drafters: the rows live in a fixed ring and `k` / `v` are views of it.
+    ring: Option<CtxRing>,
+}
+
+/// Context rows a sliding drafter's ring holds beyond its window: it relocates its window once per this many rows.
+const CTX_RING_SLACK: usize = 256;
+
+/// A sliding drafter's context in fixed buffers `[capacity, layers, kv_heads, head_dim]` (rows outermost, so every
+/// window is one contiguous slice): appends write in place, so a long generation allocates nothing per step (growing
+/// and trimming a tensor per step fragmented the pool next to a long prompt until a small allocation failed).
+struct CtxRing {
+    k: Tensor,
+    v: Tensor,
+    off: usize,
+    len: usize,
+}
+
+impl CtxRing {
+    fn new(capacity: usize, rows: (usize, usize, usize), dtype: DType, device: &Device) -> Result<Self> {
+        let (layers, heads, hd) = rows;
+        Ok(Self {
+            k: Tensor::zeros((capacity, layers, heads, hd), dtype, device)?,
+            v: Tensor::zeros((capacity, layers, heads, hd), dtype, device)?,
+            off: 0,
+            len: 0,
+        })
+    }
+
+    /// Append `k` / `v` `[layers, kv_heads, r, head_dim]`, keeping at most `keep` rows; `scratch` `[CTX_RING_SLACK,
+    /// layers, kv_heads, head_dim]` (two) carries the window to the front when the ring is full.
+    fn append(&mut self, k: &Tensor, v: &Tensor, keep: usize, scratch: &(Tensor, Tensor)) -> Result<()> {
+        let mut r = k.dim(2)?;
+        let mut kr = k.permute((2, 0, 1, 3))?;
+        let mut vr = v.permute((2, 0, 1, 3))?;
+        if r > keep {
+            kr = kr.narrow(0, r - keep, keep)?;
+            vr = vr.narrow(0, r - keep, keep)?;
+            r = keep;
+        }
+        let (kr, vr) = (kr.contiguous()?, vr.contiguous()?);
+        let capacity = self.k.dim(0)?;
+        if self.off + self.len + r > capacity {
+            let n = self.len.min(keep - r);
+            let src = self.off + self.len - n;
+            // chunks through the scratch, front to back: `src` > CTX_RING_SLACK, so no chunk overwrites a later source
+            let mut j = 0;
+            while j < n {
+                let m = CTX_RING_SLACK.min(n - j);
+                for (buf, tmp) in [(&self.k, &scratch.0), (&self.v, &scratch.1)] {
+                    tmp.slice_set(&buf.narrow(0, src + j, m)?, 0, 0)?;
+                    buf.slice_set(&tmp.narrow(0, 0, m)?, 0, j)?;
+                }
+                j += m;
+            }
+            self.off = 0;
+            self.len = n;
+        }
+        self.k.slice_set(&kr, 0, self.off + self.len)?;
+        self.v.slice_set(&vr, 0, self.off + self.len)?;
+        self.len += r;
+        if self.len > keep {
+            self.off += self.len - keep;
+            self.len = keep;
+        }
+        Ok(())
+    }
+
+    /// The window as `[layers, kv_heads, len, head_dim]` views.
+    fn views(&self) -> Result<(Tensor, Tensor)> {
+        Ok((
+            self.k.narrow(0, self.off, self.len)?.permute((1, 2, 0, 3))?,
+            self.v.narrow(0, self.off, self.len)?.permute((1, 2, 0, 3))?,
+        ))
+    }
 }
 
 /// One sequence's context rows to append at absolute positions `start_pos..start_pos + rows`.
@@ -1306,6 +1428,8 @@ pub struct DFlashDraftModel {
     dtype: DType,
     device: Device,
     ctx_cache: Mutex<HashMap<usize, SeqCtxCache>>,
+    /// Shared chunk buffers of the context rings' relocations (`CtxRing::append`).
+    ring_scratch: Mutex<Option<(Tensor, Tensor)>>,
     #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
     windowed_pool: Option<Mutex<WindowedKvPool>>,
     dormant_seqs: Mutex<HashSet<usize>>,
@@ -2182,6 +2306,7 @@ impl DFlashDraftModel {
             yarn_rope_config,
             device,
             dtype,
+            host_selector_codebooks,
         } = target;
         let path = config.resolve_path()?;
         let raw = fs::read_to_string(path.join("config.json"))
@@ -2243,6 +2368,7 @@ impl DFlashDraftModel {
                 path.display()
             );
         }
+        let weight_paths_for_host = weight_paths.clone();
         let vb = from_mmaped_safetensors(
             weight_paths,
             Vec::new(),
@@ -2348,7 +2474,10 @@ impl DFlashDraftModel {
         )?;
         let selector = cfg
             .is_v2()
-            .then(|| CandidateSelector::load(vb.pp("candidate_selector"), &cfg))
+            .then(|| {
+                let host = host_selector_codebooks.then_some(weight_paths_for_host.as_slice());
+                CandidateSelector::load(vb.pp("candidate_selector"), &cfg, host, device)
+            })
             .transpose()?;
         let selector_capability = match selector.as_ref() {
             None => Err("a DFlash2 checkpoint with a candidate selector is required".to_string()),
@@ -2394,6 +2523,7 @@ impl DFlashDraftModel {
             dtype,
             device: device.clone(),
             ctx_cache: Mutex::new(HashMap::new()),
+            ring_scratch: Mutex::new(None),
             #[cfg(all(feature = "cuda", feature = "flash-attn", target_family = "unix"))]
             windowed_pool: None,
             dormant_seqs: Mutex::new(HashSet::new()),
@@ -3146,6 +3276,36 @@ impl DFlashDraftModel {
             let k = k_all.narrow(2, offset, *r)?;
             let v = v_all.narrow(2, offset, *r)?;
             offset += r;
+            if keep != usize::MAX {
+                let shape = (self.layers.len(), self.num_kv_heads, self.head_dim);
+                let mut scratch = self.ring_scratch.lock().expect("dflash ring scratch poisoned");
+                if scratch.is_none() {
+                    let rows = (CTX_RING_SLACK, shape.0, shape.1, shape.2);
+                    *scratch = Some((Tensor::zeros(rows, self.dtype, &self.device)?, Tensor::zeros(rows, self.dtype, &self.device)?));
+                }
+                let scratch = scratch.as_ref().expect("just made");
+                if cache.get(&e.seq_id).is_some_and(|entry| entry.next_pos != e.start_pos) {
+                    candle_core::bail!(
+                        "DFlash context append at position {} but cache expects {}",
+                        e.start_pos,
+                        cache[&e.seq_id].next_pos
+                    );
+                }
+                if !cache.contains_key(&e.seq_id) {
+                    let ring = CtxRing::new(keep + CTX_RING_SLACK, shape, self.dtype, &self.device)?;
+                    let (k0, v0) = ring.views()?;
+                    cache.insert(e.seq_id, SeqCtxCache { k: k0, v: v0, start_pos: e.start_pos, next_pos: e.start_pos, ring: Some(ring) });
+                }
+                let entry = cache.get_mut(&e.seq_id).expect("present");
+                let ring = entry.ring.as_mut().expect("sliding entries hold a ring");
+                ring.append(&k, &v, keep, scratch)?;
+                let (kv_k, kv_v) = ring.views()?;
+                entry.k = kv_k;
+                entry.v = kv_v;
+                entry.next_pos = e.start_pos + r;
+                entry.start_pos = entry.next_pos - ring.len;
+                continue;
+            }
             let entry = match cache.get_mut(&e.seq_id) {
                 Some(entry) => {
                     if entry.next_pos != e.start_pos {
@@ -3168,6 +3328,7 @@ impl DFlashDraftModel {
                             v: v.contiguous()?,
                             start_pos: e.start_pos,
                             next_pos: e.start_pos + r,
+                            ring: None,
                         },
                     );
                     cache.get_mut(&e.seq_id).expect("just inserted")
@@ -3357,12 +3518,18 @@ impl DFlashDraftModel {
                 let k = Tensor::cat(&[&ctx_k, k_noise], 2)?;
                 let v = Tensor::cat(&[&ctx_v, v_noise], 2)?;
                 let mask = &kind_masks[&(layer.is_causal, layer.sliding_window)];
-                let k = repeat_kv(&k, groups)?;
-                let v = repeat_kv(&v, groups)?;
-                let att = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
-                let att = att.broadcast_add(mask)?;
+                // grouped-query attention without materializing the repeated keys and values (4x the long context's
+                // K/V per layer): each KV head's query heads go through one matmul
+                let kvh = self.num_kv_heads;
+                let total = k.dim(2)?;
+                let q = q.contiguous()?.reshape((b, kvh, groups * block, self.head_dim))?;
+                let att = (q.matmul(&k.transpose(2, 3)?.contiguous()?)? * scale)?;
+                let att = att
+                    .reshape((b, kvh, groups, block, total))?
+                    .broadcast_add(&mask.unsqueeze(2)?)?
+                    .reshape((b, kvh, groups * block, total))?;
                 let att = candle_nn::ops::softmax_last_dim(&att)?;
-                let out = att.matmul(&v)?;
+                let out = att.matmul(&v.contiguous()?)?.reshape((b, self.num_heads, block, self.head_dim))?;
                 out.transpose(1, 2)?
                     .reshape((b, block, self.num_heads * self.head_dim))
             },
@@ -3725,6 +3892,23 @@ impl DFlashDraftModel {
         }
     }
 
+    pub(crate) fn device(&self) -> &Device {
+        &self.device
+    }
+
+    /// Greedy drafts from logits the caller computed (a target head with its own vocabulary handling).
+    pub(crate) fn select_greedy(
+        &self,
+        hidden: &Tensor,
+        logits: &Tensor,
+        anchors: &[u32],
+    ) -> Result<Vec<Vec<u32>>> {
+        match &self.selector {
+            Some(selector) => selector.select_greedy_batch(hidden, logits, anchors),
+            None => logits.argmax(D::Minus1)?.to_vec2::<u32>(),
+        }
+    }
+
     pub(crate) fn finish_proposals(
         &self,
         hidden: &Tensor,
@@ -3855,16 +4039,6 @@ impl DFlashDraftModel {
         cache.insert(key, mask.clone());
         Ok(mask)
     }
-}
-
-fn repeat_kv(x: &Tensor, groups: usize) -> Result<Tensor> {
-    if groups == 1 {
-        return Ok(x.clone());
-    }
-    let (b, kv_heads, len, hd) = x.dims4()?;
-    x.unsqueeze(2)?
-        .expand((b, kv_heads, groups, len, hd))?
-        .reshape((b, kv_heads * groups, len, hd))
 }
 
 #[cfg(test)]

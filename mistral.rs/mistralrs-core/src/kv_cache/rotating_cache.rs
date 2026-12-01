@@ -2,6 +2,9 @@ use candle_core::{Result, Tensor};
 
 use super::NormalCache;
 
+/// Appends of at most this many rows keep enough of the buffer for `set_len` to roll them back.
+pub const ROLLBACK_MAX_ROWS: usize = 16;
+
 #[derive(Debug, Clone)]
 pub struct RotatingCacheSnapshot {
     pub dim: usize,
@@ -229,15 +232,15 @@ impl RotatingCache {
                 len,
             );
         }
-        // Once the retained window has dropped old tokens, rollback would require
-        // data that is no longer present.
-        if self.current_seq_len > self.max_seq_len && len < self.current_seq_len {
+        // the buffer must still hold the window that ends at the new length
+        let drop = self.current_seq_len - len;
+        if drop > 0 && self.write_pos < drop + len.min(self.max_seq_len) {
             candle_core::bail!(
-                "Sliding KV cache cannot roll back after truncation \
-                 (current_seq_len {} > max_seq_len {}, requested len {})",
+                "Sliding KV cache cannot roll back {drop} rows: the buffer no longer holds the window \
+                 (current_seq_len {}, max_seq_len {}, write_pos {})",
                 self.current_seq_len,
                 self.max_seq_len,
-                len,
+                self.write_pos,
             );
         }
         if self.current_seq_len.saturating_sub(len) > self.max_seq_len {
@@ -319,7 +322,13 @@ impl RotatingCache {
             self.write_pos = self.max_seq_len;
         } else {
             if self.write_pos + seq_len > self.capacity_seq_len {
-                let keep_len = retained_len.min(self.max_seq_len - seq_len);
+                // a short append (a speculative verification) keeps the rows it pushes out of the window, so
+                // `set_len` can roll rejected rows back
+                let keep_len = if seq_len <= ROLLBACK_MAX_ROWS {
+                    retained_len.min(self.capacity_seq_len.max(self.max_capacity()).saturating_sub(seq_len))
+                } else {
+                    retained_len.min(self.max_seq_len - seq_len)
+                };
                 let keep_start = window_start + retained_len - keep_len;
                 let max_capacity = self.max_capacity();
                 // prefill: the retained window plus the new rows fit in the current buffer, relocate in

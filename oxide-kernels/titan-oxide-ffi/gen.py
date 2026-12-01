@@ -27,6 +27,7 @@ PORTS = {
     "mistralrs-quant-b": ("src/quant_b.rs", "module_image",
                           "if which == 0 { crate::image::quant_b() } else { crate::image::quant_b_marlin() }"),
     "mistralrs-quant-c": ("src/quant_c.rs", "module_image", "crate::image::quant_c()"),
+    "dflash": ("src/dflash.rs", "module_image", "crate::image::dflash()"),
 }
 
 # (port, macro_rules name): launcher macros whose expansions are NOT exported (a duplicate port of

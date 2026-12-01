@@ -28,6 +28,8 @@ pub const IQ2_S:   QType = QType { name: "iq2_s",   bs: 82,  qk: 256, f16s: &[0]
 pub const IQ3_XXS: QType = QType { name: "iq3_xxs", bs: 98,  qk: 256, f16s: &[0], f32s: &[] };
 pub const IQ4_XS:  QType = QType { name: "iq4_xs",  bs: 136, qk: 256, f16s: &[0], f32s: &[] };
 pub const IQ4_NL:  QType = QType { name: "iq4_nl",  bs: 18,  qk: 32,  f16s: &[0], f32s: &[] };
+pub const IQ3_S:   QType = QType { name: "iq3_s",   bs: 110, qk: 256, f16s: &[0], f32s: &[] };
+pub const NVFP4:   QType = QType { name: "nvfp4",   bs: 36,  qk: 64,  f16s: &[], f32s: &[] };
 
 pub const Q8_K: QType = QType { name: "q8_K", bs: 292, qk: 256, f16s: &[], f32s: &[0] };
 
@@ -516,7 +518,121 @@ fn bench(g: &mut G) {
     }
 }
 
+/// `indexed_moe_forward_wr_*` against the per-task kernel: the same products summed in another order, so not bit for
+/// bit. Reports the worst |a - b| / (|a| + |b| + 1e-3) per format; fails on any non-finite disagreement.
+pub fn run_wr_check() -> bool {
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let ox = format!("{root}/candle-quantized/candle_quantized.ptx");
+    let mut g = G { h: Harness::new(&ox, &ox), t: Tally::default(), rng: Rng(0x77e1), per_entry: Default::default(), srate: 16, fails: Default::default() };
+    let types: [(&QType, &str); 14] = [(&Q2_K, "q2k"), (&Q3_K, "q3k"), (&Q4_K, "q4k"), (&Q5_K, "q5k"), (&Q6_K, "q6k"), (&Q8_0, "q8_0"),
+        (&IQ2_XXS, "iq2_xxs"), (&IQ2_XS, "iq2_xs"), (&IQ2_S, "iq2_s"), (&IQ3_XXS, "iq3_xxs"), (&IQ4_XS, "iq4_xs"), (&IQ4_NL, "iq4_nl"),
+        (&IQ3_S, "iq3_s"), (&NVFP4, "nvfp4")];
+    let mut ok = true;
+    for (q, qn) in types {
+        let mut worst = 0f64;
+        let mut nonfinite = 0usize;
+        for &(n, k) in &[(64usize, 2304usize), (37, 1152), (5, 768)] {
+            if k % q.qk != 0 { continue; }
+            let experts = 8usize;
+            let wlen = experts * n * (k / 32 + 1) * q.bs;
+            let w = g.blocks(q, wlen.div_ceil(q.bs), 256);
+            let k_padded = k.div_ceil(512) * 512;
+            for &(batch, topk, dim1_one) in &[(1usize, 8usize, true), (8, 8, true), (8, 8, false), (3, 2, false)] {
+                let rows = if dim1_one { batch } else { batch * topk };
+                let xin = g.blocks(&Q8_1, rows * k_padded / 32, 64);
+                let ids: Vec<u32> = (0..batch * topk).map(|_| (g.rng.next() % experts as u64) as u32).collect();
+                let bufs = vec![w.clone(), xin, as_bytes(&ids), vec![0u8; batch * topk * n * 4]];
+                let args = [Arg::Buf(0), Arg::Buf(1), Arg::Buf(2), Arg::Buf(3), Arg::I32(n as i32), Arg::I32(k as i32),
+                    Arg::I32(batch as i32), Arg::I32(topk as i32), Arg::I32(k_padded as i32), Arg::I32(if dim1_one { 1 } else { topk as i32 })];
+                let a = g.h.launch_out(false, &format!("indexed_moe_forward_{qn}_q8_1"), (n as u32, batch as u32, topk as u32), (32, 4, 1), &args, &bufs, 3);
+                let b = g.h.launch_out(true, &format!("indexed_moe_forward_wr_{qn}_q8_1"), ((n as u32).div_ceil(4), batch as u32, topk as u32), (32, 4, 1), &args, &bufs, 3);
+                for (x, y) in a.chunks(4).zip(b.chunks(4)) {
+                    let (x, y) = (f32::from_le_bytes(x.try_into().unwrap()) as f64, f32::from_le_bytes(y.try_into().unwrap()) as f64);
+                    if !x.is_finite() || !y.is_finite() {
+                        if x.to_bits() != y.to_bits() && !(x.is_nan() && y.is_nan()) { nonfinite += 1; }
+                        continue;
+                    }
+                    worst = worst.max((x - y).abs() / (x.abs() + y.abs() + 1e-3));
+                }
+            }
+        }
+        // the two kernels add the same products in another order: only a non-finite disagreement is a failure; the
+        // worst reassociation difference is reported (cancelling random rows make it large relative to the result)
+        let pass = nonfinite == 0;
+        ok &= pass;
+        println!("wr-check {qn}: worst relative difference {worst:.2e}, non-finite mismatches {nonfinite} -> {}", if pass { "ok" } else { "FAIL" });
+    }
+    ok
+}
+
+/// Timing of the indexed MoE variants at Inkling-2-Mini's verification shapes (8 rows x top-8 of 128 experts).
+pub fn run_moe_bench() -> bool {
+    use kdiff::cuda_core::DeviceBuffer;
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+    let ox = format!("{root}/candle-quantized/candle_quantized.ptx");
+    let mut g = G { h: Harness::new(&ox, &ox), t: Tally::default(), rng: Rng(0xbe9c), per_entry: Default::default(), srate: 16, fails: Default::default() };
+    let st = g.h.stream.clone();
+    for (q, qn) in [(&NVFP4, "nvfp4"), (&IQ4_NL, "iq4_nl"), (&IQ3_XXS, "iq3_xxs"), (&IQ2_S, "iq2_s"), (&Q3_K, "q3k")] {
+        for &(n, k, dim1_one) in &[(2304usize, 2304usize, true), (2304, 1152, false)] {
+            if k % q.qk != 0 { continue; }
+            let experts = 128usize;
+            let w = g.blocks(q, experts * n * k / q.qk, 256);
+            let k_padded = k.div_ceil(512) * 512;
+            for &batch in &[1usize, 8] {
+                let topk = 8usize;
+                let rows = if dim1_one { batch } else { batch * topk };
+                let xin = g.blocks(&Q8_1, rows * k_padded / 32, 64);
+                // realistic sharing (Inkling verify: ~30 distinct experts for 8 x top-8), a different set per launch so the
+                // 128 experts' weights (more than L2) come from DRAM as in the model
+                const ROUTINGS: usize = 16;
+                let mut ids: Vec<u32> = Vec::new();
+                for _ in 0..ROUTINGS {
+                    let pool: Vec<u32> = (0..30).map(|_| (g.rng.next() % experts as u64) as u32).collect();
+                    for t in 0..batch {
+                        let mut row: Vec<u32> = Vec::new();
+                        while row.len() < topk {
+                            let e = pool[(g.rng.next() % if batch == 1 { 30 } else { 30 }) as usize];
+                            if !row.contains(&e) { row.push(e); }
+                        }
+                        let _ = t;
+                        ids.extend(row);
+                    }
+                }
+                let out = vec![0u8; batch * topk * n * 4];
+                let d: Vec<DeviceBuffer<u8>> = [w.clone(), xin, as_bytes(&ids), out].iter().map(|b| DeviceBuffer::from_host(&st, b).unwrap()).collect();
+                let mut line = format!("moebench {qn} n={n} k={k} batch={batch}:");
+                for (variant, rpb) in [("", 1u32), ("wr_", 4)] {
+                    let name = format!("indexed_moe_forward_{variant}{qn}_q8_1");
+                    let mut vals: Vec<Vec<[u8; 8]>> = (0..ROUTINGS).map(|r| {
+                        [d[0].cu_deviceptr(), d[1].cu_deviceptr(), d[2].cu_deviceptr() + (r * batch * topk * 4) as u64, d[3].cu_deviceptr()].iter().map(|p| p.to_le_bytes())
+                            .chain([n as i32, k as i32, batch as i32, topk as i32, k_padded as i32, if dim1_one { 1 } else { topk as i32 }].iter().map(|v| (*v as u32 as u64).to_le_bytes()))
+                            .collect()
+                    }).collect();
+                    let mut ptrs: Vec<Vec<*mut std::ffi::c_void>> = vals.iter_mut().map(|v| v.iter_mut().map(|x| x.as_mut_ptr() as *mut std::ffi::c_void).collect()).collect();
+                    let f = g.h.oxide.load_function(&name).unwrap();
+                    let grid = ((n as u32).div_ceil(rpb), batch as u32, topk as u32);
+                    for r in 0..ROUTINGS { unsafe { kdiff::cuda_core::simt::launch_kernel_on_stream(&f, grid, (32, 4, 1), 0, &st, &mut ptrs[r]).unwrap(); } }
+                    st.synchronize().unwrap();
+                    let reps = 96;
+                    let t0 = std::time::Instant::now();
+                    for r in 0..reps { unsafe { kdiff::cuda_core::simt::launch_kernel_on_stream(&f, grid, (32, 4, 1), 0, &st, &mut ptrs[r % ROUTINGS]).unwrap(); } }
+                    st.synchronize().unwrap();
+                    line += &format!(" {}{:.1}us", if variant.is_empty() { "task " } else { variant }, t0.elapsed().as_secs_f64() * 1e6 / reps as f64);
+                }
+                println!("{line}");
+            }
+        }
+    }
+    true
+}
+
 pub fn run(args: Vec<String>) -> bool {
+    if args.iter().any(|a| a == "wrcheck") {
+        return run_wr_check();
+    }
+    if args.iter().any(|a| a == "moebench") {
+        return run_moe_bench();
+    }
     if args.iter().any(|a| a == "iqmoe") {
         return run_iq_moe();
     }

@@ -288,6 +288,7 @@ impl Qwen3_5Model {
                 yarn_rope_config: self.text.yarn_rope_config.as_ref(),
                 device: &self.text.device,
                 dtype: self.text.dtype,
+                host_selector_codebooks: false,
             },
             false,
         )?;

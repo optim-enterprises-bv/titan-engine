@@ -2229,6 +2229,62 @@ pub fn i3s_grid(i: u32) -> u32 {
         }
     }
 
+    /// `indexed_moe_forward` with one warp per output row: grid (ceil(n / 4), batch, topk), block (32, 4). Each lane
+    /// strides the row's (quant block, sub-block) slices, then a warp butterfly; no thread of the block idles on short
+    /// rows (the per-task kernel spends a whole block of 128 threads on one row).
+    #[device]
+    #[inline(always)]
+    pub unsafe fn moe_wr<const FMT: u32>(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32,
+                                        n: i32, k: i32, _batch: i32, _topk: i32, k_padded: i32, input_dim1: i32) {
+        let current_batch = thread::blockIdx_y() as i32;
+        let current_topk = thread::blockIdx_z() as i32;
+        let task_id = current_batch.wrapping_mul(thread::gridDim_z() as i32).wrapping_add(current_topk);
+        let row0 = (thread::blockIdx_x() as i32) * 4 + thread::threadIdx_y() as i32;
+        if row0 >= n {
+            return;
+        }
+        let input_idx = if input_dim1 == 1 { current_batch } else { task_id };
+        let expert_id = *indices.offset(task_id as isize);
+        let (qk, qi, vdr, bs) = fmt_params::<FMT>();
+        let weight_expert_stride = ((n.wrapping_mul(k) as i64 as u64) / qk as u64).wrapping_mul(bs as u64);
+        let input_task_stride = (k_padded as i64 as u64 / 32).wrapping_mul(36);
+        let xw = w.wrapping_add((expert_id as u64).wrapping_mul(weight_expert_stride) as usize);
+        let xq = xin.wrapping_add((input_idx as i64 as u64).wrapping_mul(input_task_stride) as usize);
+        let outp = out.wrapping_add((task_id as i64 as u64).wrapping_mul(n as i64 as u64) as usize);
+        let lane = thread::threadIdx_x() as i32;
+        let bpr = k / qk;
+        let per = qi / vdr;
+        let slices = bpr * per;
+        let mut tmp = 0f32;
+        let mut s = lane;
+        while s < slices {
+            let kbx = s / per;
+            let kqs = (vdr * (s % per)) as usize;
+            let xb = xw.offset((kbx + row0 * bpr) as isize * bs as isize);
+            let yb = xq.offset((kbx * (qk / 32)) as isize * 36);
+            tmp = mmvq_acc::<FMT>(tmp, xb, yb, kqs);
+            s += 32;
+        }
+        tmp = warp_sum(tmp);
+        if lane == 0 {
+            *outp.offset(row0 as isize) = tmp;
+        }
+    }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_iq2_xxs_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<11>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_iq3_xxs_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<18>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_iq4_xs_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<23>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_iq2_xs_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<17>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_iq2_s_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<22>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_q2k_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<5>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_q3k_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<6>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_q4k_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<7>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_q5k_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<8>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_q6k_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<9>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_q8_0_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<4>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_iq4_nl_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<20>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_iq3_s_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<21>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+    #[kernel] pub unsafe fn indexed_moe_forward_wr_nvfp4_q8_1(w: *const u8, xin: *const u8, indices: *const u32, out: *mut f32, n: i32, k: i32, batch: i32, topk: i32, k_padded: i32, input_dim1: i32) { moe_wr::<40>(w, xin, indices, out, n, k, batch, topk, k_padded, input_dim1) }
+
     /// Per-block isolation: one vec_dot value for a given (kbx, iqs), same pointer
     /// arithmetic as the real caller. Pairs with reference/iq_moe's iq_dbg_vdot_*.
     /// Piece-by-piece IQ2_XXS dump: mirrors iq_probe_iq2_xxs in reference/iq_moe so the two can

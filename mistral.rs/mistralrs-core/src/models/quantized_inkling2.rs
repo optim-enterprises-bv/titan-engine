@@ -34,6 +34,7 @@ use crate::kv_cache::{
 use crate::layers::QRmsNorm;
 use crate::paged_attention::AttentionImplementation;
 use crate::pipeline::{EitherCache, ModelForwardContext, RecurrentBatchKind, RecurrentMetadata};
+use crate::speculative::dflash::{CtxAppend, DFlashDraftModel, DFlashLoadTarget};
 use crate::utils::model_config as ModelConfig;
 use crate::utils::progress::{new_multi_progress, NiceProgressBar};
 
@@ -67,6 +68,14 @@ const CTRL_FFN: usize = 3;
 const FUSED_ATTN_MAX_T: usize = PREFILL_CHUNK;
 /// Expert chunks of at least this many tokens run gate/up per expert through MMQ instead of the indexed GEMV.
 const EXPERT_MMQ_MIN_TOKENS: usize = 32;
+
+/// `INKLING_EXPERT_MMQ_MIN_TOKENS`: fewest rows that take the tensor-core expert paths (default 32).
+fn expert_mmq_min_tokens() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        mistralrs_quant::titan_cfg::var("INKLING_EXPERT_MMQ_MIN_TOKENS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(EXPERT_MMQ_MIN_TOKENS)
+    })
+}
 
 fn value_u64(v: &Value) -> Option<u64> {
     Some(match v {
@@ -383,9 +392,11 @@ fn rms_rows(x: &Tensor, eps: f64) -> Result<Tensor> {
 }
 
 /// One layer visit's convolution state: the gathered history (`None` when fresh) and the next one, `(n, C, taps - 1)`.
+/// `full` collects each convolution's history plus inputs `(n, c, taps - 1 + t)` when a verification records them.
 struct ConvCtx {
     input: Option<Tensor>,
     out: Tensor,
+    full: Option<Vec<Tensor>>,
 }
 
 /// `x @ w.t()` for `x` `(.., K)` and an F32 weight `w` `(N, K)`: flattened to 2-D so the GEMV sees the transposed
@@ -413,6 +424,14 @@ impl Conv {
     fn run(&self, cur: &Tensor, cx: &mut ConvCtx, off: usize, dynamic: Option<(&Tensor, usize)>) -> Result<Tensor> {
         let (n, _, c) = cur.dims3()?;
         let taps = self.w.dim(1)?;
+        if cx.full.is_some() {
+            let hist = match &cx.input {
+                Some(s) => s.narrow(1, off, c)?,
+                None => Tensor::zeros((n, c, taps - 1), DType::F32, cur.device())?,
+            };
+            let x = Tensor::cat(&[&hist, &cur.to_dtype(DType::F32)?.transpose(1, 2)?.contiguous()?], 2)?;
+            cx.full.as_mut().expect("checked").push(x);
+        }
         #[cfg(feature = "cuda")]
         if cur.device().is_cuda() && taps <= crate::titan_inkling::CONV_MAX_TAPS && fused_part("CONV") {
             let denom = (((if dynamic.is_some() { 2 } else { 1 }) * taps + 1) as f64).sqrt();
@@ -569,6 +588,10 @@ pub struct ModelWeights {
     hp: Hp,
     /// Prefix-cache resume points saved during the prompt passes of each recurrent slot.
     prefix_points: Mutex<HashMap<usize, Vec<Arc<HybridPrefixPoint>>>>,
+    /// DFlash drafter (`TITAN_DFLASH`).
+    spec: Option<Spec>,
+    /// Per layer visit, the convolution histories plus inputs of the running verification.
+    conv_rec: Mutex<Option<Vec<(usize, Tensor)>>>,
 }
 
 /// A sliding-window ring's snapshot with its retained rows on the host.
@@ -676,6 +699,18 @@ impl Moe {
             self.select_bias.as_ref(),
             None,
         )?;
+        if tokens > 1 && tokens <= PROF_VERIFY_MAX_ROWS && mistralrs_quant::titan_cfg::flag("INKLING_PROFILE", false) {
+            let ids = topk.indices.flatten_all()?.to_vec1::<u32>()?;
+            let unique = ids.iter().collect::<std::collections::HashSet<_>>().len();
+            static SHARE: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+            let mut sh = SHARE.lock().expect("share");
+            sh.0 += 1;
+            sh.1 += ids.len() as u64;
+            sh.2 += unique as u64;
+            if sh.0 % 2048 == 0 {
+                tracing::info!("inkling2 profile verify experts: {} rows avg, {:.1} pairs, {:.1} unique experts per visit", tokens, sh.1 as f64 / sh.0 as f64, sh.2 as f64 / sh.0 as f64);
+            }
+        }
         let ExpertWeights::PerExpert { gate_up, down } = &self.experts.w else {
             return self.forward_indexed(&flat, &topk, hp)?.reshape((n, t, e));
         };
@@ -789,7 +824,7 @@ impl Moe {
         {
             let (tokens, e) = flat.dims2()?;
             let (QMatMul::QTensor(wgu), QMatMul::QTensor(wd)) = (gate_up, down) else { return Ok(None) };
-            if tokens < EXPERT_MMQ_MIN_TOKENS
+            if tokens < expert_mmq_min_tokens()
                 || !flat.device().is_cuda()
                 || !fused_part("EXPERT_GROUPED")
                 || !fused_part("SITU")
@@ -836,7 +871,7 @@ impl Moe {
         {
             let (tokens, e) = flat.dims2()?;
             let (QMatMul::QTensor(wgu), QMatMul::QTensor(wd)) = (gate_up, down) else { return Ok(None) };
-            if tokens < EXPERT_MMQ_MIN_TOKENS
+            if tokens < expert_mmq_min_tokens()
                 || !flat.device().is_cuda()
                 || !fused_part("EXPERT_MMQ")
                 || !mistralrs_quant::supports_llama_mmq(wgu.dtype())
@@ -901,7 +936,7 @@ impl Moe {
         {
             let (tokens, _) = flat.dims2()?;
             let QMatMul::QTensor(w) = gate_up else { return Ok(None) };
-            if tokens < EXPERT_MMQ_MIN_TOKENS || !flat.device().is_cuda() || !fused_part("EXPERT_MMQ") {
+            if tokens < expert_mmq_min_tokens() || !flat.device().is_cuda() || !fused_part("EXPERT_MMQ") {
                 return Ok(None);
             }
             let k = hp.top_k;
@@ -1152,8 +1187,10 @@ impl ModelConfig::FromGGUF for ModelWeights {
             device: device.clone(),
             cache: EitherCache::Hybrid(Arc::new(Mutex::new(cache))),
             max_seq_len: hp.max_seq_len,
+            spec: Spec::load(&hp, device)?,
             hp,
             prefix_points: Mutex::new(HashMap::new()),
+            conv_rec: Mutex::new(None),
         })
     }
 }
@@ -1176,7 +1213,49 @@ impl ModelWeights {
             }
         }
         let starts = ctx.seqlen_offsets().to_vec();
-        let x = self.forward_trunk(input_ids, &starts, ctx, fresh)?;
+        let slot = state_slot(ctx);
+        let (b, t) = input_ids.dims2()?;
+        // a decode step carrying staged draft tokens: every row's logits, and what a rollback needs
+        let verify = !prefill && t > 1 && self.spec.is_some();
+        if verify && b != 1 {
+            candle_core::bail!("inkling2: speculative verification runs one sequence per step, got {b}");
+        }
+        if prefill && starts.first() == Some(&0) {
+            if let (Some(spec), Some(slot)) = (&self.spec, slot) {
+                spec.reset(slot);
+            }
+        }
+        *self.conv_rec.lock().expect("conv record poisoned") = verify.then(Vec::new);
+        if verify && mistralrs_quant::titan_cfg::flag("INKLING_MEMLOG", false) {
+            tracing::info!("inkling2 dflash memlog: verify at {}, {} MiB free", starts[0], device_free_bytes(&self.device).unwrap_or(0) >> 20);
+        }
+        let timer = (verify && dflash_time()).then(|| {
+            let _ = self.device.synchronize();
+            std::time::Instant::now()
+        });
+        let out = self.forward_trunk(input_ids, &starts, ctx, fresh, self.spec.is_some() && b == 1);
+        let conv = self.conv_rec.lock().expect("conv record poisoned").take();
+        let (x, taps) = out?;
+        if let (Some(spec), Some(slot), Some(taps)) = (&self.spec, slot, taps) {
+            spec.push_rows(slot, starts[0], taps);
+            if verify {
+                let conv = conv.unwrap_or_default();
+                spec.rows.lock().expect("spec rows poisoned").verify = Some(Verify { start: starts[0], rows: t, slot, conv });
+            }
+        }
+        if verify {
+            let logits = self.head(&x)?;
+            if let (Some(t), Some(spec)) = (timer, &self.spec) {
+                self.device.synchronize()?;
+                spec.rows.lock().expect("spec rows poisoned").verify_secs += t.elapsed().as_secs_f64();
+            }
+            if dflash_debug() {
+                let picks = logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
+                let ids = input_ids.flatten_all()?.to_vec1::<u32>()?;
+                tracing::info!("inkling2 dflash debug: verify at {} rows {ids:?} target picks {picks:?}", starts[0]);
+            }
+            return Ok(logits);
+        }
         let x = ctx.logits(&x)?;
         self.head(&x)
     }
@@ -1198,7 +1277,11 @@ impl ModelWeights {
         let kind = ctx.recurrent_batch_kind().expect("prefill");
         let chunk = prefill_chunk();
         let slot = prefix_slot(ctx);
+        let rec_slot = state_slot(ctx);
         if base0 == 0 {
+            if let (Some(spec), Some(slot)) = (&self.spec, rec_slot) {
+                spec.reset(slot);
+            }
             if let Some(slot) = slot {
                 self.prefix_points.lock().expect("prefix points poisoned").remove(&slot);
             }
@@ -1231,7 +1314,13 @@ impl ModelWeights {
                     tracing::info!("inkling2 prefill: chunk at {start} of {total}, {} MiB free", free >> 20);
                 }
             }
-            let x = self.forward_trunk(&input_ids.narrow(1, start, len)?, &offsets, &mut chunk_ctx, start == 0 && base0 == 0)?;
+            let capture = self.spec.is_some() && b == 1;
+            let (x, taps) = self.forward_trunk(&input_ids.narrow(1, start, len)?, &offsets, &mut chunk_ctx, start == 0 && base0 == 0, capture)?;
+            if let (Some(spec), Some(slot), Some(taps)) = (&self.spec, rec_slot, taps) {
+                // prompt rows wait for the first draft in host memory: next to a long prompt's working set the drafter's
+                // context projections would not fit, and VRAM is free again once the prompt is done
+                spec.push_rows(slot, base0 + start, taps.to_device(&Device::Cpu)?);
+            }
             if is_last {
                 out = Some(self.head(&chunk_ctx.logits(&x)?)?);
             }
@@ -1262,9 +1351,16 @@ impl ModelWeights {
         starts: &[usize],
         ctx: &mut ModelForwardContext<'_>,
         fresh: bool,
-    ) -> Result<Tensor> {
+        capture: bool,
+    ) -> Result<(Tensor, Option<Tensor>)> {
         let hp = &self.hp;
         let t = input_ids.dim(1)?;
+        let want: &[usize] = match (&self.spec, capture) {
+            (Some(spec), true) => &spec.tap_visits,
+            _ => &[],
+        };
+        let mut caught = Vec::with_capacity(want.len() + 1);
+        let mut v = 0usize;
         let pos = self.positions(starts, t)?;
         let md = ctx
             .recurrent_metadata()
@@ -1287,11 +1383,13 @@ impl ModelWeights {
         match &hp.lp {
             None => {
                 for il in 0..hp.n_phys {
+                    tap(&mut caught, want, &mut v, &x);
                     x = run(il, il, x, &mut blocks, None)?;
                 }
             }
             Some(lp) => {
                 for il in 0..lp.start {
+                    tap(&mut caught, want, &mut v, &x);
                     x = run(il, il, x, &mut blocks, None)?;
                 }
                 let prelude = x.clone();
@@ -1307,6 +1405,7 @@ impl ModelWeights {
                     }
                     for ip in lp.start..lp.end {
                         let slot = if pass == 0 { ip } else { hp.n_phys + (pass - 1) * (lp.end - lp.start) + (ip - lp.start) };
+                        tap(&mut caught, want, &mut v, &x);
                         x = match &messages {
                             None => run(slot, ip, x, &mut blocks, None)?,
                             Some((bank, bank_out)) => {
@@ -1318,13 +1417,21 @@ impl ModelWeights {
                     }
                 }
                 for il in lp.end..hp.n_phys {
+                    tap(&mut caught, want, &mut v, &x);
                     x = run(il, il, x, &mut blocks, None)?;
                 }
             }
         }
         drop(hybrid);
         let out = take(&mix(&blocks, &x, &self.output_res_query)?, 0)?;
-        self.output_norm.forward(&out)
+        let out = self.output_norm.forward(&out)?;
+        if want.is_empty() {
+            return Ok((out, None));
+        }
+        // (rows, taps, E): the inputs of the tapped visits, then the final norm output
+        caught.push(out.clone());
+        let taps = Tensor::stack(&caught, 2)?.squeeze(0)?.to_dtype(DType::BF16)?;
+        Ok((out, Some(taps)))
     }
 
     /// One layer visit. `ip` is the physical layer index used for the block bookkeeping.
@@ -1342,7 +1449,7 @@ impl ModelWeights {
         pos: &Positions,
     ) -> Result<Tensor> {
         let hp = &self.hp;
-        let mut prof = Prof::new(cur.device());
+        let mut prof = Prof::new(cur.device(), cur.dim(1)?);
         let il = hp.phys(slot);
         let layer = &self.layers[il];
         let a = &layer.attn;
@@ -1361,6 +1468,7 @@ impl ModelWeights {
         let mut cx = ConvCtx {
             input: if fresh { None } else { Some(pool.gather_conv_state(&indices)?.to_dtype(DType::F32)?.contiguous()?) },
             out: Tensor::zeros((n, hp.conv_channels(), hp.conv_k - 1), DType::F32, cur.device())?,
+            full: self.conv_rec.lock().expect("conv record poisoned").is_some().then(Vec::new),
         };
 
         prof.mark("inputs");
@@ -1456,6 +1564,12 @@ impl ModelWeights {
 
         prof.mark("hist");
         pool.scatter_conv_state_with_host_indices(&indices, md.state_indices_host(), &cx.out.to_dtype(pool.conv_dtype())?)?;
+        if let Some(full) = cx.full.take() {
+            let full = Tensor::cat(&full, 1)?;
+            if let Some(rec) = self.conv_rec.lock().expect("conv record poisoned").as_mut() {
+                rec.push((slot, full));
+            }
+        }
         prof.mark("end");
         Ok(cur)
     }
@@ -1565,17 +1679,20 @@ struct Prof {
     dev: Option<Device>,
     last: std::time::Instant,
     cur: &'static str,
+    /// 0: one-row decode visits, 1: verification visits (2..=PROF_VERIFY_MAX_ROWS rows); prompt chunks are not profiled.
+    kind: usize,
 }
 
-static PROF_ACC: Mutex<Option<(HashMap<&'static str, f64>, u64)>> = Mutex::new(None);
+const PROF_VERIFY_MAX_ROWS: usize = 16;
+static PROF_ACC: Mutex<[Option<(HashMap<&'static str, f64>, u64)>; 2]> = Mutex::new([None, None]);
 
 impl Prof {
-    fn new(dev: &Device) -> Self {
-        let on = mistralrs_quant::titan_cfg::flag("INKLING_PROFILE", false);
+    fn new(dev: &Device, rows: usize) -> Self {
+        let on = rows <= PROF_VERIFY_MAX_ROWS && mistralrs_quant::titan_cfg::flag("INKLING_PROFILE", false);
         if on {
             let _ = dev.synchronize();
         }
-        Self { dev: on.then(|| dev.clone()), last: std::time::Instant::now(), cur: "pre" }
+        Self { dev: on.then(|| dev.clone()), last: std::time::Instant::now(), cur: "pre", kind: usize::from(rows > 1) }
     }
     fn mark(&mut self, next: &'static str) {
         let Some(dev) = &self.dev else { return };
@@ -1583,7 +1700,7 @@ impl Prof {
         let now = std::time::Instant::now();
         let dt = now.duration_since(self.last).as_secs_f64();
         let mut acc = PROF_ACC.lock().expect("prof");
-        let (map, visits) = acc.get_or_insert_with(|| (HashMap::new(), 0));
+        let (map, visits) = acc[self.kind].get_or_insert_with(|| (HashMap::new(), 0));
         *map.entry(self.cur).or_default() += dt;
         if next == "end" {
             *visits += 1;
@@ -1592,7 +1709,7 @@ impl Prof {
                 v.sort_by(|a, b| b.1.total_cmp(&a.1));
                 let total: f64 = v.iter().map(|x| x.1).sum();
                 let parts: Vec<String> = v.iter().map(|(k, t)| format!("{k} {:.0}us", 1e6 * t / *visits as f64)).collect();
-                tracing::info!("inkling2 profile ({visits} visits, {:.0}us/visit): {}", 1e6 * total / *visits as f64, parts.join(", "));
+                tracing::info!("inkling2 profile {} ({visits} visits, {:.0}us/visit): {}", ["decode", "verify"][self.kind], 1e6 * total / *visits as f64, parts.join(", "));
             }
         }
         self.last = now;
@@ -1800,6 +1917,9 @@ impl ModelWeights {
         }
         hybrid.titan_restore_slot(slot, &point.gdn)?;
         drop(hybrid);
+        if let Some(spec) = &self.spec {
+            spec.reset(slot);
+        }
         *seq.normal_cache() = caches;
         tracing::debug!(
             "inkling2 prefix restore at {q}: {in_place} layers in place, {} -> {} MiB free",
@@ -1811,5 +1931,356 @@ impl ModelWeights {
             .expect("prefix points poisoned")
             .insert(slot, entry.points.iter().filter(|p| p.len <= q).cloned().collect());
         Ok(())
+    }
+}
+
+/// The recurrent slot of a one-sequence step.
+fn state_slot(ctx: &ModelForwardContext<'_>) -> Option<usize> {
+    match ctx.recurrent_metadata()?.state_indices_host()? {
+        [slot] => Some(*slot as usize),
+        _ => None,
+    }
+}
+
+/// Keeps `x` when visit `v` is one the drafter taps, then counts the visit.
+fn tap(caught: &mut Vec<Tensor>, want: &[usize], v: &mut usize, x: &Tensor) {
+    if want.contains(v) {
+        caught.push(x.clone());
+    }
+    *v += 1;
+}
+
+/// `TITAN_DFLASH=<dir>`: a DFlash2 drafter for this model (Inkling-2-Mini-DFlash2) proposes the tokens a step verifies.
+fn dflash_dir() -> Option<String> {
+    mistralrs_quant::titan_cfg::var("TITAN_DFLASH").ok().filter(|v| !v.trim().is_empty())
+}
+
+/// `TITAN_DFLASH_N`: draft tokens per step, at most the drafter's block size minus one (the default).
+fn dflash_n() -> Option<usize> {
+    mistralrs_quant::titan_cfg::var("TITAN_DFLASH_N").ok().and_then(|v| v.trim().parse().ok()).filter(|&n| n > 0)
+}
+
+/// `TITAN_DFLASH_DEBUG=1`: log every draft and the target's picks for its verification rows.
+fn dflash_debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_DEBUG").is_ok_and(|v| v == "1"))
+}
+
+/// `TITAN_DFLASH_DEBUG=time`: device-synchronized timings of drafting and verification (slows both down).
+fn dflash_time() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_DEBUG").is_ok_and(|v| v == "time"))
+}
+
+/// Context rows the drafter keeps: its sliding window plus a block.
+const DRAFT_CONTEXT_ROWS: usize = 2048 + 16;
+/// Verification steps between acceptance log lines.
+const SPEC_LOG_EVERY: u64 = 200;
+
+/// A running verification: its first position, rows, recurrent slot, and per layer visit the convolution
+/// histories plus inputs `(1, C, taps - 1 + rows)` to take the state after any kept row from.
+struct Verify {
+    start: usize,
+    rows: usize,
+    slot: usize,
+    conv: Vec<(usize, Tensor)>,
+}
+
+#[derive(Default)]
+struct SpecRows {
+    /// Per recurrent slot, tap rows `(first position, (rows, taps, E))` the drafter's context has not taken yet.
+    pending: HashMap<usize, Vec<(usize, Tensor)>>,
+    verify: Option<Verify>,
+    steps: u64,
+    drafted: u64,
+    accepted: u64,
+    /// `TITAN_DFLASH_DEBUG=time`: synchronized wall time of drafting and of verification forwards.
+    draft_secs: f64,
+    verify_secs: f64,
+}
+
+impl SpecRows {
+    fn pending_end(&self, slot: usize) -> Option<usize> {
+        let (start, rows) = self.pending.get(&slot)?.last()?;
+        Some(start + rows.dim(0).ok()?)
+    }
+
+    /// Drops the pending rows at positions `len..`.
+    fn truncate(&mut self, slot: usize, len: usize) -> Result<()> {
+        let Some(list) = self.pending.get_mut(&slot) else {
+            return Ok(());
+        };
+        list.retain(|(start, _)| *start < len);
+        if let Some((start, rows)) = list.last_mut() {
+            let keep = len - *start;
+            if rows.dim(0)? > keep {
+                *rows = rows.narrow(0, 0, keep)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Spec {
+    drafter: DFlashDraftModel,
+    n_draft: usize,
+    /// Layer visits whose input the drafter reads; its last tap is the final norm output.
+    tap_visits: Vec<usize>,
+    /// `(vocab,)`: 0 on the real vocabulary, -inf on the padding the drafter's selector must not pick.
+    vocab_mask: Tensor,
+    rows: Arc<Mutex<SpecRows>>,
+}
+
+impl Spec {
+    fn load(hp: &Hp, device: &Device) -> Result<Option<Self>> {
+        let Some(dir) = dflash_dir() else {
+            return Ok(None);
+        };
+        let n_visits = hp.n_slots();
+        let mut config = crate::speculative::MtpConfig::new(dir.clone(), None);
+        // greedy drafts: the verifier keeps the target's distribution either way
+        config.draft_sampling_method = crate::speculative::MtpDraftSamplingMethod::Greedy;
+        let drafter = DFlashDraftModel::load(
+            &config,
+            DFlashLoadTarget {
+                num_layers: n_visits + 1,
+                hidden_size: hp.n_embd,
+                yarn_rope_config: None,
+                device,
+                dtype: DType::BF16,
+                // 206 MiB of codebooks would leave too little VRAM for a long prompt next to a 128k KV cache
+                host_selector_codebooks: true,
+            },
+            false,
+        )?;
+        let ids = drafter.target_layer_ids.clone();
+        if ids.last() != Some(&n_visits) || ids.windows(2).any(|w| w[0] >= w[1]) {
+            candle_core::bail!("inkling2 dflash: tap layers {ids:?} must be increasing and end at the final norm ({n_visits})");
+        }
+        let block = drafter.block_size();
+        let n_draft = dflash_n().unwrap_or(block - 1).min(block - 1);
+        let raw = std::fs::read_to_string(std::path::Path::new(&dir).join("config.json")).map_err(candle_core::Error::wrap)?;
+        let vocab = serde_json::from_str::<serde_json::Value>(&raw)
+            .map_err(candle_core::Error::wrap)?
+            .get("vocab_size")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| candle_core::Error::msg("inkling2 dflash: drafter config has no vocab_size"))? as usize;
+        let mask = (0..vocab).map(|i| if i < hp.vocab_unpadded { 0f32 } else { f32::NEG_INFINITY }).collect::<Vec<_>>();
+        tracing::info!(
+            "inkling2: DFlash drafter {dir} (block {block}, {n_draft} drafts, taps {ids:?}, selector {})",
+            drafter.has_selector()
+        );
+        Ok(Some(Self {
+            drafter,
+            n_draft,
+            tap_visits: ids[..ids.len() - 1].to_vec(),
+            vocab_mask: Tensor::from_vec(mask, vocab, device)?,
+            rows: Arc::new(Mutex::new(SpecRows::default())),
+        }))
+    }
+
+    /// A new sequence in `slot`: its rows start over.
+    fn reset(&self, slot: usize) {
+        self.drafter.release_seqs(&[slot]);
+        let mut st = self.rows.lock().expect("spec rows poisoned");
+        st.pending.remove(&slot);
+        if st.verify.as_ref().is_some_and(|v| v.slot == slot) {
+            st.verify = None;
+        }
+    }
+
+    /// Move the pending tap rows of `slot` (which must end at `end`) into the drafter's context; a gap restarts it.
+    fn feed(&self, slot: usize, end: usize) -> Result<()> {
+        let drafter = &self.drafter;
+        let Some(list) = self.rows.lock().expect("spec rows poisoned").pending.remove(&slot) else {
+            return Ok(());
+        };
+        if list.iter().any(|(_, rows)| rows.device().is_cpu()) {
+            // the first draft after a prompt: the prompt's scratch is still held by the stream pool
+            crate::titan_swap::trim_pool(drafter.device());
+            if mistralrs_quant::titan_cfg::flag("INKLING_MEMLOG", false) {
+                if let Ok(Some(a)) = crate::utils::memory_usage::MemoryUsage.query_cuda_allocator(drafter.device()) {
+                    let pool = a.async_pool.map(|p| (p.current.reserved >> 20, p.current.used >> 20));
+                    tracing::info!("inkling2 dflash memlog: first feed after a prompt: device free {} MiB, pool (reserved, used) {pool:?} MiB", a.available >> 20);
+                }
+            }
+        }
+        let first = list.first().map(|(s, _)| *s).unwrap_or(end);
+        let last = list.last().map(|(s, r)| s + r.dim(0).unwrap_or(0)).unwrap_or(end);
+        if last != end {
+            drafter.release_seqs(&[slot]);
+            return Ok(());
+        }
+        let from = match drafter.ctx_next_pos(slot) {
+            Some(next) if next >= first && next <= end => next,
+            _ => {
+                drafter.release_seqs(&[slot]);
+                first
+            }
+        };
+        if from >= end {
+            return Ok(());
+        }
+        // one append for the whole window (joined where it lies): growing the context piece by piece after a long
+        // prompt fragmented the freshly trimmed pool until a small allocation failed
+        let dev = drafter.device().clone();
+        let on_host = list.iter().any(|(_, rows)| rows.device().is_cpu());
+        let mut parts = Vec::with_capacity(list.len());
+        for (start, rows) in &list {
+            let len = rows.dim(0)?;
+            if start + len <= from {
+                continue;
+            }
+            let skip = from.saturating_sub(*start);
+            let part = rows.narrow(0, skip, len - skip)?;
+            parts.push(if on_host { part.to_device(&Device::Cpu)? } else { part });
+        }
+        let all = Tensor::cat(&parts, 0)?.to_device(&dev)?; // (R, taps, E)
+        let r = all.dim(0)?;
+        let taps = (0..all.dim(1)?).map(|i| all.narrow(1, i, 1)?.squeeze(1)?.unsqueeze(0)).collect::<Result<Vec<_>>>()?;
+        drafter.append_ctx_batch(&taps, (0..r as u32).collect(), &[CtxAppend { seq_id: slot, rows: r, start_pos: from }])
+    }
+
+    /// Tap rows `(rows, taps, E)` of positions `start..` from a forward; keeps the drafter's context window of them.
+    fn push_rows(&self, slot: usize, start: usize, taps: Tensor) {
+        let mut st = self.rows.lock().expect("spec rows poisoned");
+        if st.pending_end(slot).is_some_and(|end| end != start) {
+            st.pending.remove(&slot);
+        }
+        let list = st.pending.entry(slot).or_default();
+        list.push((start, taps));
+        let mut total: usize = list.iter().map(|(_, r)| r.dim(0).unwrap_or(0)).sum();
+        while total > DRAFT_CONTEXT_ROWS && list.len() > 1 {
+            total -= list.remove(0).1.dim(0).unwrap_or(0);
+        }
+    }
+}
+
+impl ModelWeights {
+    pub(crate) fn has_dflash(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    pub(crate) fn dflash_draft_len(&self) -> Option<usize> {
+        self.spec.as_ref().map(|s| s.n_draft)
+    }
+
+    /// Drafts after `toks` (the last one, at position `pos_c`, is the anchor the step samples from).
+    pub(crate) fn speculative_draft(&self, slot: usize, toks: &[u32], pos_c: usize, max_len: usize) -> Result<Vec<u32>> {
+        let Some(spec) = &self.spec else {
+            return Ok(Vec::new());
+        };
+        let n = spec.n_draft.min(max_len).min(self.max_seq_len.saturating_sub(pos_c + 2));
+        if n == 0 || toks.len() != pos_c + 1 {
+            return Ok(Vec::new());
+        }
+        let drafter = &spec.drafter;
+        let timer = dflash_time().then(|| {
+            let _ = self.device.synchronize();
+            std::time::Instant::now()
+        });
+        let memlog = mistralrs_quant::titan_cfg::flag("INKLING_MEMLOG", false);
+        if memlog {
+            tracing::info!("inkling2 dflash memlog: draft at {pos_c}, before feed {} MiB free", device_free_bytes(&self.device).unwrap_or(0) >> 20);
+        }
+        spec.feed(slot, pos_c)?;
+        if memlog {
+            tracing::info!("inkling2 dflash memlog: draft at {pos_c}, after feed {} MiB free", device_free_bytes(&self.device).unwrap_or(0) >> 20);
+        }
+        if drafter.ctx_next_pos(slot) != Some(pos_c) {
+            return Ok(Vec::new());
+        }
+        let anchor = toks[pos_c];
+        let mut ids = vec![anchor];
+        ids.extend(std::iter::repeat_n(drafter.mask_token_id(), n));
+        let ids = Tensor::from_vec(ids, (1, n + 1), &Device::Cpu)?;
+        // the drafter was trained on the target's input embeddings, which include the embedding norm
+        let mut noise = self.tok_norm.forward(&self.tok_embeddings.forward(&ids, &self.device)?.to_dtype(DType::F32)?)?;
+        let scale = drafter.input_embedding_scale();
+        if (scale - 1.0).abs() > f64::EPSILON {
+            noise = (noise * scale)?;
+        }
+        let hidden = drafter.draft_hidden_batch(&[slot], &noise.to_dtype(DType::BF16)?, &[pos_c])?;
+        let logits = fwd(&self.output, &hidden.to_dtype(DType::F32)?.contiguous()?)?;
+        let vocab = spec.vocab_mask.dim(0)?;
+        let have = logits.dim(D::Minus1)?;
+        let logits = if have >= vocab {
+            logits.narrow(D::Minus1, 0, vocab)?
+        } else {
+            let pad = Tensor::zeros((1, n, vocab - have), DType::F32, logits.device())?;
+            Tensor::cat(&[&logits, &pad], D::Minus1)?
+        };
+        let logits = logits.broadcast_add(&spec.vocab_mask)?.contiguous()?;
+        let mut drafts = drafter.select_greedy(&hidden, &logits, &[anchor])?.into_iter().next().unwrap_or_default();
+        drafts.truncate(n);
+        if let Some(t) = timer {
+            self.device.synchronize()?;
+            spec.rows.lock().expect("spec rows poisoned").draft_secs += t.elapsed().as_secs_f64();
+        }
+        if dflash_debug() {
+            let plain = logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
+            tracing::info!("inkling2 dflash debug: draft at {pos_c} anchor {anchor} ctx {:?} drafts {drafts:?} head argmax {plain:?}", drafter.ctx_next_pos(slot));
+        }
+        Ok(drafts)
+    }
+
+    /// Rollback handle for the speculative verifier (see `speculative::unpaged`).
+    pub(crate) fn spec_rollback(&self) -> Option<Arc<dyn crate::speculative::unpaged::SpeculativeRollback>> {
+        let spec = self.spec.as_ref()?;
+        let EitherCache::Hybrid(hybrid) = &self.cache else {
+            unreachable!("inkling2 always has a hybrid cache")
+        };
+        Some(Arc::new(SpecRollback {
+            rows: spec.rows.clone(),
+            hybrid: hybrid.clone(),
+            n_slots: self.hp.n_slots(),
+            conv_hist: self.hp.conv_k - 1,
+        }))
+    }
+}
+
+struct SpecRollback {
+    rows: Arc<Mutex<SpecRows>>,
+    hybrid: Arc<Mutex<HybridCache>>,
+    n_slots: usize,
+    conv_hist: usize,
+}
+
+impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
+    /// Keep the first `keep_len` positions: attention caches truncate, convolution states take the history after
+    /// the last kept row, and the drafter's pending rows drop the rejected ones.
+    fn keep(&self, seq_id: usize, keep_len: usize) -> Result<()> {
+        let mut st = self.rows.lock().expect("spec rows poisoned");
+        let Some(rec) = st.verify.take() else {
+            return Ok(());
+        };
+        let kept = keep_len.saturating_sub(rec.start).clamp(1, rec.rows);
+        st.steps += 1;
+        st.drafted += (rec.rows - 1) as u64;
+        st.accepted += (kept - 1) as u64;
+        if st.steps.is_multiple_of(SPEC_LOG_EVERY) {
+            tracing::info!(
+                "inkling2 dflash: {} steps, {:.2} tokens per step, {:.1}% of drafts accepted, draft {:.2} ms, verify {:.2} ms per step",
+                st.steps,
+                (st.steps + st.accepted) as f64 / st.steps as f64,
+                100.0 * st.accepted as f64 / st.drafted.max(1) as f64,
+                1e3 * st.draft_secs / st.steps as f64,
+                1e3 * st.verify_secs / st.steps as f64
+            );
+        }
+        st.truncate(rec.slot, rec.start + kept)?;
+        drop(st);
+        if kept == rec.rows {
+            return Ok(());
+        }
+        let mut hybrid = self.hybrid.lock().expect("hybrid cache poisoned");
+        for (visit, full) in &rec.conv {
+            let Some(HybridLayerCache::Recurrent(pool)) = hybrid.get_mut(self.n_slots + visit) else {
+                candle_core::bail!("inkling2 rollback: visit {visit} has no convolution state");
+            };
+            let state = full.narrow(2, kept, self.conv_hist)?.to_dtype(pool.conv_dtype())?.contiguous()?;
+            pool.scatter_conv_state_for_indices(&[rec.slot as u32], &state)?;
+        }
+        hybrid.truncate_sequence_attention_to(seq_id, rec.start + kept)
     }
 }
