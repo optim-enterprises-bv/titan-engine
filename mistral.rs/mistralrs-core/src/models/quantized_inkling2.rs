@@ -1997,6 +1997,51 @@ fn dflash_time() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_DEBUG").is_ok_and(|v| v == "time"))
 }
 
+/// `TITAN_DFLASH_DUMP=<file>`: append every draft step's selector inputs (offline tree-acceptance analysis; slow).
+/// Record (little endian): u32 magic 0x55425431, pos_c, anchor, n, k, hidden, ntoks, toks[ntoks], then per draft row:
+/// f32 logsumexp, u32 ids[k], f32 logits[k] (descending), f32 hidden[hidden].
+fn dflash_dump_path() -> Option<&'static str> {
+    static P: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    P.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_DUMP").ok().filter(|v| !v.is_empty())).as_deref()
+}
+
+fn dflash_dump_step(path: &str, toks: &[u32], pos_c: usize, anchor: u32, hidden: &Tensor, logits: &Tensor) -> Result<()> {
+    use std::io::Write;
+    const K: usize = 64;
+    let logits = logits.to_dtype(DType::F32)?.squeeze(0)?.to_vec2::<f32>()?;
+    let hidden = hidden.to_dtype(DType::F32)?.squeeze(0)?.to_vec2::<f32>()?;
+    let n = logits.len();
+    let h = hidden.first().map_or(0, |r| r.len());
+    let mut out: Vec<u8> = Vec::with_capacity(32 + toks.len() * 4 + n * (4 + 8 * K + 4 * h));
+    for v in [0x5542_5431u32, pos_c as u32, anchor, n as u32, K as u32, h as u32, toks.len() as u32] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    for t in toks {
+        out.extend_from_slice(&t.to_le_bytes());
+    }
+    for (row, hrow) in logits.iter().zip(hidden.iter()) {
+        let max = row.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        let lse = max + row.iter().map(|&x| ((x - max) as f64).exp()).sum::<f64>().ln() as f32;
+        let mut idx: Vec<u32> = (0..row.len() as u32).collect();
+        idx.select_nth_unstable_by(K, |&a, &b| row[b as usize].total_cmp(&row[a as usize]));
+        idx.truncate(K);
+        idx.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]));
+        out.extend_from_slice(&lse.to_le_bytes());
+        for &i in &idx {
+            out.extend_from_slice(&i.to_le_bytes());
+        }
+        for &i in &idx {
+            out.extend_from_slice(&row[i as usize].to_le_bytes());
+        }
+        for &x in hrow {
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).map_err(candle_core::Error::wrap)?;
+    f.write_all(&out).map_err(candle_core::Error::wrap)?;
+    Ok(())
+}
+
 /// `TITAN_DFLASH_PARK_CONTEXT`: prompt steps ending at or past this position park the drafter (default 8192).
 fn dflash_park_context() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -2291,6 +2336,9 @@ impl ModelWeights {
             Tensor::cat(&[&logits, &pad], D::Minus1)?
         };
         let logits = logits.broadcast_add(&spec.vocab_mask)?.contiguous()?;
+        if let Some(path) = dflash_dump_path() {
+            dflash_dump_step(path, toks, pos_c, anchor, &hidden, &logits)?;
+        }
         let mut drafts = drafter.select_greedy(&hidden, &logits, &[anchor])?.into_iter().next().unwrap_or_default();
         drafts.truncate(n);
         if let Some(t) = timer {
