@@ -1509,6 +1509,7 @@ pub struct ModelWeights {
     graphs: super::titan_graph::SegmentGraphs,
     /// qwen4exp: the final hyper-connection mixer (it is the output norm) and the stream count
     hc_head: Option<(HcMix, usize)>,
+    ub_probe: Option<super::ubtree_probe::UbProbe>,
 }
 
 #[cfg(feature = "cuda")]
@@ -3164,7 +3165,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             recurrent_slots(),
         )?;
 
-        Ok(Self {
+        let mut model = Self {
             tok_embeddings,
             image_token_id: None,
             layers,
@@ -3182,7 +3183,13 @@ impl ModelConfig::FromGGUF for ModelWeights {
             #[cfg(feature = "cuda")]
             graphs: Default::default(),
             hc_head,
-        })
+            ub_probe: None,
+        };
+        let n_layers = model.layers.len();
+        let embed = |ids: &Tensor| model.tok_embeddings.forward(ids, &model.device);
+        let probe = super::ubtree_probe::UbProbe::load(n_layers, embedding_length, &model.device, &embed)?;
+        model.ub_probe = probe;
+        Ok(model)
     }
 }
 
@@ -3337,8 +3344,15 @@ impl ModelWeights {
             }
         }
         let mut t_fwd = std::time::Instant::now();
+        if let Some(probe) = &self.ub_probe {
+            if !prefill && input_ids.dims2()? == (1, 1) {
+                let anchor = input_ids.flatten_all()?.to_vec1::<u32>()?[0];
+                let embed = |ids: &Tensor| self.tok_embeddings.forward(ids, &self.device);
+                probe.draft(anchor, base, &embed, self.output.as_ref())?;
+            }
+        }
         #[cfg(feature = "cuda")]
-        let x = if self.graphable_decode(input_ids, ctx)? {
+        let x = if self.ub_probe.is_none() && self.graphable_decode(input_ids, ctx)? {
             if self.all_dense() && Self::dense_graphs_enabled() {
                 self.forward_trunk_graphed_dense(input_ids, ctx)?
             } else {
@@ -3611,6 +3625,9 @@ impl ModelWeights {
                     x = (d.to_dtype(x_attn.dtype())? + x_attn)?;
                 }
                 prof("d.moe", &self.device, &mut t);
+                if let Some(probe) = &self.ub_probe {
+                    probe.capture(i, &x)?;
+                }
                 continue;
             }
             let x_attn = (h + residual)?;
@@ -3635,9 +3652,15 @@ impl ModelWeights {
                 layer_dump(i, &x)?;
                 layer_dump_bin(i, ctx.seqlen_offsets().first().copied().unwrap_or(0), &x)?;
             }
+            if let Some(probe) = &self.ub_probe {
+                probe.capture(i, &x)?;
+            }
         }
 
         drop(hybrid_cache);
+        if let Some(probe) = &self.ub_probe {
+            probe.after_trunk(ctx.seqlen_offsets().first().copied().unwrap_or(0))?;
+        }
         if mtp_prof_on() && self.mtp.is_none() && x.dim(1)? == 1 {
             static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 256 == 255 {

@@ -250,7 +250,7 @@ impl DFlashConfig {
     pub fn is_dflash(&self) -> bool {
         self.architectures
             .iter()
-            .any(|a| a.contains("DFlash") || a.contains("Dflash"))
+            .any(|a| a.contains("DFlash") || a.contains("Dflash") || a.contains("UBTree"))
     }
 
     fn is_v2(&self) -> bool {
