@@ -265,6 +265,17 @@ fn mmvq_case_named(m: &Mods, t: &mut Tally, r: &mut Rng, c: &MmvqCase, rate: u64
         let wname = ox_name.replacen("iq3_s_mmvq_", "iq3_s_mmvq_w", 1);
         let w = launch(func(m.oxide, &wname), wgrid, (32, 4, 1), &pw, &slots, &bufs, &[2]);
         let _ = compare(t, &format!("{wname}: {label}"), &a, &w);
+        if c.nc >= 2 && !c.ids {
+            for r in [4u32, 8u32] {
+                let nvg = c.nrows.div_ceil(r);
+                let mut pg = Params(p.0.clone());
+                let n = pg.0.len();
+                pg.0[n - 4..].copy_from_slice(&c.nrows.to_le_bytes());
+                let gname = format!("iq3_s_mmvq_g{}r{r}", c.nc);
+                let g = launch(func(m.oxide, &gname), (nvg.div_ceil(4), c.nch_dst, c.nsamp_dst), (32, 4, 1), &pg, &slots, &bufs, &[2]);
+                let _ = compare(t, &format!("{gname}: {label}"), &a, &g);
+            }
+        }
         if c.nc == 1 {
             // bf16 out: the reference's f32 sums rounded to nearest even (NaN stays NaN), the rest untouched
             let mut fb = bufs.clone();
@@ -455,6 +466,12 @@ pub fn run_gate() -> bool {
 /// copies totalling >= 512 MiB (each launch streams from DRAM, as in decode); ITERS (default 200) launches each;
 /// `--bench`: reference vs oxide vs warp-row mmvq (nc = 1) on Qwen decode shapes. ROT=1 cycles through weight
 /// copies totalling >= 512 MiB (each launch streams from DRAM, as in decode); ITERS (default 200) launches each;
+/// `--bench`: reference vs oxide vs warp-row mmvq (nc = 1) on Qwen decode shapes. ROT=1 cycles through weight
+/// copies totalling >= 512 MiB (each launch streams from DRAM, as in decode); ITERS (default 200) launches each;
+/// `--bench`: reference vs oxide vs warp-row mmvq (nc = 1) on Qwen decode shapes. ROT=1 cycles through weight
+/// copies totalling >= 512 MiB (each launch streams from DRAM, as in decode); ITERS (default 200) launches each;
+/// `--bench`: reference vs oxide vs warp-row mmvq (nc = 1) on Qwen decode shapes. ROT=1 cycles through weight
+/// copies totalling >= 512 MiB (each launch streams from DRAM, as in decode); ITERS (default 200) launches each;
 /// CARVE sets the preferred shared-memory carveout; ONLY=k times one of them.
 fn bench() {
     let dir = env!("CARGO_MANIFEST_DIR");
@@ -464,9 +481,11 @@ fn bench() {
     let mut r = Rng(7);
     let iters: usize = std::env::var("ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let rot = std::env::var("ROT").is_ok_and(|v| v == "1");
+    let nc: usize = std::env::var("NC").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let (nw, rpb): (u32, u32) = if nc == 1 { (4, 1) } else if nc <= 4 { (4, 2) } else { (2, 2) };
     for &(bpr, nrows) in &[(20u32, 17408u32), (68, 5120), (20, 5120), (20, 10240), (24, 5120)] {
         let x = x_blocks(&mut r, (bpr * (nrows + 1)) as usize, 512);
-        let y = q8_1_blocks(&mut r, (8 * bpr + 8) as usize, 512);
+        let y = q8_1_blocks(&mut r, (nc as u32 * 8 * bpr + 8) as usize, 512);
         unsafe {
             let ncopy = if rot { (512usize << 20).div_ceil(x.len()).max(2) } else { 1 };
             let mut copies = vec![];
@@ -478,7 +497,7 @@ fn bench() {
             }
             let (mut dy, mut dd): (cu::CUdeviceptr, cu::CUdeviceptr) = (0, 0);
             ck!(cu::cuMemAlloc_v2(&mut dy, y.len()));
-            ck!(cu::cuMemAlloc_v2(&mut dd, nrows as usize * 4));
+            ck!(cu::cuMemAlloc_v2(&mut dd, nrows as usize * 4 * nc));
             ck!(cu::cuMemcpyHtoD_v2(dy, y.as_ptr() as *const c_void, y.len()));
             let one = fastdiv_values(1);
             let mut p = Params::default();
@@ -489,8 +508,16 @@ fn bench() {
             p.put(one[0]).put(one[1]).put(one[2]).put(0u32).put(0u32).put(0u32).put(0u32);
             // the kernels are timed interleaved, in rounds of 100 launches each, so drift in clocks (the decode power
             // cap settles over ~100 ms) hits all of them alike; timing one after another favoured whichever ran first
-            let mut ms = [0f32; 3];
-            let fs = [func(m.mmvq, &mmvq_ref_name(1, false)), func(m.oxide, "iq3_s_mmvq_1"), func(m.oxide, "iq3_s_mmvq_w1")];
+            let mut ms = [0f32; 5];
+            let mut fs = vec![func(m.mmvq, &mmvq_ref_name(nc, false)), func(m.oxide, &format!("iq3_s_mmvq_{nc}")), func(m.oxide, &format!("iq3_s_mmvq_w{nc}"))];
+            // (row groups, grid x, block y) per kernel
+            let mut geo = vec![(0u32, nrows.div_ceil(rpb), nw), (0, nrows.div_ceil(rpb), nw), (nrows.div_ceil(rpb), nrows.div_ceil(rpb).div_ceil(4), 4)];
+            if nc >= 2 {
+                for g in [4u32, 8] {
+                    fs.push(func(m.oxide, &format!("iq3_s_mmvq_g{nc}r{g}")));
+                    geo.push((nrows, nrows.div_ceil(g).div_ceil(4), 4));
+                }
+            }
             let shm: u32 = std::env::var("SHM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             let only = std::env::var("ONLY").ok().and_then(|v| v.parse::<usize>().ok());
             let mut pbs = vec![];
@@ -499,9 +526,9 @@ fn bench() {
                     ck!(cu::cuFuncSetAttribute(f, cu::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, c));
                 }
                 let mut pb = p.0.clone();
-                if k == 2 {
+                if geo[k].0 > 0 {
                     let n = pb.len();
-                    pb[n - 4..].copy_from_slice(&nrows.to_le_bytes());
+                    pb[n - 4..].copy_from_slice(&geo[k].0.to_le_bytes());
                 }
                 pbs.push(pb);
             }
@@ -515,12 +542,12 @@ fn bench() {
                     let pb = &mut pbs[k];
                     let mut size = pb.len();
                     let mut extra: [*mut c_void; 5] = [1 as *mut c_void, pb.as_mut_ptr() as *mut c_void, 2 as *mut c_void, &mut size as *mut usize as *mut c_void, std::ptr::null_mut()];
-                    let gx = if k == 2 { nrows.div_ceil(4) } else { nrows };
+                    let (gx, by) = (geo[k].1, geo[k].2);
                     ck!(cu::cuEventRecord(e0, std::ptr::null_mut()));
                     for _ in 0..100 {
                         (*pb)[0..8].copy_from_slice(&copies[it % copies.len()].to_le_bytes());
                         it += 1;
-                        ck!(cu::cuLaunchKernel(f, gx, 1, 1, 32, 4, 1, if k > 0 { shm } else { 0 }, std::ptr::null_mut(), std::ptr::null_mut(), extra.as_mut_ptr()));
+                        ck!(cu::cuLaunchKernel(f, gx, 1, 1, 32, by, 1, if k > 0 { shm } else { 0 }, std::ptr::null_mut(), std::ptr::null_mut(), extra.as_mut_ptr()));
                     }
                     ck!(cu::cuEventRecord(e1, std::ptr::null_mut()));
                     ck!(cu::cuEventSynchronize(e1));
@@ -532,8 +559,9 @@ fn bench() {
             for v in ms.iter_mut() { *v *= 1e3 / (100 * (iters / 100).max(1)) as f32; }
             let gb = (x.len() as f64 * nrows as f64 / (nrows + 1) as f64) / 1e9;
             let gbs = |us: f32| gb / (us as f64 / 1e6);
-            println!("mmvq nc=1 K={} N={nrows}: ref {:.2} us ({:.0} GB/s), oxide {:.2} ({:.0}), warp-row {:.2} ({:.0})", bpr * QK,
-                ms[0], gbs(ms[0]), ms[1], gbs(ms[1]), ms[2], gbs(ms[2]));
+            let names = ["ref", "oxide", "warp-row", "g4", "g8"];
+            let cols: Vec<String> = (0..fs.len()).map(|k| format!("{} {:.2} us ({:.0})", names[k], ms[k], gbs(ms[k]))).collect();
+            println!("mmvq nc={nc} K={} N={nrows}: {}", bpr * QK, cols.join(", "));
             for d in copies { cu::cuMemFree_v2(d); }
             cu::cuMemFree_v2(dy);
             cu::cuMemFree_v2(dd);
