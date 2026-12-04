@@ -2124,6 +2124,12 @@ fn verify_mmq() -> bool {
 
 /// `TITAN_VERIFY_MMQ_WIDE=1`: verification rows in one MMQ launch (each weight read once) instead of x8 tiles; rows
 /// then round as a wider tile does, so they are no longer bit-identical to their decode steps.
+/// `TITAN_VERIFY_KROWS=1`: wide verification runs the K-quant / Q8_0 weights on the rows kernels (`mmvq_rows`).
+fn verify_krows() -> bool {
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_KROWS", false))
+}
+
 fn verify_mmq_wide() -> bool {
     static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_MMQ_WIDE", false))
@@ -2358,6 +2364,12 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
     if narrow && verify_mmq_wide() {
         // the batched kernels, each weight read once for all rows; bf16 rows reach the IQ formats' direct mmvq
         let xn = narrow_matvec(x).unwrap_or_else(|| x.clone());
+        #[cfg(feature = "cuda")]
+        if verify_krows() && rows <= mistralrs_quant::mmvq_rows::MAX_ROWS && !w.has_bias() {
+            if let Some(q) = w.get_qtensor().filter(|q| mistralrs_quant::mmvq_rows::supports(q, &xn)) {
+                return mistralrs_quant::mmvq_rows::plain_rows(&q, &xn)?.to_dtype(x.dtype());
+            }
+        }
         return w.forward(&xn)?.to_dtype(x.dtype());
     }
     #[cfg(feature = "cuda")]
@@ -3685,7 +3697,7 @@ impl ModelWeights {
         }
         if let Some(d) = &self.dflash {
             match recurrent_metadata.state_indices_host().filter(|h| h.len() == 1) {
-                Some(h) => d.finish_pass(h[0] as usize, base)?,
+                Some(h) => d.finish_pass(h[0] as usize, base, true)?,
                 None => d.discard(),
             }
         }
@@ -4016,7 +4028,7 @@ impl ModelWeights {
         }
         drop(hybrid_cache);
         if let Some(d) = &self.dflash {
-            d.finish_pass(slot, start)?;
+            d.finish_pass(slot, start, false)?;
         }
 
         let x = x.to_device(&self.device)?;
@@ -5264,7 +5276,7 @@ impl ModelWeights {
 
         let normed = normed.ok_or_else(|| candle_core::Error::msg("qwen35 graphs: no final segment"))?;
         if let Some(d) = &self.dflash {
-            d.finish_pass(slot, start)?;
+            d.finish_pass(slot, start, false)?;
         }
         static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 256 == 2 {

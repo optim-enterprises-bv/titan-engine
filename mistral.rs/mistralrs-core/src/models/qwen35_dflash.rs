@@ -217,7 +217,9 @@ impl QwenDFlash {
     }
 
     /// After a one-sequence pass over positions `start..` in recurrent `slot`: its rows join the slot's pending ones.
-    pub(crate) fn finish_pass(&self, slot: usize, start: usize) -> Result<()> {
+    /// A `committed` pass (prompt chunks, plain decode) has no rows to roll back, so they move into the drafter's
+    /// context now: a long prompt's taps (~51 KiB per token) would otherwise wait on the GPU until the first draft.
+    pub(crate) fn finish_pass(&self, slot: usize, start: usize, committed: bool) -> Result<()> {
         let taps = std::mem::take(&mut *self.caught.lock().expect("dflash taps poisoned"));
         if taps.len() != self.taps.len() || taps[0].dim(0)? != 1 {
             return Ok(());
@@ -232,6 +234,10 @@ impl QwenDFlash {
             list.clear();
         }
         list.push((start, taps));
+        drop(pending);
+        if committed {
+            self.feed(slot)?;
+        }
         Ok(())
     }
 
