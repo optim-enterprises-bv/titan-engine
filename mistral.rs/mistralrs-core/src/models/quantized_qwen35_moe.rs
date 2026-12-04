@@ -2120,6 +2120,13 @@ fn verify_mmq() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_MMQ", true))
 }
 
+/// `TITAN_VERIFY_MMQ_WIDE=1`: verification rows in one MMQ launch (each weight read once) instead of x8 tiles; rows
+/// then round as a wider tile does, so they are no longer bit-identical to their decode steps.
+fn verify_mmq_wide() -> bool {
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_MMQ_WIDE", false))
+}
+
 /// bf16 narrowings of f32 tensors computed alongside them (`add_rmsnorm` writes the norm and its narrowing in one
 /// kernel), by tensor id: `narrow_matvec` of such a tensor returns the stored copy instead of casting again. Ids are
 /// unique per tensor, so a hit is always the narrowing of that very tensor.
@@ -2176,6 +2183,9 @@ fn lin_rows_decode(w: &Arc<dyn QuantMethod>, x: &Tensor) -> Result<Tensor> {
 /// `lin_rows_as` of several weights over the same rows: the BF16 cast and the Q8_1 quantization of the rows run once
 /// for all of them, each product the one `lin_rows_as` gives that weight alone.
 fn lin_rows_shared(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Result<Vec<Tensor>> {
+    if narrow && verify_mmq_wide() && x.elem_count() / x.dim(D::Minus1)? > 1 {
+        return ws.iter().map(|w| lin_rows_as(w, x, narrow)).collect();
+    }
     #[cfg(feature = "cuda")]
     if narrow && verify_mmq() {
         if let Some(ys) = lin_rows_mmq_shared(ws, x)? {
@@ -2209,8 +2219,9 @@ fn lin_rows_mmq_shared(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Optio
     };
     let xn = narrow_matvec(x).unwrap_or_else(|| x.clone()).reshape((rows, k))?;
     let mut parts: Vec<Vec<Tensor>> = vec![Vec::new(); qs.len()];
-    for r0 in (0..rows).step_by(mistralrs_quant::mmvq_rows::MAX_ROWS) {
-        let xc = xn.narrow(0, r0, mistralrs_quant::mmvq_rows::MAX_ROWS.min(rows - r0))?;
+    let tile = if verify_mmq_wide() { rows } else { mistralrs_quant::mmvq_rows::MAX_ROWS };
+    for r0 in (0..rows).step_by(tile) {
+        let xc = xn.narrow(0, r0, tile.min(rows - r0))?;
         let mut done = vec![false; qs.len()];
         for i in 0..qs.len() {
             if done[i] {
@@ -2342,14 +2353,19 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
     if rows <= PTQ1_0_ROWS && w.get_qtensor().is_some_and(|q| q.dtype() == GgmlDType::PTQ1_0) {
         return w.forward(x);
     }
+    if narrow && verify_mmq_wide() {
+        // the prompt pass's batched kernels: IQ formats included, each weight read once for all rows
+        return w.forward(x)?.to_dtype(x.dtype());
+    }
     #[cfg(feature = "cuda")]
     if narrow && rows <= VERIFY_MMQ_MAX_ROWS && verify_mmq() && !w.has_bias() {
         if let Some(q) = w.get_qtensor().filter(|q| q.device().is_cuda() && mistralrs_quant::supports_mmq(q.dtype())) {
             let xn = narrow_matvec(x).unwrap_or_else(|| x.clone()).reshape((rows, k))?;
             // launches of at most one x8 tile: a wider one picks a wider tile, whose rows round differently
+            let tile = if verify_mmq_wide() { rows } else { mistralrs_quant::mmvq_rows::MAX_ROWS };
             let ys = (0..rows)
-                .step_by(mistralrs_quant::mmvq_rows::MAX_ROWS)
-                .map(|r0| mistralrs_quant::mmq_plain(&q, &xn.narrow(0, r0, mistralrs_quant::mmvq_rows::MAX_ROWS.min(rows - r0))?))
+                .step_by(tile)
+                .map(|r0| mistralrs_quant::mmq_plain(&q, &xn.narrow(0, r0, tile.min(rows - r0))?))
                 .collect::<Result<Vec<_>>>()?;
             let mut dims = x.dims().to_vec();
             *dims.last_mut().unwrap() = ys[0].dim(D::Minus1)?;

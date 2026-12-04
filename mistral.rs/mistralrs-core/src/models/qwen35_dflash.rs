@@ -25,6 +25,12 @@ fn var(name: &str) -> Option<String> {
     mistralrs_quant::titan_cfg::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// `TITAN_DFLASH_DEBUG=1`: log every context append and draft.
+fn debug() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| var("TITAN_DFLASH_DEBUG").is_some_and(|v| v == "1"))
+}
+
 fn rows_of(taps: &[Tensor]) -> usize {
     taps.first().and_then(|t| t.dim(1).ok()).unwrap_or(0)
 }
@@ -114,6 +120,9 @@ impl QwenDFlash {
                 None => (start, taps),
             };
             let r = rows_of(&taps);
+            if debug() {
+                tracing::info!("qwen35 dflash debug: slot {slot} append {start}..{} (ctx was {:?})", start + r, self.drafter.ctx_next_pos(slot));
+            }
             self.drafter.append_ctx_batch(&taps, (0..r as u32).collect(), &[CtxAppend { seq_id: slot, rows: r, start_pos: start }])?;
         }
         Ok(())
@@ -145,6 +154,9 @@ impl QwenDFlash {
         let logits = output.forward(&hidden.to_dtype(DType::F32)?.contiguous()?)?;
         let mut drafts = logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
         drafts.truncate(n);
+        if debug() {
+            tracing::info!("qwen35 dflash debug: draft at {pos_c} anchor {} drafts {drafts:?}", toks[pos_c]);
+        }
         Ok(drafts)
     }
 }
