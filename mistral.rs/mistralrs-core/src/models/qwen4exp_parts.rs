@@ -456,31 +456,62 @@ impl Qsa {
         let pooled = keys.narrow(0, 0, nb * self.ratio)?.reshape((nb, self.ratio, self.head_dim))?.mean(1)?;
         let starts: Vec<usize> = (0..nb).map(|j| j * self.ratio).collect();
         let pooled = self.rope(&self.rms(&pooled, &self.k_norm)?, &starts)?; // (nb, head_dim)
-        let scores = q.reshape((t * self.n_heads, self.head_dim))?.matmul(&pooled.t()?)?.relu()?;
-        let scores = (scores.reshape((t, self.n_heads, nb))?.sum(1)? / (self.head_dim as f64).sqrt())?; // (t, nb)
         let top = self.budget / self.ratio;
-        // blocks a row cannot see (beyond its own complete blocks) score -inf
-        let nb_row: Vec<f32> = (0..t).map(|i| ((pos + i + 1) / self.ratio) as f32).collect();
-        let nb_row = Tensor::from_vec(nb_row, (t, 1), dev)?;
         let block_ids = Tensor::arange(0f32, nb as f32, dev)?.unsqueeze(0)?;
-        let valid = block_ids.broadcast_lt(&nb_row)?;
-        let neg = Tensor::full(f32::NEG_INFINITY, (t, nb), dev)?;
-        let scores = valid.where_cond(&scores, &neg)?;
-        // k-th best score per row (rows with fewer blocks keep all of them)
-        let sorted = scores.sort_last_dim(false)?.0;
-        let k_row: Vec<u32> = (0..t).map(|i| (((pos + i + 1) / self.ratio).min(top).max(1) - 1) as u32).collect();
-        let thr = sorted.gather(&Tensor::from_vec(k_row, (t, 1), dev)?, 1)?;
-        let chosen = scores.broadcast_ge(&thr)?.mul(&valid)?; // (t, nb) u8
-        let tok = chosen.unsqueeze(2)?.repeat((1, 1, self.ratio))?.reshape((t, nb * self.ratio))?;
-        let tok = if nb * self.ratio < l { Tensor::cat(&[&tok, &Tensor::zeros((t, l - nb * self.ratio), DType::U8, dev)?], 1)? } else { tok };
-        // the tail: keys at or after the row's last complete block, up to the row itself
         let cols = Tensor::arange(0f32, l as f32, dev)?.unsqueeze(0)?;
-        let tail_from = (nb_row * self.ratio as f64)?;
-        let row_pos = Tensor::from_vec((0..t).map(|i| (pos + i) as f32).collect::<Vec<_>>(), (t, 1), dev)?;
-        let tail = cols.broadcast_ge(&tail_from)?.mul(&cols.broadcast_le(&row_pos)?)?;
-        let allowed = (tok + tail)?.gt(0u8)?;
-        let zero = Tensor::zeros((t, l), dtype, dev)?;
-        let ninf = Tensor::full(f32::NEG_INFINITY, (t, l), dev)?.to_dtype(dtype)?;
-        Ok(Some(allowed.where_cond(&zero, &ninf)?))
+        let neg = Tensor::full(f32::NEG_INFINITY, (1, 1), dev)?;
+        let zero = Tensor::zeros((1, 1), dtype, dev)?;
+        let ninf = neg.to_dtype(dtype)?;
+        // built in row blocks: the scores and the byte masks are (rows, nb) and (rows, l), ~1 GiB at 100k for a
+        // whole 2048-row chunk
+        let out = Tensor::zeros((t, l), dtype, dev)?;
+        for r0 in (0..t).step_by(MASK_ROWS) {
+            let r = MASK_ROWS.min(t - r0);
+            let qr = q.narrow(0, r0, r)?.reshape((r * self.n_heads, self.head_dim))?;
+            let scores = qr.matmul(&pooled.t()?)?.relu()?;
+            let scores = (scores.reshape((r, self.n_heads, nb))?.sum(1)? / (self.head_dim as f64).sqrt())?; // (r, nb)
+            // blocks a row cannot see (beyond its own complete blocks) score -inf
+            let nb_row: Vec<f32> = (r0..r0 + r).map(|i| ((pos + i + 1) / self.ratio) as f32).collect();
+            let nb_row = Tensor::from_vec(nb_row, (r, 1), dev)?;
+            let valid = block_ids.broadcast_lt(&nb_row)?;
+            let scores = valid.where_cond(&scores, &neg.broadcast_as((r, nb))?)?;
+            // k-th best score per row (rows with fewer blocks keep all of them)
+            let sorted = top_sorted(&scores, top)?;
+            let k_row: Vec<u32> = (r0..r0 + r).map(|i| (((pos + i + 1) / self.ratio).min(top).max(1) - 1) as u32).collect();
+            let thr = sorted.gather(&Tensor::from_vec(k_row, (r, 1), dev)?, 1)?;
+            let chosen = scores.broadcast_ge(&thr)?.mul(&valid)?; // (r, nb) u8
+            let tok = chosen.unsqueeze(2)?.repeat((1, 1, self.ratio))?.reshape((r, nb * self.ratio))?;
+            let tok = if nb * self.ratio < l { Tensor::cat(&[&tok, &Tensor::zeros((r, l - nb * self.ratio), DType::U8, dev)?], 1)? } else { tok };
+            // the tail: keys at or after the row's last complete block, up to the row itself
+            let tail_from = (nb_row * self.ratio as f64)?;
+            let row_pos = Tensor::from_vec((r0..r0 + r).map(|i| (pos + i) as f32).collect::<Vec<_>>(), (r, 1), dev)?;
+            let tail = cols.broadcast_ge(&tail_from)?.mul(&cols.broadcast_le(&row_pos)?)?;
+            let allowed = (tok + tail)?.gt(0u8)?;
+            let m = allowed.where_cond(&zero.broadcast_as((r, l))?, &ninf.broadcast_as((r, l))?)?;
+            out.slice_set(&m, 0, r0)?;
+        }
+        Ok(Some(out))
     }
+}
+
+/// Query rows per block of the QSA mask build.
+const MASK_ROWS: usize = 256;
+
+/// Widest row candle's CUDA sort takes (it sorts a power-of-two padded row in 48 KiB of shared memory).
+const SORT_MAX_COLS: usize = 8192;
+
+/// Each row of `(t, n)` scores sorted descending, at least its best `top` (all of it when `n <= SORT_MAX_COLS`).
+/// Wider rows sort in segments and keep each segment's best `top`: the row's best `top` are among them.
+fn top_sorted(scores: &Tensor, top: usize) -> Result<Tensor> {
+    let n = scores.dim(1)?;
+    if n <= SORT_MAX_COLS {
+        return Ok(scores.contiguous()?.sort_last_dim(false)?.0);
+    }
+    let mut best = Vec::new();
+    for start in (0..n).step_by(SORT_MAX_COLS) {
+        let len = SORT_MAX_COLS.min(n - start);
+        let seg = scores.narrow(1, start, len)?.contiguous()?.sort_last_dim(false)?.0;
+        best.push(seg.narrow(1, 0, top.min(len))?);
+    }
+    top_sorted(&Tensor::cat(&best, 1)?, top)
 }
