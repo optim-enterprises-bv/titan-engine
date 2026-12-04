@@ -387,14 +387,15 @@ pub(crate) fn flash_decode_first_row(
     past: usize,
     n: usize,
     sdpa_params: &SdpaParams,
+    min_kv: Option<usize>,
 ) -> usize {
     #[cfg(feature = "cuda")]
     {
-        flash_decode::first_row(q, k, v, past, n, sdpa_params)
+        flash_decode::first_row(q, k, v, past, n, sdpa_params, min_kv)
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (q, k, v, past, sdpa_params);
+        let _ = (q, k, v, past, sdpa_params, min_kv);
         n
     }
 }
@@ -977,7 +978,7 @@ impl Sdpa {
         // titan flash-decode: one decode row at or above TITAN_ATTN_FLASH_MIN keys (it sees them all)
         if mask.is_none() && seq_len == 1 {
             let kv_len = k.dim(2)?;
-            if kv_len > 0 && flash_decode_first_row(q, k, v, kv_len - 1, 1, sdpa_params) == 0 {
+            if kv_len > 0 && flash_decode_first_row(q, k, v, kv_len - 1, 1, sdpa_params, None) == 0 {
                 return flash_decode_rows(q, k, v, kv_len - 1, sdpa_params)?
                     .reshape((b_sz, n_attn_heads, 1, v_head_dim));
             }

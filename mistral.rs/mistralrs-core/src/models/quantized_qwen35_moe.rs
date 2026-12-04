@@ -616,7 +616,7 @@ impl FullAttention {
                 return crate::attention::flash_prefill_host_tiles(q, k, v, &self.sdpa_params, crate::titan_hostkv::tile());
             }
             let past = k.dim(2)? - rows;
-            if crate::attention::flash_decode_first_row(q, k, v, past, rows, &self.sdpa_params) == 0 {
+            if crate::attention::flash_decode_first_row(q, k, v, past, rows, &self.sdpa_params, None) == 0 {
                 // decode rows past TITAN_ATTN_FLASH_MIN keys: flash-decode reads F8E4M3 (as verify rows do)
                 let (b, h, m, d) = q.dims4()?;
                 return crate::attention::flash_decode_rows(q, k, v, past, &self.sdpa_params)?
@@ -766,7 +766,9 @@ impl FullAttention {
         let past = k.dim(2)? - n;
         // rows from `first` on (their key counts at or above TITAN_ATTN_FLASH_MIN) share one
         // flash-decode call; each still equals its decode step (the kernel is row-exact)
-        let first = crate::attention::flash_decode_first_row(q, &k, &v, past, n, &self.sdpa_params);
+        // wide verification is not row-exact anyway: every row on the one flash call, which reads the cache once
+        let min_kv = (n > 1 && verify_mmq_wide()).then_some(1);
+        let first = crate::attention::flash_decode_first_row(q, &k, &v, past, n, &self.sdpa_params, min_kv);
         let mut ys = (0..first)
             .map(|r| {
                 let q = q.narrow(2, r, 1)?.contiguous()?;
@@ -3904,7 +3906,7 @@ impl ModelWeights {
                         let host = recurrent_metadata.state_indices_host();
                         if replay {
                             let mut rows = Vec::new();
-                            let out = gdn.forward_decode_rows(
+                            let out = gdn.forward_decode_rows_tail(
                                 &to_dtype_narrowed(&h, self.gdn_dtype)?,
                                 &mut gdn_cache,
                                 &VERIFY_MATMULS,
@@ -4101,7 +4103,7 @@ impl ModelWeights {
                     };
                     let host = recurrent_metadata.state_indices_host();
                     let mut rows = Vec::with_capacity(n - 1);
-                    let out = gdn.forward_decode_rows(
+                    let out = gdn.forward_decode_rows_tail(
                         &to_dtype_narrowed(&h, self.gdn_dtype)?,
                         &mut gdn_cache,
                         mm,
@@ -5189,7 +5191,7 @@ impl ModelWeights {
                         recurrent_state: pool.gather_recurrent_state(idx)?,
                     };
                     let mut rows = Vec::with_capacity(n - 1);
-                    let out = gdn.forward_decode_rows(
+                    let out = gdn.forward_decode_rows_tail(
                         &to_dtype_narrowed(&h, self.gdn_dtype)?,
                         &mut gdn_cache,
                         &VERIFY_MATMULS,

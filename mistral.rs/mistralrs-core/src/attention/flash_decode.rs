@@ -151,18 +151,20 @@ pub(crate) fn first_row(
     past: usize,
     n: usize,
     p: &SdpaParams,
+    min_kv: Option<usize>,
 ) -> usize {
     let c = cfg();
+    let min = min_kv.unwrap_or(c.min_kv);
     if !c.on
         || n == 0
-        || past + n < c.min_kv
+        || past + n < min
         || k.dim(2).map_or(true, |l| l < past + n)
         || !supported(q, k, v, p)
     {
         return n;
     }
     // row i has past + i + 1 keys
-    (c.min_kv.saturating_sub(past + 1)).min(n)
+    (min.saturating_sub(past + 1)).min(n)
 }
 
 /// `TITAN_ATTN_FLASH_MIN` when the kernel is on.

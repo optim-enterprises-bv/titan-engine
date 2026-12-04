@@ -450,7 +450,9 @@ impl GgufMatMul {
         if let QMatMul::QTensor(q) = &self.w {
             if q.device().is_cuda() && fast_mmq::supports_llama_mmq(q.dtype()) {
                 let flat_batch = a.dims()[..a.dims().len().saturating_sub(1)].iter().product::<usize>();
-                if flat_batch > iq_mmvq_max_batch() {
+                // IQ2_XS / IQ2_XXS mmvq costs ~4x their MMQ at 5 rows (27B verify, nsys)
+                let mmq_small = matches!(q.dtype(), GgmlDType::IQ2XS | GgmlDType::IQ2XXS);
+                if flat_batch > if mmq_small { mmvq_max_batch() } else { iq_mmvq_max_batch() } {
                     return fast_mmq::llama_fmt_plain(q, a);
                 }
                 return Ok(None);
