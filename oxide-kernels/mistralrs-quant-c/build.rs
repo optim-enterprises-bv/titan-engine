@@ -13,6 +13,14 @@ const OBJECTS: [&str; 12] = [
 fn main() {
     let home = std::env::var("HOME").unwrap();
     let archive = format!("{home}/titan-engine/oxide-kernels/reference/mistralrs-quant/libmistralrsquant.a");
+    println!("cargo:rustc-check-cfg=cfg(has_ref)");
+    println!("cargo:rerun-if-changed={archive}");
+    println!("cargo:rerun-if-changed=build.rs");
+    if !std::path::Path::new(&archive).exists() {
+        println!("cargo:warning=no {archive}: building with the self-gate only (grouped vs plain kernels)");
+        return;
+    }
+    println!("cargo:rustc-cfg=has_ref");
     let out = std::env::var("OUT_DIR").unwrap();
     let list = Command::new("ar").arg("t").arg(&archive).output().expect("ar t");
     let members: Vec<String> = String::from_utf8(list.stdout).unwrap().lines().map(|s| s.to_string()).collect();

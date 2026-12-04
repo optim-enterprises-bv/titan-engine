@@ -10,6 +10,8 @@ import os
 
 FMTS = ["q4_0", "q4_1", "q5_0", "q5_1", "q8_0", "q2_k", "q3_k", "q4_k", "q5_k", "q6_k"]
 DSTS = [("bf16", "u16", "B"), ("f16", "u16", "H"), ("f32", "f32", "f32")]
+# rows per warp of the grouped plain kernels (launch.rs GROUP_ROWS)
+GROUP_ROWS = 4
 
 out = []
 for fi, f in enumerate(FMTS):
@@ -20,6 +22,11 @@ for fi, f in enumerate(FMTS):
                 f"    #[kernel] pub unsafe fn mmvq_gguf_{f}_{d}_plain_cuda{n}(vx: *const u8, vy: *const u8, dst: *mut {cty}, "
                 f"ncols_x: i32, nrows_x: i32, stride_col_y: i32, stride_col_dst: i32) "
                 f"{{ mmvq::<{fi}, {n}, {dty}>(vx, vy, {cast('dst')}, ncols_x, nrows_x, stride_col_y, stride_col_dst) }}\n")
+        for n in range(2, 9):
+            out.append(
+                f"    #[kernel] pub unsafe fn mmvq_gguf_{f}_{d}_g{GROUP_ROWS}_cuda{n}(vx: *const u8, vy: *const u8, dst: *mut {cty}, "
+                f"ncols_x: i32, nrows_x: i32, stride_col_y: i32, stride_col_dst: i32) "
+                f"{{ mmvq_g::<{fi}, {n}, {GROUP_ROWS}, {dty}>(vx, vy, {cast('dst')}, ncols_x, nrows_x, stride_col_y, stride_col_dst) }}\n")
         for n in range(1, 9):
             out.append(
                 f"    #[kernel] pub unsafe fn mmvq_gguf_{f}_{d}_fused_glu_cuda{n}(vx_gate: *const u8, vx_up: *const u8, vy: *const u8, dst: *mut {cty}, "
