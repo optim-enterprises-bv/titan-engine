@@ -1510,6 +1510,7 @@ pub struct ModelWeights {
     /// qwen4exp: the final hyper-connection mixer (it is the output norm) and the stream count
     hc_head: Option<(HcMix, usize)>,
     ub_probe: Option<super::ubtree_probe::UbProbe>,
+    dflash: Option<super::qwen35_dflash::QwenDFlash>,
 }
 
 #[cfg(feature = "cuda")]
@@ -3184,11 +3185,13 @@ impl ModelConfig::FromGGUF for ModelWeights {
             graphs: Default::default(),
             hc_head,
             ub_probe: None,
+            dflash: None,
         };
         let n_layers = model.layers.len();
         let embed = |ids: &Tensor| model.tok_embeddings.forward(ids, &model.device);
         let probe = super::ubtree_probe::UbProbe::load(n_layers, embedding_length, &model.device, &embed)?;
         model.ub_probe = probe;
+        model.dflash = super::qwen35_dflash::QwenDFlash::load(n_layers, embedding_length, &model.device)?;
         Ok(model)
     }
 }
@@ -3288,7 +3291,7 @@ impl ModelWeights {
         {
             return self.forward_ragged(input_ids, ctx);
         }
-        if self.mtp.is_some() && input_ids.dim(0)? == 1 {
+        if (self.mtp.is_some() || self.dflash.is_some()) && input_ids.dim(0)? == 1 {
             let slot = ctx.recurrent_metadata().and_then(|m| m.state_indices_host()).and_then(|h| h.first().copied());
             if let Some(slot) = slot {
                 self.spec.lock().expect("spec state poisoned").switch_to(slot as usize);
@@ -3309,6 +3312,7 @@ impl ModelWeights {
                 .and_then(|v| v.parse::<usize>().ok())
                 .unwrap_or(mtp_draft_len().max(1) + 1);
             let graphable = super::titan_graph::enabled()
+                && self.dflash.is_none()
                 && input_ids.dim(0)? == 1
                 && input_ids.dim(1)? <= graph_rows
                 && !ctx.is_paged()
@@ -3352,7 +3356,7 @@ impl ModelWeights {
             }
         }
         #[cfg(feature = "cuda")]
-        let x = if self.ub_probe.is_none() && self.graphable_decode(input_ids, ctx)? {
+        let x = if self.ub_probe.is_none() && self.dflash.is_none() && self.graphable_decode(input_ids, ctx)? {
             if self.all_dense() && Self::dense_graphs_enabled() {
                 self.forward_trunk_graphed_dense(input_ids, ctx)?
             } else {
@@ -3625,9 +3629,7 @@ impl ModelWeights {
                     x = (d.to_dtype(x_attn.dtype())? + x_attn)?;
                 }
                 prof("d.moe", &self.device, &mut t);
-                if let Some(probe) = &self.ub_probe {
-                    probe.capture(i, &x)?;
-                }
+                self.tap(i, &x)?;
                 continue;
             }
             let x_attn = (h + residual)?;
@@ -3652,14 +3654,19 @@ impl ModelWeights {
                 layer_dump(i, &x)?;
                 layer_dump_bin(i, ctx.seqlen_offsets().first().copied().unwrap_or(0), &x)?;
             }
-            if let Some(probe) = &self.ub_probe {
-                probe.capture(i, &x)?;
-            }
+            self.tap(i, &x)?;
         }
 
         drop(hybrid_cache);
+        let base = ctx.seqlen_offsets().first().copied().unwrap_or(0);
         if let Some(probe) = &self.ub_probe {
-            probe.after_trunk(ctx.seqlen_offsets().first().copied().unwrap_or(0))?;
+            probe.after_trunk(base)?;
+        }
+        if let Some(d) = &self.dflash {
+            match recurrent_metadata.state_indices_host().filter(|h| h.len() == 1) {
+                Some(h) => d.finish_pass(h[0] as usize, base)?,
+                None => d.discard(),
+            }
         }
         if mtp_prof_on() && self.mtp.is_none() && x.dim(1)? == 1 {
             static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3923,6 +3930,7 @@ impl ModelWeights {
                 let h = layer.ffn.forward_rows(&h)?;
                 x = (h + x_attn)?;
                 prof("v.moe", &self.device, &mut t);
+                self.tap(i, &x)?;
                 continue;
             }
             let mut x_attn_rows = Vec::with_capacity(n);
@@ -3983,8 +3991,12 @@ impl ModelWeights {
                 .collect::<Result<Vec<_>>>()?;
             let h = layer.ffn.forward_rows(&Tensor::cat(&h, 1)?)?;
             x = (h + Tensor::cat(&x_attn_rows, 1)?)?;
+            self.tap(i, &x)?;
         }
         drop(hybrid_cache);
+        if let Some(d) = &self.dflash {
+            d.finish_pass(slot, start)?;
+        }
 
         let x = x.to_device(&self.device)?;
         let (normed, logits) = if mtp_verify_rowwise() {
@@ -5225,12 +5237,26 @@ impl ModelWeights {
         Ok(logits)
     }
 
+    /// A speculative proposer: the file's MTP block or a DFlash drafter.
     pub(crate) fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp.is_some() || self.dflash.is_some()
     }
 
     pub(crate) fn mtp_draft_len(&self) -> Option<usize> {
-        self.mtp.as_ref().map(|m| m.n_draft)
+        match &self.dflash {
+            Some(d) => Some(d.n_draft),
+            None => self.mtp.as_ref().map(|m| m.n_draft),
+        }
+    }
+
+    fn tap(&self, i: usize, x: &Tensor) -> Result<()> {
+        if let Some(probe) = &self.ub_probe {
+            probe.capture(i, x)?;
+        }
+        if let Some(d) = &self.dflash {
+            d.capture(i, x)?;
+        }
+        Ok(())
     }
 
     /// Final-normed trunk hidden of `(batch index, row)` of the last forward; one sequence only.
@@ -5318,6 +5344,19 @@ impl ModelWeights {
     /// The draft for the sequence in `slot` after `pos_c`: MTP's, extended by a context lookup's continuation where
     /// the lookup agrees with MTP's drafts (a lookup alone guesses the next token worse than MTP).
     pub(crate) fn speculative_draft(&self, slot: usize, toks: &[u32], pos_c: usize, max_len: usize) -> Result<Vec<u32>> {
+        if let Some(d) = &self.dflash {
+            {
+                let mut st = self.spec.lock().expect("spec state poisoned");
+                st.switch_to(slot);
+                st.lookup_drafted = None;
+            }
+            let t0 = std::time::Instant::now();
+            let room = self.max_seq_len.saturating_sub(pos_c + 2);
+            let embed = |ids: &Tensor| self.tok_embeddings.forward(ids, &self.device);
+            let drafts = d.propose(slot, toks, pos_c, max_len.min(room), &embed, self.output.as_ref())?;
+            self.spec.lock().expect("spec state poisoned").stats.draft_time += t0.elapsed();
+            return Ok(drafts);
+        }
         let mtp = self.mtp_propose(slot, toks, pos_c)?.unwrap_or_default();
         if mtp.is_empty() || toks.len() != pos_c + 1 {
             return Ok(mtp);
@@ -5342,6 +5381,7 @@ impl ModelWeights {
         Arc::new(SpecRollback {
             spec: self.spec.clone(),
             hybrid: hybrid.clone(),
+            dflash_pending: self.dflash.as_ref().map(|d| d.pending.clone()),
         })
     }
 }
@@ -5819,6 +5859,7 @@ impl ModelWeights {
 struct SpecRollback {
     spec: Arc<Mutex<SpecState>>,
     hybrid: Arc<Mutex<HybridCache>>,
+    dflash_pending: Option<super::qwen35_dflash::PendingTaps>,
 }
 
 impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
@@ -5834,6 +5875,9 @@ impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
             return Ok(());
         };
         let kept = keep_len.saturating_sub(rec.start).clamp(1, rec.rows);
+        if let Some(pending) = &self.dflash_pending {
+            super::qwen35_dflash::truncate_pending(pending, rec.slot, rec.start + kept)?;
+        }
         if let Some((mtp, extra)) = st.lookup_drafted.take() {
             let got = (kept - 1).saturating_sub(mtp).min(extra);
             st.lookup_budget = if got == extra { (st.lookup_budget * 2).min(LOOKUP_BUDGET_MAX) } else { got + 1 };

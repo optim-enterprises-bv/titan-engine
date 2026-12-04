@@ -25,6 +25,7 @@ pub(crate) mod quantized_llama;
 pub(crate) mod bonsai_vision;
 pub(crate) mod qwen4exp_parts;
 pub(crate) mod quantized_qwen35_moe;
+pub(crate) mod qwen35_dflash;
 pub(crate) mod ubtree_probe;
 pub(crate) mod quantized_qwen3_moe;
 #[cfg(feature = "cuda")]
