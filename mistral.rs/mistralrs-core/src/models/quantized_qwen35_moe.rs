@@ -2141,6 +2141,11 @@ fn verify_mmq_wide() -> bool {
 static NARROWED: std::sync::Mutex<std::collections::VecDeque<(candle_core::TensorId, Tensor)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
 
+/// Drops the stored narrowings: they outlive the model that made them, and their buffers pin a pool chunk after unload.
+pub(crate) fn release_narrowed() {
+    NARROWED.lock().unwrap().clear();
+}
+
 fn remember_narrowed(x: &Tensor, b: Tensor) {
     let mut q = NARROWED.lock().unwrap();
     if q.len() >= 4 {

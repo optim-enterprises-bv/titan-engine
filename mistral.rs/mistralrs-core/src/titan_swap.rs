@@ -146,6 +146,7 @@ pub fn host_rss() -> usize {
 /// hand the CUDA pools' cached memory (stream-ordered and graph) back to the driver, and malloc's to the kernel.
 pub fn release_device_memory(device: &candle_core::Device) {
     mistralrs_quant::release_titan_state();
+    crate::models::quantized_qwen35_moe::release_narrowed();
     #[cfg(feature = "oxide")]
     crate::titan_oxide::release_workspaces();
     #[cfg(feature = "cuda")]
