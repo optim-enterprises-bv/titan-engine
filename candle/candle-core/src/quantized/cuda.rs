@@ -201,7 +201,8 @@ const IQ4_XS_FMT: LlamaFmt = LlamaFmt {
     qk: 256,
     blocks_per_iter_1warp: 4,
     deq_per_block: false,
-    warp_row: false,
+    // 2..8 columns: ~550 vs ~430 GB/s for the plain port at 5 columns; one column is a wash; grouped rows don't help
+    warp_row: true,
     grouped: false,
 };
 
