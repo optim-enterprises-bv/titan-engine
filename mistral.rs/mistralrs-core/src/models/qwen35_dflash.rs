@@ -41,7 +41,7 @@ struct Selector {
 
 /// `TITAN_DFLASH_SELECTOR_CHECK=1`: compare every GPU top-k with the host's.
 fn selector_check() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
     *ON.get_or_init(|| var("TITAN_DFLASH_SELECTOR_CHECK").is_some_and(|v| v == "1"))
 }
 
@@ -149,7 +149,7 @@ fn var(name: &str) -> Option<String> {
 
 /// `TITAN_DFLASH_DEBUG=1`: log every context append and draft.
 fn debug() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
     *ON.get_or_init(|| var("TITAN_DFLASH_DEBUG").is_some_and(|v| v == "1"))
 }
 

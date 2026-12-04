@@ -492,6 +492,6 @@ fn conv_full_tm(x: &Tensor, conv1d_weight: &Tensor, dims: &GdnDims, cache: &mut 
 
 /// `TITAN_GDN_VERIFY_TAIL` (default off): `forward_decode_rows_tail` fuses the rows after the first.
 fn verify_tail() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_GDN_VERIFY_TAIL", false))
 }
