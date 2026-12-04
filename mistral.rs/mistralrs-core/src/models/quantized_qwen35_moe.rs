@@ -3210,7 +3210,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
         let embed = |ids: &Tensor| model.tok_embeddings.forward(ids, &model.device);
         let probe = super::ubtree_probe::UbProbe::load(n_layers, embedding_length, &model.device, &embed)?;
         model.ub_probe = probe;
-        model.dflash = super::qwen35_dflash::QwenDFlash::load(n_layers, embedding_length, &model.device)?;
+        let dflash = super::qwen35_dflash::QwenDFlash::load(n_layers, embedding_length, &model.device, &embed)?;
+        model.dflash = dflash;
         Ok(model)
     }
 }
