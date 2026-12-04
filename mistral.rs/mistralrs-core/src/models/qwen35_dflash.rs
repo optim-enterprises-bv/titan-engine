@@ -67,6 +67,10 @@ impl QwenDFlash {
         }))
     }
 
+    pub(crate) fn is_tap(&self, i: usize) -> bool {
+        self.taps.contains(&i)
+    }
+
     /// The residual stream after layer `i` of a pass.
     pub(crate) fn capture(&self, i: usize, x: &Tensor) -> Result<()> {
         if self.taps.contains(&i) {

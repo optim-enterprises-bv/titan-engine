@@ -2354,8 +2354,9 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
         return w.forward(x);
     }
     if narrow && verify_mmq_wide() {
-        // the prompt pass's batched kernels: IQ formats included, each weight read once for all rows
-        return w.forward(x)?.to_dtype(x.dtype());
+        // the batched kernels, each weight read once for all rows; bf16 rows reach the IQ formats' direct mmvq
+        let xn = narrow_matvec(x).unwrap_or_else(|| x.clone());
+        return w.forward(&xn)?.to_dtype(x.dtype());
     }
     #[cfg(feature = "cuda")]
     if narrow && rows <= VERIFY_MMQ_MAX_ROWS && verify_mmq() && !w.has_bias() {
@@ -3326,9 +3327,10 @@ impl ModelWeights {
             let graph_rows = mistralrs_quant::titan_cfg::var("TITAN_GRAPH_VERIFY_MAX_ROWS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(mtp_draft_len().max(1) + 1);
+                .unwrap_or(self.dflash.as_ref().map_or(mtp_draft_len(), |d| d.n_draft).max(1) + 1);
+            // DFlash taps are captured only by the host-KV segments
             let graphable = super::titan_graph::enabled()
-                && self.dflash.is_none()
+                && (self.dflash.is_none() || self.host_graphs_ok())
                 && input_ids.dim(0)? == 1
                 && input_ids.dim(1)? <= graph_rows
                 && !ctx.is_paged()
@@ -5151,6 +5153,10 @@ impl ModelWeights {
                 gdns.push((i, gdn, pool));
             }
             let prev_attn = prev.as_ref().map(|(p, ..)| *p);
+            let seg_taps: Vec<usize> = match &self.dflash {
+                Some(d) => prev_attn.into_iter().chain(first..last).filter(|&j| d.is_tap(j)).collect(),
+                None => Vec::new(),
+            };
             let nc = carry.len();
             let mut inputs: Vec<&Tensor> = carry.iter().collect();
             if let Some((_, y, gate, residual)) = &prev {
@@ -5161,12 +5167,16 @@ impl ModelWeights {
             let outs = g.run(SegKey { tag: "h.seg", layer: last, extra }, &inputs, |ins| {
                 let mut k = nc;
                 let mut cur = ins[..nc].to_vec();
+                let mut taps_out = Vec::with_capacity(seg_taps.len());
                 if let Some(p) = prev_attn {
                     let Mixer::Attention(attn) = &self.layers[p].mixer else {
                         candle_core::bail!("qwen35 graphs: layer {p} is not an attention layer");
                     };
                     let out = attn.decode_rows_out(&ins[k], &ins[k + 1], ins[k + 2].dtype())?;
                     cur = self.graph_dense_route_rows(p, out, &ins[k + 2])?;
+                    if seg_taps.contains(&p) {
+                        taps_out.push(self.graph_dense_rows_input(p + 1, &cur)?);
+                    }
                     k += 3;
                 }
                 let (idx, pos) = (&ins[k], &ins[k + 1]);
@@ -5190,6 +5200,9 @@ impl ModelWeights {
                         pool.scatter_recurrent_state_with_host_indices(idx, host, &gdn_cache.recurrent_state)?;
                     }
                     cur = self.graph_dense_route_rows(*i, out.to_dtype(DType::F32)?, &x)?;
+                    if seg_taps.contains(i) {
+                        taps_out.push(self.graph_dense_rows_input(*i + 1, &cur)?);
+                    }
                     for r in rows {
                         rows_out.extend([r.mixed_qkv, r.b, r.a]);
                     }
@@ -5207,9 +5220,14 @@ impl ModelWeights {
                     None => vec![self.norm.forward(&self.graph_dense_rows_input(nl, &cur)?)?],
                 };
                 o.extend(rows_out);
+                o.extend(taps_out);
                 Ok(o)
             })?;
             let head = if end.is_some() { 5 } else { 1 };
+            // detach: the drafter keeps tap rows past the next replay of this segment
+            for (j, t) in seg_taps.iter().zip(&outs[outs.len() - seg_taps.len()..]) {
+                self.tap(*j, &t.copy()?)?;
+            }
             let mut row_outs = outs[head..].chunks(3);
             for (i, gdn, _) in &gdns {
                 let rows = (1..n)
@@ -5242,6 +5260,9 @@ impl ModelWeights {
         drop(hybrid_cache);
 
         let normed = normed.ok_or_else(|| candle_core::Error::msg("qwen35 graphs: no final segment"))?;
+        if let Some(d) = &self.dflash {
+            d.finish_pass(slot, start)?;
+        }
         static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 256 == 2 {
             tracing::info!("titan graphs: {}", g.report(&self.device));
