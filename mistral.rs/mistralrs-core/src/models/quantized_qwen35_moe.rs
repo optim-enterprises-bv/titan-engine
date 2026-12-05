@@ -1634,6 +1634,14 @@ const HC_DUMP_LAYERS: usize = 8;
 pub(crate) const KV_RESERVE_STEP: usize = 8192;
 /// Device memory `kv_reserve_len` leaves for the prompt's activations before it takes a whole bucket.
 const KV_BUCKET_MARGIN: usize = 512 << 20;
+/// Activations a prompt forward allocates per row before its first streamed expert needs the staging ring (qwen4exp's
+/// hyper-connection streams, PLE and GDN workspace took ~280 MiB of a 2048-row chunk).
+const PREFILL_ROW_BYTES: usize = 192 << 10;
+/// Default `TITAN_DECODE_RESERVE_MIB`: VRAM decode-shaped steps keep free next to the experts brought back after a
+/// prompt (verify rows, logits, a KV bucket's per-layer copy).
+const DEFAULT_DECODE_RESERVE_MIB: usize = 1024;
+/// Fewest experts per layer worth bringing back to the GPU at once (each promotion syncs and uploads).
+const PROMOTE_MIN_PER_LAYER: usize = 4;
 
 /// Free bytes on a CUDA device: unallocated device memory plus the stream-ordered pool's reserved, unused bytes.
 pub(crate) fn device_free_bytes(dev: &Device) -> Option<usize> {
@@ -1912,6 +1920,11 @@ fn lookahead_depth() -> usize {
     *D.get_or_init(|| {
         mistralrs_quant::titan_cfg::var("TITAN_TIERED_LOOKAHEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(4)
     })
+}
+
+/// `TITAN_DECODE_RESERVE_MIB` in bytes (see `DEFAULT_DECODE_RESERVE_MIB`).
+fn decode_reserve() -> usize {
+    mistralrs_quant::titan_cfg::var("TITAN_DECODE_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_DECODE_RESERVE_MIB) << 20
 }
 
 /// `TITAN_MTP_PROF=1`: device-synchronised phase timings of decode / verification forwards, logged
@@ -5767,6 +5780,7 @@ impl ModelWeights {
         let Some(room) = mistralrs_quant::TieredExperts::prefill_room(per_forward, top_k) else {
             return Ok(());
         };
+        let room = room + per_forward * PREFILL_ROW_BYTES;
         crate::titan_swap::trim_pool(&self.device);
         let free = device_free_bytes(&self.device).unwrap_or(0);
         if free >= room {
@@ -5788,21 +5802,11 @@ impl ModelWeights {
     /// can give any back.
     #[cfg(feature = "cuda")]
     fn demote_experts(&self, short: usize) -> Result<Option<(usize, usize, usize)>> {
-        let layers: Vec<[&mistralrs_quant::TieredExperts; 3]> = self
-            .layers
-            .iter()
-            .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => match &m.experts {
-                    super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } if gate.can_demote() => Some([gate, up, down]),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
+        let layers = self.tiered_layers();
         if layers.is_empty() {
             return Ok(None);
         }
-        let slot_bytes: usize = layers.iter().map(|l| l.iter().map(|p| p.expert_bytes()).sum::<usize>()).sum::<usize>() / layers.len();
+        let slot_bytes = Self::slot_bytes(&layers);
         let per_layer = short.div_ceil(slot_bytes * layers.len()).max(1);
         self.device.synchronize()?;
         let mut freed = 0usize;
@@ -5817,6 +5821,60 @@ impl ModelWeights {
         mistralrs_quant::invalidate_captures();
         crate::titan_swap::trim_pool(&self.device);
         Ok(Some((per_layer, freed, kept)))
+    }
+
+    /// The tiered expert projections (gate, up, down) of every MoE layer whose residency can change.
+    #[cfg(feature = "cuda")]
+    fn tiered_layers(&self) -> Vec<[&mistralrs_quant::TieredExperts; 3]> {
+        self.layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                Ffn::Moe(m) => match &m.experts {
+                    super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } if gate.can_demote() => Some([gate, up, down]),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Device bytes of one expert (gate, up and down) averaged over `layers`.
+    #[cfg(feature = "cuda")]
+    fn slot_bytes(layers: &[[&mistralrs_quant::TieredExperts; 3]]) -> usize {
+        layers.iter().map(|l| l.iter().map(|p| p.expert_bytes()).sum::<usize>()).sum::<usize>() / layers.len().max(1)
+    }
+
+    /// A decode-shaped step after a prompt moved experts to the CPU (staging ring, KV growth at the prompt's reserve):
+    /// bring the hottest back while more than the decode reserve is free. The ring is gone by then (`titan_pfs::idle`).
+    #[cfg(feature = "cuda")]
+    fn promote_for_decode(&self) -> Result<()> {
+        let layers = self.tiered_layers();
+        if layers.is_empty() || layers.iter().all(|l| l[0].resident_count() >= l[0].planned_count()) {
+            return Ok(());
+        }
+        let reserve = decode_reserve();
+        let free = device_free_bytes(&self.device).unwrap_or(0);
+        let per_layer = free.saturating_sub(reserve) / (Self::slot_bytes(&layers) * layers.len()).max(1);
+        if per_layer < PROMOTE_MIN_PER_LAYER {
+            return Ok(());
+        }
+        self.device.synchronize()?;
+        let mut added = 0usize;
+        let mut kept = usize::MAX;
+        for l in &layers {
+            let n = l[0].resident_count() + per_layer;
+            for p in l {
+                added += p.promote_to(n)?;
+            }
+            kept = kept.min(l[0].resident_count());
+        }
+        mistralrs_quant::invalidate_captures();
+        tracing::info!(
+            "titan vram: decode: up to {per_layer} experts per layer back on the GPU ({} MiB, {} MiB were free), {kept} resident",
+            added >> 20,
+            free >> 20
+        );
+        Ok(())
     }
 
     /// `TITAN_KV_DYNAMIC`: before a step that needs `need` KV positions past the attention caches' room, grow them to
@@ -5836,6 +5894,10 @@ impl ModelWeights {
         }
         #[cfg(feature = "cuda")]
         self.ensure_prefill_room(rows)?;
+        #[cfg(feature = "cuda")]
+        if rows <= MTP_CATCHUP_MAX_ROWS && !fresh {
+            self.promote_for_decode()?;
+        }
         if self.cache.hybrid().attention_on_host() || self.cache.hybrid().attention_split() {
             return Ok(());
         }
@@ -5859,10 +5921,15 @@ impl ModelWeights {
         // the largest layer buffer is allocated before its old copy goes back, and afterwards the step still needs the
         // working room the plan reserved (TITAN_TIERED_RESERVE_MIB: the pfs ring and prompt temporaries)
         // TITAN_KV_MARGIN_MIB (dense spill models) or the expert reserve
-        let reserve = ["TITAN_KV_MARGIN_MIB", "TITAN_TIERED_RESERVE_MIB"]
-            .iter()
-            .find_map(|k| mistralrs_quant::titan_cfg::var(k).ok().and_then(|v| v.parse::<usize>().ok()))
-            .map_or(KV_BUCKET_MARGIN, |m| m << 20);
+        // decode-shaped steps only keep the decode reserve: the prompt's room would push out experts decode wants
+        let reserve = if rows <= MTP_CATCHUP_MAX_ROWS {
+            decode_reserve()
+        } else {
+            ["TITAN_KV_MARGIN_MIB", "TITAN_TIERED_RESERVE_MIB"]
+                .iter()
+                .find_map(|k| mistralrs_quant::titan_cfg::var(k).ok().and_then(|v| v.parse::<usize>().ok()))
+                .map_or(KV_BUCKET_MARGIN, |m| m << 20)
+        };
         let need_bytes = grow + target * per_layer_pos + reserve;
         crate::titan_swap::trim_pool(&self.device);
         let free = device_free_bytes(&self.device).unwrap_or(0);
