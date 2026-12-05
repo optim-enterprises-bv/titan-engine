@@ -2135,6 +2135,15 @@ fn verify_mmq_wide() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_MMQ_WIDE", false))
 }
 
+/// Host-RAM KV and an F8E4M3 CUDA cache past the flash-decode threshold attend positionally (prompt tiles,
+/// flash-decode rows): a QSA mask would be built every pass and never applied.
+fn qsa_ignored(qsa: &Qsa, device: &Device) -> bool {
+    crate::titan_hostkv::enabled()
+        || (device.is_cuda()
+            && crate::kv_cache::cuda_kv_fp8()
+            && crate::attention::flash_decode_min_kv().is_some_and(|t| t <= qsa.dense_keys()))
+}
+
 /// bf16 narrowings of f32 tensors computed alongside them (`add_rmsnorm` writes the norm and its narrowing in one
 /// kernel), by tensor id: `narrow_matvec` of such a tensor returns the stored copy instead of casting again. Ids are
 /// unique per tensor, so a hit is always the narrowing of that very tensor.
@@ -3042,6 +3051,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
         }
 
         let mut layers = Vec::with_capacity(block_count);
+        let mut qsa_off_logged = false;
         for layer_idx in NiceProgressBar::<_, 'b'>(
             0..block_count,
             "Loading repeating layers",
@@ -3107,7 +3117,16 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 );
                 let ple = if ple_layers.contains(&layer_idx) { Some(Ple::load(&mut ct, layer_idx, hc_count, eps, device)?) } else { None };
                 let qsa = if is_attn[layer_idx] && Qsa::applies(&ct, layer_idx) {
-                    Some(Qsa::load(&mut ct, layer_idx, rope_dim, rope_freq_base, eps, device)?)
+                    let q = Qsa::load(&mut ct, layer_idx, rope_dim, rope_freq_base, eps, device)?;
+                    if qsa_ignored(&q, device) {
+                        if !qsa_off_logged {
+                            tracing::info!("qwen4exp: QSA off, the KV cache attends positionally and would ignore its mask (dense, as llama.cpp)");
+                            qsa_off_logged = true;
+                        }
+                        None
+                    } else {
+                        Some(q)
+                    }
                 } else {
                     None
                 };

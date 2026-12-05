@@ -332,10 +332,10 @@ impl Ple {
     }
 }
 
-/// Raw indexer keys of one sequence slot, valid for positions `0..len`.
+/// Raw indexer keys of one sequence slot in a buffer of spare rows, valid for positions `0..len`.
 struct QsaKeys {
     len: usize,
-    keys: Tensor,
+    buf: Tensor,
 }
 
 /// QSA: each query attends to the `budget / ratio` best blocks of `ratio` consecutive keys (scored by the indexer)
@@ -396,6 +396,11 @@ impl Qsa {
         })
     }
 
+    /// Keys a query sees before the selection drops any block.
+    pub(crate) fn dense_keys(&self) -> usize {
+        self.budget + self.ratio - 1
+    }
+
     /// Whether the layer is in QSA (needs the indexer) given the file's compress ratio.
     pub(crate) fn applies<R: std::io::Seek + std::io::Read>(ct: &Content<'_, R>, layer: usize) -> bool {
         ct.get_metadata()
@@ -442,13 +447,21 @@ impl Qsa {
         let t = h.dim(1)?;
         let raw = self.k_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.head_dim))?;
         let mut cache = self.keys.lock().expect("qsa keys poisoned");
-        let prior = cache.remove(&slot).filter(|c| c.len >= pos);
-        let keys = match prior {
-            Some(c) => Tensor::cat(&[&c.keys.narrow(0, 0, pos)?, &raw], 0)?,
-            None if pos == 0 => raw,
+        let need = pos + t;
+        let buf = match cache.remove(&slot).filter(|c| c.len >= pos) {
+            Some(c) if c.buf.dim(0)? >= need => c.buf,
+            Some(c) => {
+                let buf = Tensor::zeros((key_rows(need), self.head_dim), DType::F32, raw.device())?;
+                buf.slice_set(&c.buf.narrow(0, 0, pos)?, 0, 0)?;
+                buf
+            }
+            None if pos == 0 => Tensor::zeros((key_rows(need), self.head_dim), DType::F32, raw.device())?,
             None => return Ok(None),
         };
-        cache.insert(slot, QsaKeys { len: pos + t, keys: keys.clone() });
+        // in place: views handed out earlier are only read within their own pass
+        buf.slice_set(&raw, 0, pos)?;
+        let keys = buf.narrow(0, 0, need)?;
+        cache.insert(slot, QsaKeys { len: need, buf });
         Ok(Some(keys))
     }
 
@@ -511,6 +524,13 @@ impl Qsa {
         }
         Ok(Some(out))
     }
+}
+
+/// QSA key buffers grow in steps of this many rows (2 MiB per layer): one copy per 4096 decoded tokens, little slack.
+const KEY_ROWS_STEP: usize = 4096;
+
+fn key_rows(need: usize) -> usize {
+    need.div_ceil(KEY_ROWS_STEP) * KEY_ROWS_STEP
 }
 
 /// Query rows per block of the QSA mask build.
