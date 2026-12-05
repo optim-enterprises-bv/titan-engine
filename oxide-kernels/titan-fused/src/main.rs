@@ -321,6 +321,122 @@ pub mod kernels {
         let c = float::add_rn_f32(s[0], sh);
         *out.add(o) = float::add_rn_f32(c, *x.add(o));
     }
+
+    /// candle fast_sum's shared-memory tree over the block: slot t += slot t + s for s = blockDim / 2, ..., 1.
+    #[inline(always)]
+    unsafe fn block_tree_sum(sh: *mut f32, tid: usize) -> f32 {
+        let mut s = (thread::blockDim_x() / 2) as usize;
+        while s > 0 {
+            thread::sync_threads();
+            if tid < s {
+                *sh.add(tid) = float::add_rn_f32(*sh.add(tid), *sh.add(tid + s));
+            }
+            s >>= 1;
+        }
+        thread::sync_threads();
+        *sh
+    }
+
+    #[inline(always)]
+    fn sqrt_rn_f32(x: f32) -> f32 {
+        let r: f32;
+        unsafe { ptx_asm!("sqrt.rn.f32 %0, %1;", out("=f") r, in("f") x, options(register_only)); }
+        r
+    }
+
+    /// qwen4exp `grouped_rms`: each `e`-wide group of x, times its `w` slice; candle's sqr, fast_sum (block of
+    /// min(1024, e).next_pow2() threads), mean and eps affines (fma), sqrt.rn, rcp.rn and two mul.rn, in that order.
+    /// grid = rows * hc groups, block as fast_sum.
+    #[kernel]
+    pub unsafe fn titan_grouped_rms_f32(x: *const f32, w: *const f32, out: *mut f32, e: u32, hc: u32, inv_e: f32, eps: f32) {
+        static mut SH: SharedArray<f32, 1024> = SharedArray::UNINIT;
+        let sh = SharedArray::as_raw_mut_ptr(&raw mut SH);
+        let grp = thread::blockIdx_x() as usize;
+        let tid = thread::threadIdx_x() as usize;
+        let bdim = thread::blockDim_x() as usize;
+        let e = e as usize;
+        let base = grp * e;
+        let mut acc = 0.0f32;
+        let mut i = tid;
+        while i < e {
+            let v = *x.add(base + i);
+            acc = float::add_rn_f32(acc, float::mul_rn_f32(v, v));
+            i += bdim;
+        }
+        *sh.add(tid) = acc;
+        let sum = block_tree_sum(sh, tid);
+        let mean = float::fma_rn_f32(sum, inv_e, 0.0);
+        let inv = float::rcp_rn_f32(sqrt_rn_f32(float::fma_rn_f32(mean, 1.0, eps)));
+        let wb = (grp % hc as usize) * e;
+        let mut i = tid;
+        while i < e {
+            *out.add(base + i) = float::mul_rn_f32(float::mul_rn_f32(*x.add(base + i), inv), *w.add(wb + i));
+            i += bdim;
+        }
+    }
+
+    /// qwen4exp `HcMix::mix` gates from `li` `(rows, rank + hc)` (hc 0 without inject): lo = silu(li[.., :rank] / hc) and
+    /// inject = sigmoid(li[.., rank:] / hc) * 2 (affines as fma, candle-unary silu / sigmoid). grid ceil(rows * (rank + hc) / 256).
+    #[kernel]
+    pub unsafe fn titan_hc_gates_f32(li: *const f32, lo: *mut f32, inject: *mut f32, rows: u32, rank: u32, hc: u32, inv_hc: f32) {
+        let i = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
+        let w = (rank + hc) as usize;
+        if i >= rows as usize * w {
+            return;
+        }
+        let (r, c) = (i / w, i % w);
+        let v = float::fma_rn_f32(*li.add(i), inv_hc, 0.0);
+        if c < rank as usize {
+            let (ex, s) = expf_parts(-v);
+            *lo.add(r * rank as usize + c) = float::div_rn_f32(v, float::fma_rn_f32(ex, s, 1.0));
+        } else if !inject.is_null() {
+            *inject.add(r * hc as usize + c - rank as usize) = float::fma_rn_f32(sigmoid_f32(v), 2.0, 0.0);
+        }
+    }
+
+    /// qwen4exp mixed input: out[r, j] = mean over the hc streams g of xn[r, g, j] * sigmoid(glogit[r, g, j]); the
+    /// streams summed as fast_sum's tree (power-of-two hc <= 32), then the 1 / hc affine. grid ceil(rows * e / 256).
+    #[kernel]
+    pub unsafe fn titan_hc_mix_f32(xn: *const f32, glogit: *const f32, out: *mut f32, rows: u32, e: u32, hc: u32, inv_hc: f32) {
+        let i = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
+        let e = e as usize;
+        if i >= rows as usize * e {
+            return;
+        }
+        let (r, j) = (i / e, i % e);
+        let hc = hc as usize;
+        let mut p = [0f32; 32];
+        let mut g = 0usize;
+        while g < hc {
+            let o = (r * hc + g) * e + j;
+            p[g] = float::add_rn_f32(0.0, float::mul_rn_f32(*xn.add(o), sigmoid_f32(*glogit.add(o))));
+            g += 1;
+        }
+        let mut step = hc / 2;
+        while step > 0 {
+            let mut t = 0usize;
+            while t < step {
+                p[t] = float::add_rn_f32(p[t], p[t + step]);
+                t += 1;
+            }
+            step /= 2;
+        }
+        *out.add(i) = float::fma_rn_f32(p[0], inv_hc, 0.0);
+    }
+
+    /// qwen4exp `hc_combine`: y[r, g, j] = x[r, g, j] + o[r, j] * w[r, g] (mul.rn, add.rn); `o` f32, or bf16 when
+    /// `o_bf16` (widened exactly). grid ceil(rows * hc * e / 256).
+    #[kernel]
+    pub unsafe fn titan_hc_combine_f32(x: *const f32, o: *const f32, ob: *const u16, w: *const f32, y: *mut f32, rows: u32, e: u32, hc: u32) {
+        let i = (thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x()) as usize;
+        let (e, hc) = (e as usize, hc as usize);
+        if i >= rows as usize * hc * e {
+            return;
+        }
+        let (r, g, j) = (i / (hc * e), i / e % hc, i % e);
+        let ov = if ob.is_null() { *o.add(r * e + j) } else { f32::from_bits((*ob.add(r * e + j) as u32) << 16) };
+        *y.add(i) = float::add_rn_f32(*x.add(i), float::mul_rn_f32(ov, *w.add(r * hc + g)));
+    }
 }
 
 fn main() {

@@ -1604,14 +1604,14 @@ fn graph_runs() -> bool {
 }
 
 /// `TITAN_FUSED` (default on): fused decode kernels (`titan_fused`).
-fn titan_fused_on() -> bool {
+pub(crate) fn titan_fused_on() -> bool {
     static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_FUSED", true))
 }
 
 /// `TITAN_FUSED_CHECK=1`: every fused call outside a graph capture (the segments' eager warm-ups) also runs the
 /// unfused ops and compares the bytes.
-fn titan_fused_check() -> bool {
+pub(crate) fn titan_fused_check() -> bool {
     static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_FUSED_CHECK", false))
 }
