@@ -536,6 +536,77 @@ pub mod kernels {
     pub unsafe fn titan_q8_0_matvec_r8(w: *const u8, x: *const f32, y: *mut f32, n: u32, k: u32, rows: u32, tpr: u32) {
         q8_0_matvec::<8>(w, x, y, n, k, rows, tpr)
     }
+
+    /// Descending-order key: a larger float gives a smaller key (sign-flip ordering, inverted).
+    #[inline(always)]
+    fn desc_key(x: f32) -> u32 {
+        let b = x.to_bits();
+        !(if b & 0x8000_0000 != 0 { !b } else { b | 0x8000_0000 })
+    }
+
+    #[inline(always)]
+    fn desc_value(d: u32) -> f32 {
+        let a = !d;
+        f32::from_bits(if a & 0x8000_0000 != 0 { a & 0x7FFF_FFFF } else { !a })
+    }
+
+    /// QSA selection threshold: out[row] = the row's element at descending rank min((pos + row + 1) / ratio, top)
+    /// .max(1) - 1, the value a full descending sort puts there. Radix select over 8-bit digits of `desc_key`: per
+    /// digit a shared histogram of the keys still matching the prefix, then thread 0 walks the bins to the rank.
+    /// grid = rows, block = 256 (one thread per bin).
+    #[kernel]
+    pub unsafe fn titan_kth_desc_f32(scores: *const f32, out: *mut f32, n: u32, pos: u32, ratio: u32, top: u32) {
+        static mut HIST: SharedArray<u32, 256> = SharedArray::UNINIT;
+        static mut STATE: SharedArray<u32, 2> = SharedArray::UNINIT;
+        let hist = SharedArray::as_raw_mut_ptr(&raw mut HIST);
+        let state = SharedArray::as_raw_mut_ptr(&raw mut STATE);
+        let row = thread::blockIdx_x();
+        let tid = thread::threadIdx_x() as usize;
+        let bdim = thread::blockDim_x() as usize;
+        let base = scores.add(row as usize * n as usize);
+        let see = (pos + row + 1) / ratio;
+        let rank = (if see < top { see } else { top }).max(1) - 1;
+        if tid == 0 {
+            *state = 0;
+            *state.add(1) = rank;
+        }
+        let mut mask = 0u32;
+        let mut shift = 24u32;
+        loop {
+            *hist.add(tid) = 0;
+            thread::sync_threads();
+            let prefix = *state;
+            let mut i = tid;
+            while i < n as usize {
+                let d = desc_key(*base.add(i));
+                if d & mask == prefix {
+                    let sa = cuda_device::shared::cvta_generic_to_shared_u32(hist.add(((d >> shift) & 0xFF) as usize) as *const u8);
+                    ptx_asm!("red.shared.add.u32 [%0], 1;", in("r") sa, clobber("memory"));
+                }
+                i += bdim;
+            }
+            thread::sync_threads();
+            if tid == 0 {
+                let mut r = *state.add(1);
+                let mut b = 0usize;
+                while b < 255 && *hist.add(b) <= r {
+                    r -= *hist.add(b);
+                    b += 1;
+                }
+                *state = prefix | ((b as u32) << shift);
+                *state.add(1) = r;
+            }
+            thread::sync_threads();
+            mask |= 0xFF << shift;
+            if shift == 0 {
+                break;
+            }
+            shift -= 8;
+        }
+        if tid == 0 {
+            *out.add(row as usize) = desc_value(*state);
+        }
+    }
 }
 
 fn main() {

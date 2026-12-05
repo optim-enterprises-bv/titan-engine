@@ -160,6 +160,43 @@ mod fused {
         Ok(())
     }
 
+    /// Threads of `titan_kth_desc_f32` (one per radix bin).
+    const KTH_BLOCK: u32 = 256;
+
+    /// `TITAN_QSA_KTH` (default on): `kth_desc`.
+    fn kth_on() -> bool {
+        static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+        *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_QSA_KTH", true))
+    }
+
+    /// Per row `i` of `scores` `(r, n)` f32, its value at descending rank min((pos + i + 1) / ratio, top).max(1) - 1,
+    /// `(r, 1)`: what a full sort and a gather give, by radix select. `None` when the kernel does not apply.
+    pub(super) fn kth_desc(
+        scores: &Tensor,
+        pos: usize,
+        ratio: usize,
+        top: usize,
+        reference: impl FnOnce() -> Result<Tensor>,
+    ) -> Result<Option<Tensor>> {
+        if !kth_on() || !usable(&[scores]) {
+            return Ok(None);
+        }
+        let scores = scores.contiguous()?;
+        let (r, n) = scores.dims2()?;
+        let d = dev(&scores)?;
+        let out = unsafe { d.alloc::<f32>(r)? };
+        let f = d.get_or_load_custom_func("titan_kth_desc_f32", "titan_fused_oxide", TITAN_FUSED_PTX)?;
+        let (ps, po) = (addr(&scores)?, out.device_ptr(&d.cuda_stream()).0);
+        let (n32, p32, ra32, t32) = (n as u32, pos as u32, ratio as u32, top as u32);
+        let mut b = f.builder();
+        b.arg(&ps).arg(&po).arg(&n32).arg(&p32).arg(&ra32).arg(&t32);
+        let cfg = LaunchConfig { grid_dim: (r as u32, 1, 1), block_dim: (KTH_BLOCK, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
+        let y = wrap(out, &d, &[r, 1]);
+        check("kth_desc", &y, reference)?;
+        Ok(Some(y))
+    }
+
     /// `TITAN_HC_MATVEC` (default on): `q8_0_matvec`.
     fn hc_matvec_on() -> bool {
         static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
@@ -996,9 +1033,18 @@ impl Qsa {
             let valid = block_ids.broadcast_lt(&nb_row)?;
             let scores = valid.where_cond(&scores, &neg.broadcast_as((r, nb))?)?;
             // k-th best score per row (rows with fewer blocks keep all of them)
-            let sorted = top_sorted(&scores, top)?;
-            let k_row: Vec<u32> = (r0..r0 + r).map(|i| (((pos + i + 1) / self.ratio).min(top).max(1) - 1) as u32).collect();
-            let thr = sorted.gather(&Tensor::from_vec(k_row, (r, 1), dev)?, 1)?;
+            let sorted_thr = || -> Result<Tensor> {
+                let sorted = top_sorted(&scores, top)?;
+                let k_row: Vec<u32> = (r0..r0 + r).map(|i| (((pos + i + 1) / self.ratio).min(top).max(1) - 1) as u32).collect();
+                sorted.gather(&Tensor::from_vec(k_row, (r, 1), dev)?, 1)
+            };
+            #[cfg(feature = "cuda")]
+            let thr = match fused::kth_desc(&scores, pos + r0, self.ratio, top, sorted_thr)? {
+                Some(t) => t,
+                None => sorted_thr()?,
+            };
+            #[cfg(not(feature = "cuda"))]
+            let thr = sorted_thr()?;
             let chosen = scores.broadcast_ge(&thr)?.mul(&valid)?; // (r, nb) u8
             let chosen = Tensor::cat(&[&chosen, &Tensor::zeros((r, nbp - nb), DType::U8, dev)?], 1)?;
             // the tail: the row's incomplete block (empty when the row ends a block, causality covers that)
