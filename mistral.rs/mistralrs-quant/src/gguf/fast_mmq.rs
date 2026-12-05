@@ -1851,6 +1851,36 @@ pub fn grouped(
     )))
 }
 
+/// [`grouped`] for every dtype a whole resident expert tensor can take: the llama.cpp MMQ port formats run as one
+/// [`grouped_parts`] part. Such a tensor carries no zeroed tail, so K must be whole tile iterations.
+pub fn supports_grouped_whole(dtype: GgmlDType, k: usize) -> bool {
+    supports(dtype) || llama_mmq(dtype).is_some_and(|f| f.fi != 2 && k % f.iter_k == 0 && k % f.qk == 0)
+}
+
+/// [`grouped`] over a whole expert tensor of any [`supports_grouped_whole`] dtype; `xs` f32 for the port formats.
+#[allow(clippy::too_many_arguments)]
+pub fn grouped_whole(
+    weight: &QTensor,
+    xs: &Tensor,
+    ids_src: &CudaSlice<u32>,
+    ids_dst: &CudaSlice<u32>,
+    expert_bounds: &CudaSlice<u32>,
+    total_assignments: usize,
+    ncols_max: usize,
+    num_experts: usize,
+    dev: &CudaDevice,
+) -> Result<Tensor> {
+    let dtype = weight.dtype();
+    if supports(dtype) {
+        return grouped(weight, xs, ids_src, ids_dst, expert_bounds, total_assignments, ncols_max, num_experts, dev);
+    }
+    let (_, nrows, _) = weight.shape().dims3()?;
+    let out = dev.alloc_zeros::<f32>(total_assignments * nrows)?;
+    let part = GroupedPart { weight: weight.device_ptr()? as u64, first: 0, count: num_experts, ncols_max };
+    grouped_parts(dtype, nrows, &xs.to_dtype(DType::F32)?, ids_src, ids_dst, expert_bounds, total_assignments, &[part], &out, dev)?;
+    Ok(Tensor::from((Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())), Shape::from((total_assignments, nrows)))))
+}
+
 /// One device buffer of experts for [`grouped_parts`]: the dispatch's experts `first..first + count`,
 /// stored back to back at `weight` (`[count, nrows, ncols]` of the projection's dtype).
 pub struct GroupedPart {

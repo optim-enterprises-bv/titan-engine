@@ -29,8 +29,210 @@ fn f32_tensor<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, name: &
     ct.tensor(name, device)?.dequantize(device)?.to_dtype(DType::F32)
 }
 
+/// Outputs from which `pow2_sum` adds halves as whole tensors: fast_sum gives every output element its own block of
+/// only the reduced length's threads (a 512-token hc mix over 4 streams, ~3.4 ms).
+const TREE_SUM_MIN_OUT: usize = 1 << 16;
+
+/// `x.sum(dim)` for a power-of-two `dim`, past `TREE_SUM_MIN_OUT` outputs as fast_sum's own pairwise halving
+/// (`shr[t] += shr[t + s]` for s = n/2, ..., 1); the same f32 sums in the same order.
+pub(crate) fn pow2_sum(x: &Tensor, dim: usize) -> Result<Tensor> {
+    let n = x.dim(dim)?;
+    if !n.is_power_of_two() || x.elem_count() / n < TREE_SUM_MIN_OUT {
+        return x.sum(dim);
+    }
+    let mut x = x.clone();
+    let mut w = n;
+    while w > 1 {
+        w /= 2;
+        x = (x.narrow(dim, 0, w)? + x.narrow(dim, w, w)?)?;
+    }
+    x.squeeze(dim)
+}
+
+/// The hyper-connection ops as single `titan_fused` launches (f32 on CUDA), each the same f32 operations in the same
+/// order as the candle ops it replaces; `TITAN_FUSED=0` keeps the ops, `TITAN_FUSED_CHECK=1` runs both and compares.
+#[cfg(feature = "cuda")]
+mod fused {
+    use super::*;
+    use candle_core::cuda::cudarc::driver::{CudaSlice, DevicePtr, LaunchConfig, PushKernelArg};
+    use candle_core::cuda::CudaStorage;
+    use candle_core::Storage;
+
+    use crate::models::quantized_qwen35_moe::{titan_fused_check, titan_fused_on, TITAN_FUSED_PTX};
+
+    const BLOCK: u32 = 256;
+    /// fast_sum's widest block.
+    const MAX_BLOCK: usize = 1024;
+    /// Streams `titan_hc_mix_f32` sums in registers.
+    const MAX_HC: usize = 32;
+
+    pub(super) fn usable(ts: &[&Tensor]) -> bool {
+        titan_fused_on() && ts.iter().all(|t| t.device().is_cuda() && t.dtype() == DType::F32)
+    }
+
+    fn dev(t: &Tensor) -> Result<candle_core::cuda::CudaDevice> {
+        match t.device() {
+            Device::Cuda(d) => Ok(d.clone()),
+            _ => candle_core::bail!("{ARCH} fused: not on CUDA"),
+        }
+    }
+
+    /// Device address of a contiguous tensor's first element.
+    fn addr(t: &Tensor) -> Result<u64> {
+        let stream = dev(t)?.cuda_stream();
+        let (st, l) = t.storage_and_layout();
+        let Storage::Cuda(cs) = &*st else {
+            candle_core::bail!("{ARCH} fused: not on CUDA");
+        };
+        let (p, bytes) = match t.dtype() {
+            DType::F32 => (cs.as_cuda_slice::<f32>()?.device_ptr(&stream).0, 4),
+            DType::BF16 => (cs.as_cuda_slice::<half::bf16>()?.device_ptr(&stream).0, 2),
+            d => candle_core::bail!("{ARCH} fused: dtype {d:?}"),
+        };
+        Ok(p + (l.start_offset() * bytes) as u64)
+    }
+
+    fn wrap(out: CudaSlice<f32>, d: &candle_core::cuda::CudaDevice, shape: &[usize]) -> Tensor {
+        Tensor::from((Storage::Cuda(CudaStorage::wrap_cuda_slice(out, d.clone())), candle_core::Shape::from(shape)))
+    }
+
+    fn grid(n: usize) -> LaunchConfig {
+        LaunchConfig { grid_dim: (n.div_ceil(BLOCK as usize) as u32, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }
+    }
+
+    /// With `TITAN_FUSED_CHECK=1` outside a graph capture, warn when `got` differs in any bit from `reference()`.
+    fn check(name: &str, got: &Tensor, reference: impl FnOnce() -> Result<Tensor>) -> Result<()> {
+        if !titan_fused_check() {
+            return Ok(());
+        }
+        let capturing = !matches!(
+            dev(got)?.cuda_stream().capture_status(),
+            Ok(candle_core::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
+        );
+        if capturing {
+            return Ok(());
+        }
+        let bits = |t: &Tensor| -> Result<Vec<u32>> { Ok(t.flatten_all()?.to_vec1::<f32>()?.iter().map(|v| v.to_bits()).collect()) };
+        let (a, b) = (bits(got)?, bits(&reference()?)?);
+        let n = a.iter().zip(&b).filter(|(x, y)| x != y).count();
+        if n > 0 || a.len() != b.len() {
+            let first = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(0);
+            let (x, y) = (a.get(first).map(|v| f32::from_bits(*v)), b.get(first).map(|v| f32::from_bits(*v)));
+            tracing::warn!("{ARCH} fused check: {name} {n} of {} differ, first at {first}: {x:?} vs {y:?}", a.len());
+        }
+        Ok(())
+    }
+
+    pub(super) fn grouped_rms(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
+        let x = x.contiguous()?;
+        let w = w.contiguous()?;
+        let d = dev(&x)?;
+        let e = x.dim(D::Minus1)? / hc;
+        let groups = x.elem_count() / e;
+        let out = unsafe { d.alloc::<f32>(x.elem_count())? };
+        let f = d.get_or_load_custom_func("titan_grouped_rms_f32", "titan_fused_oxide", TITAN_FUSED_PTX)?;
+        let (px, pw, po) = (addr(&x)?, addr(&w)?, out.device_ptr(&d.cuda_stream()).0);
+        let (e32, hc32, inv_e, eps32) = (e as u32, hc as u32, (1f64 / e as f64) as f32, eps as f32);
+        let block = e.min(MAX_BLOCK).next_power_of_two() as u32;
+        let mut b = f.builder();
+        b.arg(&px).arg(&pw).arg(&po).arg(&e32).arg(&hc32).arg(&inv_e).arg(&eps32);
+        let cfg = LaunchConfig { grid_dim: (groups as u32, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
+        let y = wrap(out, &d, x.dims());
+        check("grouped_rms", &y, || super::grouped_rms_ops(&x, &w, hc, eps))?;
+        Ok(y)
+    }
+
+    /// `li` `(.., rank + hc)` -> silu(li[.., :rank] / hc) and, with `inject`, sigmoid(li[.., rank:] / hc) * 2.
+    pub(super) fn gates(li: &Tensor, rank: usize, hc: usize, inject: bool) -> Result<(Tensor, Option<Tensor>)> {
+        let li = li.contiguous()?;
+        let d = dev(&li)?;
+        let mut lead = li.dims().to_vec();
+        lead.pop();
+        let rows: usize = lead.iter().product();
+        let lo = unsafe { d.alloc::<f32>(rows * rank)? };
+        let inj = if inject { Some(unsafe { d.alloc::<f32>(rows * hc)? }) } else { None };
+        let f = d.get_or_load_custom_func("titan_hc_gates_f32", "titan_fused_oxide", TITAN_FUSED_PTX)?;
+        let stream = d.cuda_stream();
+        let (pl, plo) = (addr(&li)?, lo.device_ptr(&stream).0);
+        let pinj = inj.as_ref().map_or(0u64, |s| s.device_ptr(&stream).0);
+        // the kernel's row width is rank + its hc argument: the final mixer's li carries no inject logits
+        let (r32, k32, h32, inv) = (rows as u32, rank as u32, if inject { hc as u32 } else { 0 }, (1f64 / hc as f64) as f32);
+        if li.dim(D::Minus1)? != rank + h32 as usize {
+            candle_core::bail!("{ARCH} fused: hc gates over {:?} for rank {rank}, inject {inject}", li.dims());
+        }
+        let mut b = f.builder();
+        b.arg(&pl).arg(&plo).arg(&pinj).arg(&r32).arg(&k32).arg(&h32).arg(&inv);
+        unsafe { b.launch(grid(rows * (rank + hc))) }.map_err(candle_core::Error::wrap)?;
+        let shape = |n: usize| [lead.as_slice(), &[n]].concat();
+        let lo = wrap(lo, &d, &shape(rank));
+        let inj = inj.map(|s| wrap(s, &d, &shape(hc)));
+        check("hc gates lo", &lo, || candle_nn::ops::silu(&(&li / hc as f64)?.narrow(D::Minus1, 0, rank)?.contiguous()?))?;
+        if let Some(i) = &inj {
+            check("hc gates inject", i, || candle_nn::ops::sigmoid(&(&li / hc as f64)?.narrow(D::Minus1, rank, hc)?.contiguous()?)? * 2.0)?;
+        }
+        Ok((lo, inj))
+    }
+
+    /// The mixed input `(.., e)`: the mean over the streams of xn * sigmoid(glogit), both `(.., hc * e)`.
+    pub(super) fn mix(xn: &Tensor, glogit: &Tensor, hc: usize) -> Result<Option<Tensor>> {
+        if !hc.is_power_of_two() || hc > MAX_HC {
+            return Ok(None);
+        }
+        let (xn, gl) = (xn.contiguous()?, glogit.contiguous()?);
+        let d = dev(&xn)?;
+        let mut dims = xn.dims().to_vec();
+        let e = dims.pop().expect("rank > 0") / hc;
+        let rows: usize = dims.iter().product();
+        let out = unsafe { d.alloc::<f32>(rows * e)? };
+        let f = d.get_or_load_custom_func("titan_hc_mix_f32", "titan_fused_oxide", TITAN_FUSED_PTX)?;
+        let (px, pg, po) = (addr(&xn)?, addr(&gl)?, out.device_ptr(&d.cuda_stream()).0);
+        let (r32, e32, h32, inv) = (rows as u32, e as u32, hc as u32, (1f64 / hc as f64) as f32);
+        let mut b = f.builder();
+        b.arg(&px).arg(&pg).arg(&po).arg(&r32).arg(&e32).arg(&h32).arg(&inv);
+        unsafe { b.launch(grid(rows * e)) }.map_err(candle_core::Error::wrap)?;
+        dims.push(e);
+        let y = wrap(out, &d, &dims);
+        check("hc mix", &y, || {
+            let mut g = dims[..dims.len() - 1].to_vec();
+            g.extend([hc, e]);
+            pow2_sum(&(&xn * candle_nn::ops::sigmoid(&gl)?)?.reshape(g)?, dims.len() - 1)? / hc as f64
+        })?;
+        Ok(Some(y))
+    }
+
+    /// `hc_combine` with `out` f32 or bf16.
+    pub(super) fn combine(x: &Tensor, out: &Tensor, w: &Tensor) -> Result<Tensor> {
+        let (x, o, w) = (x.contiguous()?, out.contiguous()?, w.contiguous()?);
+        let d = dev(&x)?;
+        let (b0, t, hd) = x.dims3()?;
+        let hc = w.dim(D::Minus1)?;
+        let (rows, e) = (b0 * t, hd / hc);
+        let y = unsafe { d.alloc::<f32>(x.elem_count())? };
+        let f = d.get_or_load_custom_func("titan_hc_combine_f32", "titan_fused_oxide", TITAN_FUSED_PTX)?;
+        let po = addr(&o)?;
+        let (pof, pob) = if o.dtype() == DType::BF16 { (0u64, po) } else { (po, 0u64) };
+        let (px, pw, py) = (addr(&x)?, addr(&w)?, y.device_ptr(&d.cuda_stream()).0);
+        let (r32, e32, h32) = (rows as u32, e as u32, hc as u32);
+        let mut b = f.builder();
+        b.arg(&px).arg(&pof).arg(&pob).arg(&pw).arg(&py).arg(&r32).arg(&e32).arg(&h32);
+        unsafe { b.launch(grid(x.elem_count())) }.map_err(candle_core::Error::wrap)?;
+        let y = wrap(y, &d, x.dims());
+        check("hc combine", &y, || super::hc_combine_ops(&x, &o, &w))?;
+        Ok(y)
+    }
+}
+
 /// RMS over each of the `hc` groups of the last dim, times `w` (`hc * e`, the converter's folded 1 + w).
 pub(crate) fn grouped_rms(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if fused::usable(&[x, w]) {
+        return fused::grouped_rms(x, w, hc, eps);
+    }
+    grouped_rms_ops(x, w, hc, eps)
+}
+
+fn grouped_rms_ops(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
     let dims = x.dims().to_vec();
     let e = dims[dims.len() - 1] / hc;
     let mut g = dims[..dims.len() - 1].to_vec();
@@ -81,10 +283,19 @@ impl HcMix {
         let (b, t, hd) = x.dims3()?;
         let e = hd / self.hc;
         let xn = grouped_rms(x, &self.norm, self.hc, self.eps)?;
+        #[cfg(feature = "cuda")]
+        if fused::usable(&[&xn]) {
+            let li = self.down.forward(&xn)?.to_dtype(DType::F32)?;
+            let (lo, inject) = fused::gates(&li, self.low_rank, self.hc, self.inject)?;
+            let glogit = self.up.forward(&lo)?.to_dtype(DType::F32)?;
+            if let Some(mixed) = fused::mix(&xn, &glogit, self.hc)? {
+                return Ok((mixed, inject));
+            }
+        }
         let li = (self.down.forward(&xn)?.to_dtype(DType::F32)? / self.hc as f64)?;
         let lo = candle_nn::ops::silu(&li.narrow(2, 0, self.low_rank)?.contiguous()?)?;
         let gate = candle_nn::ops::sigmoid(&self.up.forward(&lo)?.to_dtype(DType::F32)?)?;
-        let mixed = (xn * gate)?.reshape((b, t, self.hc, e))?.mean(2)?;
+        let mixed = (pow2_sum(&(xn * gate)?.reshape((b, t, self.hc, e))?, 2)? / self.hc as f64)?;
         let inject = if self.inject {
             let logits = li.narrow(2, self.low_rank, self.hc)?.contiguous()?;
             Some((candle_nn::ops::sigmoid(&logits)? * 2.0)?)
@@ -97,6 +308,14 @@ impl HcMix {
 
 /// `x + out * w` per stream: `x` `(b, t, hc * e)`, `out` `(b, t, e)`, `w` `(b, t, hc)`.
 pub(crate) fn hc_combine(x: &Tensor, out: &Tensor, w: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if fused::usable(&[x, w]) && matches!(out.dtype(), DType::F32 | DType::BF16) && out.device().is_cuda() {
+        return fused::combine(x, out, w);
+    }
+    hc_combine_ops(x, out, w)
+}
+
+fn hc_combine_ops(x: &Tensor, out: &Tensor, w: &Tensor) -> Result<Tensor> {
     let (b, t, hd) = x.dims3()?;
     let add = out.to_dtype(DType::F32)?.unsqueeze(2)?.broadcast_mul(&w.unsqueeze(3)?)?;
     x + add.reshape((b, t, hd))?
@@ -267,6 +486,30 @@ impl Ple {
             }
         }
         Ok(out)
+    }
+
+    /// Host copy of `slot`'s history as it stood right after position `pos - 1` (at most `STATE_REWIND` back from its
+    /// newest): `(tokens, rows)`, `None` when the slot has none covering `pos`.
+    pub(crate) fn snapshot(&self, slot: usize, pos: usize) -> Result<Option<(Vec<u32>, Tensor)>> {
+        let states = self.state.lock().expect("ple state poisoned");
+        let Some(s) = states.get(&slot).filter(|s| s.pos >= pos && s.pos - pos <= STATE_REWIND) else {
+            return Ok(None);
+        };
+        let back = s.pos - pos;
+        let rows = s.hist.dim(0)?;
+        let mut tokens = s.tokens.clone();
+        tokens.truncate(tokens.len().saturating_sub(back));
+        // the same row count as a live state: the rows a rewind would drop are zeros in front
+        let kept = s.hist.narrow(0, 0, rows - back)?;
+        let hist = if back > 0 { Tensor::cat(&[&Tensor::zeros((back, kept.dim(1)?), DType::F32, kept.device())?, &kept], 0)? } else { kept };
+        Ok(Some((tokens, hist.to_device(&Device::Cpu)?)))
+    }
+
+    /// Put a `snapshot` back as `slot`'s history at `pos`.
+    pub(crate) fn restore(&self, slot: usize, pos: usize, tokens: &[u32], rows: &Tensor, device: &Device) -> Result<()> {
+        let hist = rows.to_device(device)?;
+        self.state.lock().expect("ple state poisoned").insert(slot, PleState { pos, tokens: tokens.to_vec(), hist });
+        Ok(())
     }
 
     /// `x + ple(x)` for one sequence: `x` `(1, t, hc * e)`, `tokens` its `t` new ids at positions `pos..pos + t` of
@@ -541,12 +784,33 @@ impl Qsa {
         let nb = if need > self.dense_keys() { nb } else { done };
         if nb > done {
             let n = nb - done;
-            let mean = buf.narrow(0, done * self.ratio, n * self.ratio)?.reshape((n, self.ratio, self.head_dim))?.mean(1)?;
+            let mean = buf.narrow(0, done * self.ratio, n * self.ratio)?.reshape((n, self.ratio, self.head_dim))?;
+            let mean = (pow2_sum(&mean, 1)? / self.ratio as f64)?;
             pooled.slice_set(&self.rope_blocks(&self.rms(&mean, &self.k_norm)?, done)?, 0, done)?;
         }
         let out = pooled.narrow(0, 0, nb)?;
         cache.insert(slot, QsaKeys { len: need, buf, pooled, nb });
         Ok(Some(out))
+    }
+
+    /// Host copy of `slot`'s raw indexer keys for positions `0..len`, `None` when it has fewer.
+    pub(crate) fn snapshot_keys(&self, slot: usize, len: usize) -> Result<Option<Tensor>> {
+        let cache = self.keys.lock().expect("qsa keys poisoned");
+        match cache.get(&slot).filter(|c| c.len >= len) {
+            Some(c) => Ok(Some(c.buf.narrow(0, 0, len)?.to_device(&Device::Cpu)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `slot`'s raw keys from a `snapshot_keys` copy cut to `len`; its blocks are pooled again when a query needs them.
+    pub(crate) fn restore_keys(&self, slot: usize, keys: &Tensor, len: usize, device: &Device) -> Result<()> {
+        let buf = Tensor::zeros((key_rows(len.max(1)), self.head_dim), DType::F32, device)?;
+        if len > 0 {
+            buf.slice_set(&keys.narrow(0, 0, len)?.to_device(device)?, 0, 0)?;
+        }
+        let pooled = Tensor::zeros((key_rows(len.max(1)) / self.ratio, self.head_dim), DType::F32, device)?;
+        self.keys.lock().expect("qsa keys poisoned").insert(slot, QsaKeys { len, buf, pooled, nb: 0 });
+        Ok(())
     }
 
     /// Append this pass's indexer keys, and when some query sees more than `budget + ratio - 1` keys return the
@@ -581,7 +845,7 @@ impl Qsa {
             let r = MASK_ROWS.min(t - r0);
             let qr = q.narrow(0, r0, r)?.reshape((r * self.n_heads, self.head_dim))?;
             let scores = qr.matmul(&pooled.t()?)?.relu()?;
-            let scores = (scores.reshape((r, self.n_heads, nb))?.sum(1)? / (self.head_dim as f64).sqrt())?; // (r, nb)
+            let scores = (pow2_sum(&scores.reshape((r, self.n_heads, nb))?, 1)? / (self.head_dim as f64).sqrt())?; // (r, nb)
             // blocks a row cannot see (beyond its own complete blocks) score -inf
             let nb_row: Vec<f32> = (r0..r0 + r).map(|i| ((pos + i + 1) / self.ratio) as f32).collect();
             let nb_row = Tensor::from_vec(nb_row, (r, 1), dev)?;

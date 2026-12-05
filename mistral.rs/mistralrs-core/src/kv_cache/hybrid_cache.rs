@@ -4386,6 +4386,16 @@ pub struct HybridPrefixPoint {
     /// Host copies of sliding-window attention rings at `len` per layer (`None` elsewhere; empty for models
     /// whose attention KV is all cut-able, inkling2's are rotating).
     pub windows: Vec<Option<(super::RotatingCacheSnapshot, super::RotatingCacheSnapshot)>>,
+    /// Per-slot layer history kept outside the caches at `len` (qwen4exp's PLE n-gram tokens and conv rows).
+    pub history: Vec<SlotHistory>,
+}
+
+/// One layer's per-slot history at a resume point (host copy): the trailing tokens and rows it reads next.
+#[derive(Debug)]
+pub struct SlotHistory {
+    pub layer: usize,
+    pub tokens: Vec<u32>,
+    pub rows: Tensor,
 }
 
 /// A finished hybrid sequence kept for prefix reuse (host memory): the tokens its caches cover, the
@@ -4398,6 +4408,8 @@ pub struct HybridPrefixEntry {
     pub kv: Vec<Option<(Tensor, Tensor)>>,
     pub mtp_kv: Option<(Tensor, Tensor)>,
     pub points: Vec<std::sync::Arc<HybridPrefixPoint>>,
+    /// Per-position side state of `(layer, rows)` that cuts like the KV (qwen4exp's QSA indexer keys, `(len, d)`).
+    pub keys: Vec<(usize, Tensor)>,
 }
 
 fn tensor_bytes(t: &Tensor) -> usize {
@@ -4419,6 +4431,7 @@ impl HybridPrefixPoint {
                 .filter_map(|w| w.retained.as_ref())
                 .map(tensor_bytes)
                 .sum::<usize>()
+            + self.history.iter().map(|h| tensor_bytes(&h.rows) + h.tokens.len() * 4).sum::<usize>()
     }
 }
 
@@ -4431,7 +4444,7 @@ impl HybridPrefixEntry {
             .chain(self.mtp_kv.iter())
             .map(|(k, v)| tensor_bytes(k) + tensor_bytes(v))
             .sum::<usize>();
-        kv + self.points.iter().map(|p| p.bytes()).sum::<usize>()
+        kv + self.points.iter().map(|p| p.bytes()).sum::<usize>() + self.keys.iter().map(|(_, k)| tensor_bytes(k)).sum::<usize>()
     }
 }
 

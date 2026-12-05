@@ -18,7 +18,7 @@ use crate::titan_gdn::{DecodeMatmuls, DecodeRowInputs, GatedDeltaNet, GdnConfig,
 use crate::gguf::Content;
 use crate::kv_cache::{
     HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, HybridPrefixEntry,
-    HybridPrefixPoint, RecurrentLayerConfig, RecurrentStatePool, RecurrentStateSpec,
+    HybridPrefixPoint, SlotHistory, RecurrentLayerConfig, RecurrentStatePool, RecurrentStateSpec,
     SingleCache,
 };
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, RotaryEmbedding, Sdpa};
@@ -1072,8 +1072,33 @@ impl MoeBlock {
         self.forward_lookahead(xs, &[])
     }
 
+    /// `forward_grouped_stock` over a prompt chunk; a big chunk in `prefill_moe_piece` pieces, which keep the
+    /// (tokens, k, hidden) temporaries at the piece size.
+    #[cfg(feature = "cuda")]
+    fn forward_grouped_pieces(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+        let m = xs.dim(1)?;
+        let piece = prefill_moe_piece();
+        if piece == 0 || m <= piece {
+            return self.forward_grouped_stock(xs);
+        }
+        let mut parts = Vec::with_capacity(m.div_ceil(piece));
+        for r0 in (0..m).step_by(piece) {
+            match self.forward_grouped_stock(&xs.narrow(1, r0, piece.min(m - r0))?)? {
+                Some(p) => parts.push(p),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(Tensor::cat(&parts, 1)?))
+    }
+
     /// `forward`, passing later layers' predicted routing to the experts (see `Experts::forward_lookahead`).
     fn forward_lookahead(&self, xs: &Tensor, preds: &[(&Experts, usize, Tensor)]) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if preds.is_empty() && xs.dim(0)? == 1 && xs.dim(1)? >= PREFILL_GROUPED_MIN_ROWS && prefill_moe_mmq() {
+            if let Some(y) = self.forward_grouped_pieces(xs)? {
+                return Ok(y);
+            }
+        }
         let (b, s, hidden) = xs.dims3()?;
         let dtype = xs.dtype();
         let flat = xs.reshape(((), hidden))?.to_dtype(DType::F32)?;
@@ -1199,7 +1224,8 @@ impl MoeBlock {
         else {
             return Ok(None);
         };
-        if !xs.device().is_cuda() || ![g, u, d].iter().all(|w| mistralrs_quant::supports_mmq(w.dtype())) {
+        let fits = |w: &QTensor| w.shape().dims3().is_ok_and(|(_, _, k)| mistralrs_quant::supports_mmq_grouped_whole(w.dtype(), k));
+        if !xs.device().is_cuda() || ![g, u, d].iter().all(|w| fits(w)) {
             return Ok(None);
         }
         let (b, s, hidden) = xs.dims3()?;
@@ -1224,7 +1250,7 @@ impl MoeBlock {
         };
         use candle_core::cuda::cudarc::driver::CudaSlice;
         let proj = |w: &QTensor, x: &Tensor, src: &CudaSlice<u32>| {
-            mistralrs_quant::grouped_moe_mmq(w, x, src, &by_task, &bounds, total, tokens, experts, dev)
+            mistralrs_quant::grouped_moe_mmq_whole(w, x, src, &by_task, &bounds, total, tokens, experts, dev)
         };
         let act = crate::ops::mul_and_act(
             &proj(&**g, &flat, &by_token)?,
@@ -1578,14 +1604,14 @@ fn graph_runs() -> bool {
 }
 
 /// `TITAN_FUSED` (default on): fused decode kernels (`titan_fused`).
-fn titan_fused_on() -> bool {
+pub(crate) fn titan_fused_on() -> bool {
     static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_FUSED", true))
 }
 
 /// `TITAN_FUSED_CHECK=1`: every fused call outside a graph capture (the segments' eager warm-ups) also runs the
 /// unfused ops and compares the bytes.
-fn titan_fused_check() -> bool {
+pub(crate) fn titan_fused_check() -> bool {
     static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_FUSED_CHECK", false))
 }
@@ -1634,6 +1660,14 @@ const HC_DUMP_LAYERS: usize = 8;
 pub(crate) const KV_RESERVE_STEP: usize = 8192;
 /// Device memory `kv_reserve_len` leaves for the prompt's activations before it takes a whole bucket.
 const KV_BUCKET_MARGIN: usize = 512 << 20;
+/// Activations a prompt forward allocates per row before its first streamed expert needs the staging ring (qwen4exp's
+/// hyper-connection streams, PLE and GDN workspace took ~280 MiB of a 2048-row chunk).
+const PREFILL_ROW_BYTES: usize = 192 << 10;
+/// Default `TITAN_DECODE_RESERVE_MIB`: VRAM decode-shaped steps keep free next to the experts brought back after a
+/// prompt (verify rows, logits, a KV bucket's per-layer copy).
+const DEFAULT_DECODE_RESERVE_MIB: usize = 1024;
+/// Fewest experts per layer worth bringing back to the GPU at once (each promotion syncs and uploads).
+const PROMOTE_MIN_PER_LAYER: usize = 4;
 
 /// Free bytes on a CUDA device: unallocated device memory plus the stream-ordered pool's reserved, unused bytes.
 pub(crate) fn device_free_bytes(dev: &Device) -> Option<usize> {
@@ -1697,6 +1731,17 @@ fn expert_sum(p: &Tensor) -> Result<Tensor> {
 fn prefill_moe_piece() -> usize {
     static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
     *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_PREFILL_MOE_PIECE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512))
+}
+
+/// Rows from which a trunk prompt chunk runs fully resident (stock) experts as grouped MMQ instead of one indexed
+/// matvec per (token, expert): ~45 ms per projection at 512 rows, about half of a qwen4exp prompt chunk.
+const PREFILL_GROUPED_MIN_ROWS: usize = 128;
+
+/// `TITAN_PREFILL_MOE_MMQ` (default on): `PREFILL_GROUPED_MIN_ROWS`; off keeps the indexed matvecs (bit-identical
+/// to decode).
+fn prefill_moe_mmq() -> bool {
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_PREFILL_MOE_MMQ", true))
 }
 
 /// Rows from which an MTP pass (a prompt chunk) runs its experts as grouped MMQ (`forward_grouped_stock`); drafts
@@ -1912,6 +1957,11 @@ fn lookahead_depth() -> usize {
     *D.get_or_init(|| {
         mistralrs_quant::titan_cfg::var("TITAN_TIERED_LOOKAHEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(4)
     })
+}
+
+/// `TITAN_DECODE_RESERVE_MIB` in bytes (see `DEFAULT_DECODE_RESERVE_MIB`).
+fn decode_reserve() -> usize {
+    mistralrs_quant::titan_cfg::var("TITAN_DECODE_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_DECODE_RESERVE_MIB) << 20
 }
 
 /// `TITAN_MTP_PROF=1`: device-synchronised phase timings of decode / verification forwards, logged
@@ -4522,29 +4572,7 @@ impl ModelWeights {
         let h = mtp.post_attention_norm.forward(&x_attn)?;
         #[cfg(feature = "cuda")]
         let grouped = match &mtp.ffn {
-            Ffn::Moe(moe) if m >= MTP_GROUPED_MIN_ROWS => {
-                let piece = prefill_moe_piece();
-                if piece > 0 && m > piece {
-                    // a big prompt chunk: pieces keep the (tokens, k, hidden) temporaries at the piece size
-                    let mut parts = Vec::with_capacity(m.div_ceil(piece));
-                    let mut r0 = 0;
-                    while r0 < m {
-                        let n = piece.min(m - r0);
-                        match moe.forward_grouped_stock(&h.narrow(1, r0, n)?)? {
-                            Some(p) => parts.push(p),
-                            None => break,
-                        }
-                        r0 += n;
-                    }
-                    if r0 == m {
-                        Some(Tensor::cat(&parts, 1)?)
-                    } else {
-                        None
-                    }
-                } else {
-                    moe.forward_grouped_stock(&h)?
-                }
-            }
+            Ffn::Moe(moe) if m >= MTP_GROUPED_MIN_ROWS => moe.forward_grouped_pieces(&h)?,
             _ => None,
         };
         #[cfg(not(feature = "cuda"))]
@@ -5767,6 +5795,7 @@ impl ModelWeights {
         let Some(room) = mistralrs_quant::TieredExperts::prefill_room(per_forward, top_k) else {
             return Ok(());
         };
+        let room = room + per_forward * PREFILL_ROW_BYTES;
         crate::titan_swap::trim_pool(&self.device);
         let free = device_free_bytes(&self.device).unwrap_or(0);
         if free >= room {
@@ -5788,21 +5817,11 @@ impl ModelWeights {
     /// can give any back.
     #[cfg(feature = "cuda")]
     fn demote_experts(&self, short: usize) -> Result<Option<(usize, usize, usize)>> {
-        let layers: Vec<[&mistralrs_quant::TieredExperts; 3]> = self
-            .layers
-            .iter()
-            .filter_map(|l| match &l.ffn {
-                Ffn::Moe(m) => match &m.experts {
-                    super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } if gate.can_demote() => Some([gate, up, down]),
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
+        let layers = self.tiered_layers();
         if layers.is_empty() {
             return Ok(None);
         }
-        let slot_bytes: usize = layers.iter().map(|l| l.iter().map(|p| p.expert_bytes()).sum::<usize>()).sum::<usize>() / layers.len();
+        let slot_bytes = Self::slot_bytes(&layers);
         let per_layer = short.div_ceil(slot_bytes * layers.len()).max(1);
         self.device.synchronize()?;
         let mut freed = 0usize;
@@ -5817,6 +5836,60 @@ impl ModelWeights {
         mistralrs_quant::invalidate_captures();
         crate::titan_swap::trim_pool(&self.device);
         Ok(Some((per_layer, freed, kept)))
+    }
+
+    /// The tiered expert projections (gate, up, down) of every MoE layer whose residency can change.
+    #[cfg(feature = "cuda")]
+    fn tiered_layers(&self) -> Vec<[&mistralrs_quant::TieredExperts; 3]> {
+        self.layers
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                Ffn::Moe(m) => match &m.experts {
+                    super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } if gate.can_demote() => Some([gate, up, down]),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Device bytes of one expert (gate, up and down) averaged over `layers`.
+    #[cfg(feature = "cuda")]
+    fn slot_bytes(layers: &[[&mistralrs_quant::TieredExperts; 3]]) -> usize {
+        layers.iter().map(|l| l.iter().map(|p| p.expert_bytes()).sum::<usize>()).sum::<usize>() / layers.len().max(1)
+    }
+
+    /// A decode-shaped step after a prompt moved experts to the CPU (staging ring, KV growth at the prompt's reserve):
+    /// bring the hottest back while more than the decode reserve is free. The ring is gone by then (`titan_pfs::idle`).
+    #[cfg(feature = "cuda")]
+    fn promote_for_decode(&self) -> Result<()> {
+        let layers = self.tiered_layers();
+        if layers.is_empty() || layers.iter().all(|l| l[0].resident_count() >= l[0].planned_count()) {
+            return Ok(());
+        }
+        let reserve = decode_reserve();
+        let free = device_free_bytes(&self.device).unwrap_or(0);
+        let per_layer = free.saturating_sub(reserve) / (Self::slot_bytes(&layers) * layers.len()).max(1);
+        if per_layer < PROMOTE_MIN_PER_LAYER {
+            return Ok(());
+        }
+        self.device.synchronize()?;
+        let mut added = 0usize;
+        let mut kept = usize::MAX;
+        for l in &layers {
+            let n = l[0].resident_count() + per_layer;
+            for p in l {
+                added += p.promote_to(n)?;
+            }
+            kept = kept.min(l[0].resident_count());
+        }
+        mistralrs_quant::invalidate_captures();
+        tracing::info!(
+            "titan vram: decode: up to {per_layer} experts per layer back on the GPU ({} MiB, {} MiB were free), {kept} resident",
+            added >> 20,
+            free >> 20
+        );
+        Ok(())
     }
 
     /// `TITAN_KV_DYNAMIC`: before a step that needs `need` KV positions past the attention caches' room, grow them to
@@ -5836,6 +5909,10 @@ impl ModelWeights {
         }
         #[cfg(feature = "cuda")]
         self.ensure_prefill_room(rows)?;
+        #[cfg(feature = "cuda")]
+        if rows <= MTP_CATCHUP_MAX_ROWS && !fresh {
+            self.promote_for_decode()?;
+        }
         if self.cache.hybrid().attention_on_host() || self.cache.hybrid().attention_split() {
             return Ok(());
         }
@@ -5859,10 +5936,15 @@ impl ModelWeights {
         // the largest layer buffer is allocated before its old copy goes back, and afterwards the step still needs the
         // working room the plan reserved (TITAN_TIERED_RESERVE_MIB: the pfs ring and prompt temporaries)
         // TITAN_KV_MARGIN_MIB (dense spill models) or the expert reserve
-        let reserve = ["TITAN_KV_MARGIN_MIB", "TITAN_TIERED_RESERVE_MIB"]
-            .iter()
-            .find_map(|k| mistralrs_quant::titan_cfg::var(k).ok().and_then(|v| v.parse::<usize>().ok()))
-            .map_or(KV_BUCKET_MARGIN, |m| m << 20);
+        // decode-shaped steps only keep the decode reserve: the prompt's room would push out experts decode wants
+        let reserve = if rows <= MTP_CATCHUP_MAX_ROWS {
+            decode_reserve()
+        } else {
+            ["TITAN_KV_MARGIN_MIB", "TITAN_TIERED_RESERVE_MIB"]
+                .iter()
+                .find_map(|k| mistralrs_quant::titan_cfg::var(k).ok().and_then(|v| v.parse::<usize>().ok()))
+                .map_or(KV_BUCKET_MARGIN, |m| m << 20)
+        };
         let need_bytes = grow + target * per_layer_pos + reserve;
         crate::titan_swap::trim_pool(&self.device);
         let free = device_free_bytes(&self.device).unwrap_or(0);
@@ -5995,11 +6077,29 @@ impl ModelWeights {
         }
     }
 
+    /// qwen4exp: host copies of the PLE layers' history of `slot` at `len`; `None` when a layer has none there (no
+    /// resume point then). Empty for other models.
+    fn slot_history(&self, slot: usize, len: usize) -> Result<Option<Vec<SlotHistory>>> {
+        let mut out = Vec::new();
+        for (layer, l) in self.layers.iter().enumerate() {
+            if let Some(ple) = &l.ple {
+                match ple.snapshot(slot, len)? {
+                    Some((tokens, rows)) => out.push(SlotHistory { layer, tokens, rows }),
+                    None => return Ok(None),
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// Save the recurrent state of `slot` (just after its first `len` tokens) as a resume point.
     fn save_prefix_point(&self, slot: usize, len: usize, boundary: bool) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
+        let Some(history) = self.slot_history(slot, len)? else {
+            return Ok(());
+        };
         let mtp_hidden = if self.mtp.is_some() {
             let st = self.spec.lock().expect("spec state poisoned");
             match &st.pending {
@@ -6016,7 +6116,7 @@ impl ModelWeights {
         let mut points = self.prefix_points.lock().expect("prefix points poisoned");
         let v = points.entry(slot).or_default();
         v.retain(|p| p.len != len);
-        v.push(Arc::new(HybridPrefixPoint { len, boundary, gdn, mtp_hidden, windows: Vec::new() }));
+        v.push(Arc::new(HybridPrefixPoint { len, boundary, gdn, mtp_hidden, windows: Vec::new(), history }));
         Ok(())
     }
 
@@ -6067,8 +6167,7 @@ impl ModelWeights {
     /// Host copies of the caches of `seq`, which just finished (alone or in a batch): its attention KV, the
     /// recurrent state at its end and the points saved during its prompt passes.
     pub(crate) fn prefix_export(&self, seq: &crate::sequence::Sequence) -> Result<Option<HybridPrefixEntry>> {
-        // qwen4exp's PLE and QSA keep per-slot history outside the hybrid cache, which a resume would not restore
-        if !crate::prefix_cacher::hybrid_prefix_cache_on() || self.hc_head.is_some() {
+        if !crate::prefix_cacher::hybrid_prefix_cache_on() {
             return Ok(None);
         }
         let toks = seq.get_toks();
@@ -6099,6 +6198,17 @@ impl ModelWeights {
         }
         let gdn_end = hybrid.titan_snapshot_physical_host(slot)?;
         drop(hybrid);
+        // qwen4exp: the QSA indexer keys cut like the KV; the PLE history is per point
+        let mut keys = Vec::new();
+        for (layer, l) in self.layers.iter().enumerate() {
+            if let Some(qsa) = &l.qsa {
+                match qsa.snapshot_keys(slot, p)? {
+                    Some(k) => keys.push((layer, k)),
+                    None => return Ok(None),
+                }
+            }
+        }
+        let history_end = self.slot_history(slot, p)?;
         self.spec.lock().expect("spec state poisoned").switch_to(slot);
         let mut points = self
             .prefix_points
@@ -6112,21 +6222,21 @@ impl ModelWeights {
             match self.mtp_export(toks, p)? {
                 Some((host, h_last, reach)) => {
                     points.retain(|pt| pt.len <= reach);
-                    if reach == p {
-                        points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: Some(h_last), windows: Vec::new() }));
+                    if let (true, Some(history)) = (reach == p, history_end) {
+                        points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: Some(h_last), windows: Vec::new(), history }));
                     }
                     mtp_kv = Some(host);
                 }
                 None => points.clear(),
             }
-        } else {
-            points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: None, windows: Vec::new() }));
+        } else if let Some(history) = history_end {
+            points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: None, windows: Vec::new(), history }));
         }
         points.retain(|pt| pt.len <= p);
         if points.is_empty() {
             return Ok(None);
         }
-        Ok(Some(HybridPrefixEntry { tokens: toks[..p].to_vec(), kv, mtp_kv, points }))
+        Ok(Some(HybridPrefixEntry { tokens: toks[..p].to_vec(), kv, mtp_kv, points, keys }))
     }
 
     /// Put a prefix-cache hit into place before the sequence's prompt step: its attention KV (cut
@@ -6160,6 +6270,14 @@ impl ModelWeights {
         }
         hybrid.titan_restore_slot(slot, &point.gdn)?;
         drop(hybrid);
+        for h in &point.history {
+            let ple = self.layers[h.layer].ple.as_ref().ok_or_else(|| candle_core::Error::msg("prefix restore: history for a layer without PLE"))?;
+            ple.restore(slot, q, &h.tokens, &h.rows, self.layer_device(h.layer))?;
+        }
+        for (layer, k) in &entry.keys {
+            let qsa = self.layers[*layer].qsa.as_ref().ok_or_else(|| candle_core::Error::msg("prefix restore: keys for a layer without QSA"))?;
+            qsa.restore_keys(slot, k, q, self.layer_device(*layer))?;
+        }
         *seq.normal_cache() = caches;
         if self.mtp.is_some() {
             let mut st = self.spec.lock().expect("spec state poisoned");
