@@ -1077,7 +1077,7 @@ impl MoeBlock {
     #[cfg(feature = "cuda")]
     fn forward_grouped_pieces(&self, xs: &Tensor) -> Result<Option<Tensor>> {
         let m = xs.dim(1)?;
-        let piece = prefill_moe_piece();
+        let piece = moe_piece(xs.device(), m);
         if piece == 0 || m <= piece {
             return self.forward_grouped_stock(xs);
         }
@@ -1105,7 +1105,7 @@ impl MoeBlock {
         let num_tokens = flat.dim(0)?;
 
         let topk = self.route(&flat)?;
-        let piece = prefill_moe_piece();
+        let piece = moe_piece(xs.device(), num_tokens);
         if preds.is_empty() && piece > 0 && num_tokens > piece {
             // a big prompt chunk: the routed outputs are weighted and summed piece by piece
             let w = &topk.values;
@@ -1728,6 +1728,33 @@ fn expert_sum(p: &Tensor) -> Result<Tensor> {
 /// MoE layers' down projections and expert sums in pieces of this many rows against one staged copy of the
 /// experts (and the MTP block's experts piece by piece), so its MoE temporaries stay at the size of a
 /// `TITAN_PREFILL_CHUNK` chunk while the expert copies are still amortised over the whole chunk.
+/// Most rows a prompt chunk's MoE piece grows to (`TITAN_PREFILL_MOE_PIECE_MAX`) while VRAM allows: 512-row pieces
+/// gave each of 256 experts ~16 of an MMQ tile's 128 rows (Qwen4-35B-A3B 30k prompt 16.4 -> 14.3 s at 2048).
+const DEFAULT_MOE_PIECE_MAX: usize = 2048;
+/// Device bytes a MoE piece takes per row (f32 routed outputs, their weighted copy, gate/up/act; 8 experts x 2048).
+const MOE_PIECE_ROW_BYTES: usize = 192 << 10;
+/// VRAM left free beside a grown piece's temporaries (attention, GDN and the next layer's workspaces).
+const MOE_PIECE_MARGIN: usize = 512 << 20;
+
+/// `prefill_moe_piece` doubled while the piece's temporaries fit in free VRAM, up to the chunk's rows and
+/// `TITAN_PREFILL_MOE_PIECE_MAX`: a 108k-token prompt's KV left no room for 2048-row pieces.
+fn moe_piece(dev: &Device, rows: usize) -> usize {
+    static MAX: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
+    let max = *MAX.get_or_init(|| {
+        mistralrs_quant::titan_cfg::var("TITAN_PREFILL_MOE_PIECE_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_MOE_PIECE_MAX)
+    });
+    let base = prefill_moe_piece();
+    if base == 0 || rows <= base || max <= base {
+        return base;
+    }
+    let free = device_free_bytes(dev).unwrap_or(0);
+    let mut piece = base;
+    while piece * 2 <= max && piece < rows && (piece * 2).min(rows) * MOE_PIECE_ROW_BYTES + MOE_PIECE_MARGIN <= free {
+        piece *= 2;
+    }
+    piece
+}
+
 fn prefill_moe_piece() -> usize {
     static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
     *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_PREFILL_MOE_PIECE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512))
