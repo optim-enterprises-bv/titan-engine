@@ -1281,12 +1281,27 @@ impl MoeBlock {
 
     /// Weighted sum of the routed experts plus the gated shared expert, `(tokens, hidden)` F32.
     fn combine(&self, flat: &Tensor, routed: &Tensor, weights: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if epilogue_fusable(routed) {
+            let (shared, logit) = self.shared_parts(flat)?;
+            let dims = [routed.dim(0)?, routed.dim(D::Minus1)?];
+            if let Some(y) = moe_epilogue_fused(routed, weights, Some((&shared, &logit)), None, &dims)? {
+                return Ok(y);
+            }
+        }
         let routed = self.routed_sum(routed, weights)?;
         routed + self.shared_out(flat)?
     }
 
     /// The routed experts' outputs `(tokens, k, hidden)` weighted and summed over k, `(tokens, hidden)` F32.
     fn routed_sum(&self, routed: &Tensor, weights: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if epilogue_fusable(routed) {
+            let dims = [routed.dim(0)?, routed.dim(D::Minus1)?];
+            if let Some(y) = moe_epilogue_fused(routed, weights, None, None, &dims)? {
+                return Ok(y);
+            }
+        }
         expert_sum(&routed.broadcast_mul(&weights.to_dtype(routed.dtype())?.unsqueeze(D::Minus1)?)?)?.to_dtype(DType::F32)
     }
 
@@ -1340,47 +1355,11 @@ impl MoeBlock {
 
     #[cfg(feature = "cuda")]
     fn combine_residual_fused(&self, flat: &Tensor, routed: &Tensor, weights: &Tensor, x_attn: &Tensor) -> Result<Option<Tensor>> {
-        use candle_core::cuda::cudarc::driver::{LaunchConfig, PushKernelArg};
-        let (rows, k, hidden) = match routed.dims() {
-            &[r, k, h] => (r, k, h),
-            _ => return Ok(None),
-        };
-        if k > 16 || weights.dims() != [rows, k] || x_attn.elem_count() != rows * hidden {
+        if x_attn.elem_count() != routed.dim(0)? * routed.dim(D::Minus1)? {
             return Ok(None);
         }
         let (shared, logit) = self.shared_parts(flat)?;
-        let Device::Cuda(dev) = x_attn.device() else {
-            return Ok(None);
-        };
-        let c = |t: &Tensor| -> Result<Tensor> { t.to_dtype(DType::F32)?.contiguous() };
-        let (routed, weights, shared, logit, x) = (c(routed)?, c(weights)?, c(&shared)?, c(&logit)?, c(x_attn)?);
-        let out = unsafe { dev.alloc::<f32>(rows * hidden)? };
-        let stream = dev.cuda_stream();
-        let ptr = |t: &Tensor| -> Result<u64> {
-            let (st, l) = t.storage_and_layout();
-            let candle_core::Storage::Cuda(cs) = &*st else {
-                candle_core::bail!("titan fused: not on CUDA");
-            };
-            use candle_core::cuda::cudarc::driver::DevicePtr;
-            let (p, _g) = cs.as_cuda_slice::<f32>()?.device_ptr(&stream);
-            Ok(p + (l.start_offset() * 4) as u64)
-        };
-        let (pr, pw, ps, pl, px) = (ptr(&routed)?, ptr(&weights)?, ptr(&shared)?, ptr(&logit)?, ptr(&x)?);
-        let po = {
-            use candle_core::cuda::cudarc::driver::DevicePtr;
-            out.device_ptr(&stream).0
-        };
-        let f = dev.get_or_load_custom_func("titan_moe_epilogue_f32", "titan_fused_oxide", TITAN_FUSED_PTX)?;
-        let (h32, k32) = (hidden as u32, k as u32);
-        let mut b = f.builder();
-        b.arg(&pr).arg(&pw).arg(&ps).arg(&pl).arg(&px).arg(&po).arg(&h32).arg(&k32);
-        let cfg = LaunchConfig { grid_dim: (hidden.div_ceil(256) as u32, rows as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
-        unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
-        let t = Tensor::from((
-            candle_core::Storage::Cuda(candle_core::cuda::CudaStorage::wrap_cuda_slice(out, dev.clone())),
-            candle_core::Shape::from(x_attn.dims()),
-        ));
-        Ok(Some(t))
+        moe_epilogue_fused(routed, weights, Some((&shared, &logit)), Some(x_attn), x_attn.dims())
     }
 
     /// The gated shared expert, `(tokens, hidden)` F32.
@@ -1668,6 +1647,80 @@ const PREFILL_ROW_BYTES: usize = 192 << 10;
 const DEFAULT_DECODE_RESERVE_MIB: usize = 1024;
 /// Fewest experts per layer worth bringing back to the GPU at once (each promotion syncs and uploads).
 const PROMOTE_MIN_PER_LAYER: usize = 4;
+
+/// Prompt rows from which `combine` and `routed_sum` run as one `titan_moe_epilogue_f32` (the weighted
+/// `(tokens, k, hidden)` copy and its tree sum were ~1 s of a 30k prompt's 7.7 s); decode keeps the candle ops.
+const EPILOGUE_FUSED_MIN_ROWS: usize = 2;
+/// `titan_moe_epilogue_f32`'s per-thread slots (the kernel's `KMAX`).
+const EPILOGUE_MAX_K: usize = 16;
+/// The kernel's rows ride `gridDim.y`.
+const EPILOGUE_MAX_ROWS: usize = 65535;
+
+#[cfg(feature = "cuda")]
+fn epilogue_fusable(routed: &Tensor) -> bool {
+    titan_fused_on()
+        && routed.device().is_cuda()
+        && routed.dtype() == DType::F32
+        && routed.dims().len() == 3
+        && routed.dim(0).is_ok_and(|r| r >= EPILOGUE_FUSED_MIN_ROWS)
+}
+
+/// `titan_moe_epilogue_f32`: routed `(rows, k, hidden)` weighted by `weights` `(rows, k)` and tree-summed over k
+/// (`expert_sum`'s order), plus the gated shared expert and the residual `x` when given; `None` past its limits.
+#[cfg(feature = "cuda")]
+fn moe_epilogue_fused(
+    routed: &Tensor,
+    weights: &Tensor,
+    shared: Option<(&Tensor, &Tensor)>,
+    x: Option<&Tensor>,
+    out_dims: &[usize],
+) -> Result<Option<Tensor>> {
+    use candle_core::cuda::cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
+    let (rows, k, hidden) = match routed.dims() {
+        &[r, k, h] => (r, k, h),
+        _ => return Ok(None),
+    };
+    if k > EPILOGUE_MAX_K || rows > EPILOGUE_MAX_ROWS || weights.dims() != [rows, k] {
+        return Ok(None);
+    }
+    let Device::Cuda(dev) = routed.device() else {
+        return Ok(None);
+    };
+    let c = |t: &Tensor| -> Result<Tensor> { t.to_dtype(DType::F32)?.contiguous() };
+    let (routed, weights) = (c(routed)?, c(weights)?);
+    let shared = shared.map(|(s, l)| Ok::<_, candle_core::Error>((c(s)?, c(l)?))).transpose()?;
+    let x = x.map(c).transpose()?;
+    let out = unsafe { dev.alloc::<f32>(rows * hidden)? };
+    let stream = dev.cuda_stream();
+    let ptr = |t: &Tensor| -> Result<u64> {
+        let (st, l) = t.storage_and_layout();
+        let candle_core::Storage::Cuda(cs) = &*st else {
+            candle_core::bail!("titan fused: not on CUDA");
+        };
+        let (p, _g) = cs.as_cuda_slice::<f32>()?.device_ptr(&stream);
+        Ok(p + (l.start_offset() * 4) as u64)
+    };
+    let (pr, pw) = (ptr(&routed)?, ptr(&weights)?);
+    let (ps, pl) = match &shared {
+        Some((s, l)) => (ptr(s)?, ptr(l)?),
+        None => (0u64, 0u64),
+    };
+    let px = match &x {
+        Some(x) => ptr(x)?,
+        None => 0u64,
+    };
+    let po = out.device_ptr(&stream).0;
+    let f = dev.get_or_load_custom_func("titan_moe_epilogue_f32", "titan_fused_oxide", TITAN_FUSED_PTX)?;
+    let (h32, k32) = (hidden as u32, k as u32);
+    let mut b = f.builder();
+    b.arg(&pr).arg(&pw).arg(&ps).arg(&pl).arg(&px).arg(&po).arg(&h32).arg(&k32);
+    let cfg = LaunchConfig { grid_dim: (hidden.div_ceil(256) as u32, rows as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+    unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
+    Ok(Some(Tensor::from((
+        candle_core::Storage::Cuda(candle_core::cuda::CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        candle_core::Shape::from(out_dims),
+    ))))
+}
 
 /// Free bytes on a CUDA device: unallocated device memory plus the stream-ordered pool's reserved, unused bytes.
 pub(crate) fn device_free_bytes(dev: &Device) -> Option<usize> {
