@@ -39,6 +39,10 @@ pub mod kernels {
     pub const ROW_BYTES: u32 = 512;
     /// V tile offset in shared memory, bytes.
     pub const V_OFF: u32 = 32 * 512;
+    /// Shared bytes of the selection kernel's OR'd bitmap words (`body` with SEL), after the K and V tiles.
+    pub const ACT_OFF: u32 = 2 * V_OFF;
+    /// Bitmap words one selection block can hold (128 keys each: 262144 keys); past them no tile is skipped.
+    pub const ACT_WORDS: i32 = 2048;
     pub const LOG2E: f32 = f32::from_bits(0x3fb8aa3b);
     pub const NEG_INF: f32 = f32::from_bits(0xff800000);
 
@@ -121,6 +125,20 @@ pub mod kernels {
         let r: u32;
         ptx_asm!("ld.shared.u32 %0, [%1];", out("=r") r, in("r") addr);
         r
+    }
+    #[inline(always)]
+    pub unsafe fn sts_u32(addr: u32, a: u32) {
+        ptx_asm!("st.shared.u32 [%0], %1;", in("r") addr, in("r") a, clobber("memory"));
+    }
+    /// SEL: whether any row of the block keeps a key of `tile` (its 8 bits of the OR'd word at `ACT_OFF`).
+    #[inline(always)]
+    pub unsafe fn tile_active(sk: u32, skip: bool, w0: i32, tile: i32, sel_k0: i32) -> bool {
+        if !skip {
+            return true;
+        }
+        let key = tile * BC + sel_k0;
+        let w = lds_u32(sk + ACT_OFF + 4 * ((key >> 7) - w0) as u32);
+        (w >> (((key & 127) >> 2) as u32)) & 0xFF != 0
     }
     #[inline(always)]
     pub unsafe fn sts_v4(addr: u32, a: u32, b: u32, c: u32, d: u32) {
@@ -538,13 +556,44 @@ pub mod kernels {
         let mi = (lane >> 3) as u32;
         let ri = (lane & 7) as u32;
 
-        if tb < te {
-            load_tile::<NW>(sk, kbase, tb * BC, k1, tid);
+        // SEL: the block's rows' bitmap words OR'd into shared memory, and tiles no row keeps skipped (a fully masked
+        // tile leaves m, l and O bit-identical)
+        let mut skip = false;
+        let mut w0 = 0i32;
+        if SEL && tb < te {
+            w0 = (tb * BC + sel_k0) >> 7;
+            let w1 = ((k1 - 1 + sel_k0) >> 7) + 1;
+            if w1 - w0 <= ACT_WORDS {
+                skip = true;
+                let np = imin(ppb, s - p0);
+                let mut w = w0 + tid;
+                while w < w1 {
+                    let mut acc = 0u32;
+                    let mut p = 0;
+                    while p < np {
+                        acc |= ldg_sel(sel.add((p0 + p) as usize * sel_ws as usize + w as usize));
+                        p += 1;
+                    }
+                    sts_u32(sk + ACT_OFF + 4 * (w - w0) as u32, acc);
+                    w += 32 * NW;
+                }
+                thread::sync_threads();
+            }
+        }
+        let mut tile = tb;
+        while tile < te && !tile_active(sk, skip, w0, tile, sel_k0) {
+            tile += 1;
+        }
+        if tile < te {
+            load_tile::<NW>(sk, kbase, tile * BC, k1, tid);
         }
         cp_commit();
-        let mut tile = tb;
         while tile < te {
             let t0 = tile * BC;
+            let mut nxt = tile + 1;
+            while nxt < te && !tile_active(sk, skip, w0, nxt, sel_k0) {
+                nxt += 1;
+            }
             // K(tile) landed; every warp is past the previous O += P V, so the V buffer is free
             cp_wait_all();
             thread::sync_threads();
@@ -648,8 +697,8 @@ pub mod kernels {
             // V(tile) landed; every warp is past S = Q K^T, so the K buffer is free for the next tile
             cp_wait_all();
             thread::sync_threads();
-            if tile + 1 < te {
-                load_tile::<NW>(sk, kbase, t0 + BC, k1, tid);
+            if nxt < te {
+                load_tile::<NW>(sk, kbase, nxt * BC, k1, tid);
             }
             cp_commit();
 
@@ -672,7 +721,7 @@ pub mod kernels {
                 }
                 ks += 1;
             }
-            tile += 1;
+            tile = nxt;
         }
         cp_wait_all();
 
@@ -766,7 +815,7 @@ pub mod kernels {
         scale_log2: f32, s: i32, past: i32, kv_len: i32, n_heads: i32, nsplit: i32,
         q_hs: i32, o_hs: i32, k_hs: u64, v_hs: u64, win: i32, sel: *const u32, sel_ws: i32, sel_k0: i32,
     ) {
-        static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
+        static mut SMEM: SharedArray<u16, { 16384 + 2 * ACT_WORDS as usize }, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
         body::<8, true, false, 8, false, true>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, sel, sel_ws, sel_k0);
     }
