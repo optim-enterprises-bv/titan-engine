@@ -1813,7 +1813,7 @@ impl ModelWeights {
         let mut points = self.prefix_points.lock().expect("prefix points poisoned");
         let v = points.entry(slot).or_default();
         v.retain(|p| p.len != len);
-        v.push(Arc::new(HybridPrefixPoint { len, boundary: true, gdn, mtp_hidden: None, windows }));
+        v.push(Arc::new(HybridPrefixPoint { len, boundary: true, gdn, mtp_hidden: None, windows, history: Vec::new() }));
         Ok(())
     }
 
@@ -1855,13 +1855,13 @@ impl ModelWeights {
         drop(hybrid);
         let mut points = self.prefix_points.lock().expect("prefix points poisoned").remove(&slot).unwrap_or_default();
         if let Some(windows) = end {
-            points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: None, windows }));
+            points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: None, windows, history: Vec::new() }));
         }
         points.retain(|pt| pt.len <= p && pt.windows.len() == n_slots);
         if points.is_empty() {
             return Ok(None);
         }
-        Ok(Some(HybridPrefixEntry { tokens: toks[..p].to_vec(), kv, mtp_kv: None, points }))
+        Ok(Some(HybridPrefixEntry { tokens: toks[..p].to_vec(), kv, mtp_kv: None, points, keys: Vec::new() }))
     }
 
     /// Write the first `q` positions of host `k`, `v` into `kv`'s own device buffers when they hold `need` positions

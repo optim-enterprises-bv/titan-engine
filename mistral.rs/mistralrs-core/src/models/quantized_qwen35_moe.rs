@@ -18,7 +18,7 @@ use crate::titan_gdn::{DecodeMatmuls, DecodeRowInputs, GatedDeltaNet, GdnConfig,
 use crate::gguf::Content;
 use crate::kv_cache::{
     HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, HybridPrefixEntry,
-    HybridPrefixPoint, RecurrentLayerConfig, RecurrentStatePool, RecurrentStateSpec,
+    HybridPrefixPoint, SlotHistory, RecurrentLayerConfig, RecurrentStatePool, RecurrentStateSpec,
     SingleCache,
 };
 use crate::layers::{CausalMaskConfig, CausalMasker, QRmsNorm, RotaryEmbedding, Sdpa};
@@ -6062,11 +6062,29 @@ impl ModelWeights {
         }
     }
 
+    /// qwen4exp: host copies of the PLE layers' history of `slot` at `len`; `None` when a layer has none there (no
+    /// resume point then). Empty for other models.
+    fn slot_history(&self, slot: usize, len: usize) -> Result<Option<Vec<SlotHistory>>> {
+        let mut out = Vec::new();
+        for (layer, l) in self.layers.iter().enumerate() {
+            if let Some(ple) = &l.ple {
+                match ple.snapshot(slot, len)? {
+                    Some((tokens, rows)) => out.push(SlotHistory { layer, tokens, rows }),
+                    None => return Ok(None),
+                }
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// Save the recurrent state of `slot` (just after its first `len` tokens) as a resume point.
     fn save_prefix_point(&self, slot: usize, len: usize, boundary: bool) -> Result<()> {
         if len == 0 {
             return Ok(());
         }
+        let Some(history) = self.slot_history(slot, len)? else {
+            return Ok(());
+        };
         let mtp_hidden = if self.mtp.is_some() {
             let st = self.spec.lock().expect("spec state poisoned");
             match &st.pending {
@@ -6083,7 +6101,7 @@ impl ModelWeights {
         let mut points = self.prefix_points.lock().expect("prefix points poisoned");
         let v = points.entry(slot).or_default();
         v.retain(|p| p.len != len);
-        v.push(Arc::new(HybridPrefixPoint { len, boundary, gdn, mtp_hidden, windows: Vec::new() }));
+        v.push(Arc::new(HybridPrefixPoint { len, boundary, gdn, mtp_hidden, windows: Vec::new(), history }));
         Ok(())
     }
 
@@ -6134,8 +6152,7 @@ impl ModelWeights {
     /// Host copies of the caches of `seq`, which just finished (alone or in a batch): its attention KV, the
     /// recurrent state at its end and the points saved during its prompt passes.
     pub(crate) fn prefix_export(&self, seq: &crate::sequence::Sequence) -> Result<Option<HybridPrefixEntry>> {
-        // qwen4exp's PLE and QSA keep per-slot history outside the hybrid cache, which a resume would not restore
-        if !crate::prefix_cacher::hybrid_prefix_cache_on() || self.hc_head.is_some() {
+        if !crate::prefix_cacher::hybrid_prefix_cache_on() {
             return Ok(None);
         }
         let toks = seq.get_toks();
@@ -6166,6 +6183,17 @@ impl ModelWeights {
         }
         let gdn_end = hybrid.titan_snapshot_physical_host(slot)?;
         drop(hybrid);
+        // qwen4exp: the QSA indexer keys cut like the KV; the PLE history is per point
+        let mut keys = Vec::new();
+        for (layer, l) in self.layers.iter().enumerate() {
+            if let Some(qsa) = &l.qsa {
+                match qsa.snapshot_keys(slot, p)? {
+                    Some(k) => keys.push((layer, k)),
+                    None => return Ok(None),
+                }
+            }
+        }
+        let history_end = self.slot_history(slot, p)?;
         self.spec.lock().expect("spec state poisoned").switch_to(slot);
         let mut points = self
             .prefix_points
@@ -6179,21 +6207,21 @@ impl ModelWeights {
             match self.mtp_export(toks, p)? {
                 Some((host, h_last, reach)) => {
                     points.retain(|pt| pt.len <= reach);
-                    if reach == p {
-                        points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: Some(h_last), windows: Vec::new() }));
+                    if let (true, Some(history)) = (reach == p, history_end) {
+                        points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: Some(h_last), windows: Vec::new(), history }));
                     }
                     mtp_kv = Some(host);
                 }
                 None => points.clear(),
             }
-        } else {
-            points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: None, windows: Vec::new() }));
+        } else if let Some(history) = history_end {
+            points.push(Arc::new(HybridPrefixPoint { len: p, boundary: false, gdn: gdn_end, mtp_hidden: None, windows: Vec::new(), history }));
         }
         points.retain(|pt| pt.len <= p);
         if points.is_empty() {
             return Ok(None);
         }
-        Ok(Some(HybridPrefixEntry { tokens: toks[..p].to_vec(), kv, mtp_kv, points }))
+        Ok(Some(HybridPrefixEntry { tokens: toks[..p].to_vec(), kv, mtp_kv, points, keys }))
     }
 
     /// Put a prefix-cache hit into place before the sequence's prompt step: its attention KV (cut
@@ -6227,6 +6255,14 @@ impl ModelWeights {
         }
         hybrid.titan_restore_slot(slot, &point.gdn)?;
         drop(hybrid);
+        for h in &point.history {
+            let ple = self.layers[h.layer].ple.as_ref().ok_or_else(|| candle_core::Error::msg("prefix restore: history for a layer without PLE"))?;
+            ple.restore(slot, q, &h.tokens, &h.rows, self.layer_device(h.layer))?;
+        }
+        for (layer, k) in &entry.keys {
+            let qsa = self.layers[*layer].qsa.as_ref().ok_or_else(|| candle_core::Error::msg("prefix restore: keys for a layer without QSA"))?;
+            qsa.restore_keys(slot, k, q, self.layer_device(*layer))?;
+        }
         *seq.normal_cache() = caches;
         if self.mtp.is_some() {
             let mut st = self.spec.lock().expect("spec state poisoned");

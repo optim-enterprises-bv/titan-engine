@@ -24,7 +24,7 @@ pub(crate) use hybrid_cache::{
 };
 pub use hybrid_cache::{
     HybridCache, HybridCacheConfig, HybridLayerCache, HybridLayerType, HybridPrefixEntry,
-    HybridPrefixPoint, HybridResume, RecurrentLayerConfig, RecurrentStateLayout,
+    HybridPrefixPoint, HybridResume, SlotHistory, RecurrentLayerConfig, RecurrentStateLayout,
     RecurrentStatePool, RecurrentStateSnapshot, RecurrentStateSpec,
 };
 pub use rotating_cache::{RotatingCache, RotatingCacheSnapshot};

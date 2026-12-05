@@ -269,6 +269,30 @@ impl Ple {
         Ok(out)
     }
 
+    /// Host copy of `slot`'s history as it stood right after position `pos - 1` (at most `STATE_REWIND` back from its
+    /// newest): `(tokens, rows)`, `None` when the slot has none covering `pos`.
+    pub(crate) fn snapshot(&self, slot: usize, pos: usize) -> Result<Option<(Vec<u32>, Tensor)>> {
+        let states = self.state.lock().expect("ple state poisoned");
+        let Some(s) = states.get(&slot).filter(|s| s.pos >= pos && s.pos - pos <= STATE_REWIND) else {
+            return Ok(None);
+        };
+        let back = s.pos - pos;
+        let rows = s.hist.dim(0)?;
+        let mut tokens = s.tokens.clone();
+        tokens.truncate(tokens.len().saturating_sub(back));
+        // the same row count as a live state: the rows a rewind would drop are zeros in front
+        let kept = s.hist.narrow(0, 0, rows - back)?;
+        let hist = if back > 0 { Tensor::cat(&[&Tensor::zeros((back, kept.dim(1)?), DType::F32, kept.device())?, &kept], 0)? } else { kept };
+        Ok(Some((tokens, hist.to_device(&Device::Cpu)?)))
+    }
+
+    /// Put a `snapshot` back as `slot`'s history at `pos`.
+    pub(crate) fn restore(&self, slot: usize, pos: usize, tokens: &[u32], rows: &Tensor, device: &Device) -> Result<()> {
+        let hist = rows.to_device(device)?;
+        self.state.lock().expect("ple state poisoned").insert(slot, PleState { pos, tokens: tokens.to_vec(), hist });
+        Ok(())
+    }
+
     /// `x + ple(x)` for one sequence: `x` `(1, t, hc * e)`, `tokens` its `t` new ids at positions `pos..pos + t` of
     /// recurrent slot `slot`.
     pub(crate) fn forward(&self, x: &Tensor, tokens: &[u32], slot: usize, pos: usize) -> Result<Tensor> {
@@ -547,6 +571,26 @@ impl Qsa {
         let out = pooled.narrow(0, 0, nb)?;
         cache.insert(slot, QsaKeys { len: need, buf, pooled, nb });
         Ok(Some(out))
+    }
+
+    /// Host copy of `slot`'s raw indexer keys for positions `0..len`, `None` when it has fewer.
+    pub(crate) fn snapshot_keys(&self, slot: usize, len: usize) -> Result<Option<Tensor>> {
+        let cache = self.keys.lock().expect("qsa keys poisoned");
+        match cache.get(&slot).filter(|c| c.len >= len) {
+            Some(c) => Ok(Some(c.buf.narrow(0, 0, len)?.to_device(&Device::Cpu)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// `slot`'s raw keys from a `snapshot_keys` copy cut to `len`; its blocks are pooled again when a query needs them.
+    pub(crate) fn restore_keys(&self, slot: usize, keys: &Tensor, len: usize, device: &Device) -> Result<()> {
+        let buf = Tensor::zeros((key_rows(len.max(1)), self.head_dim), DType::F32, device)?;
+        if len > 0 {
+            buf.slice_set(&keys.narrow(0, 0, len)?.to_device(device)?, 0, 0)?;
+        }
+        let pooled = Tensor::zeros((key_rows(len.max(1)) / self.ratio, self.head_dim), DType::F32, device)?;
+        self.keys.lock().expect("qsa keys poisoned").insert(slot, QsaKeys { len, buf, pooled, nb: 0 });
+        Ok(())
     }
 
     /// Append this pass's indexer keys, and when some query sees more than `budget + ratio - 1` keys return the
