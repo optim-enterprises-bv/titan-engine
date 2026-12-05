@@ -418,6 +418,32 @@ pub(crate) fn hc_init(x: &Tensor, hc: usize) -> Result<Tensor> {
     x.to_dtype(DType::F32)?.repeat((1, 1, hc))
 }
 
+const PAGE_BYTES: usize = 4096;
+
+/// `TITAN_PLE_PREFETCH` (default on): MADV_WILLNEED on all of a pass's table rows before reading any.
+fn ple_prefetch() -> bool {
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_PLE_PREFETCH", true))
+}
+
+/// `TITAN_PLE_TIMING=1`: log the mean PLE table gather time every 256 calls.
+fn ple_timing() -> bool {
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_PLE_TIMING", false))
+}
+
+/// `TITAN_PLE_RANDOM` (default on): MADV_RANDOM over the mapped PLE table. Its rows are read at hashed, scattered
+/// offsets; with the default read-around a cold row's fault reads ~128 KiB, filling the page cache with unused rows
+/// that push out the tiered experts' host bytes.
+fn advise_random(map: &memmap2::Mmap, off: usize, len: usize) {
+    if !mistralrs_quant::titan_cfg::flag("TITAN_PLE_RANDOM", true) {
+        return;
+    }
+    let a = map.as_ptr() as usize + off;
+    let a0 = a & !(PAGE_BYTES - 1);
+    unsafe { libc::madvise(a0 as *mut libc::c_void, len + (a - a0), libc::MADV_RANDOM) };
+}
+
 /// Per sequence slot: the last `ngram - 1 + STATE_REWIND` tokens and `history_len() + STATE_REWIND` conv rows (the
 /// oldest zero until filled), valid for the next position `pos`; a pass up to `STATE_REWIND` positions back trims them.
 struct PleState {
@@ -498,6 +524,8 @@ impl Ple {
         let (table, table_off) = ct
             .tensor_mapped(name)
             .ok_or_else(|| candle_core::Error::msg(format!("{ARCH}: the PLE table needs the GGUF memory-mapped")))?;
+        let row_bytes = head_dim / IQ4NL_BLOCK * IQ4NL_BYTES;
+        advise_random(&table, table_off, table_rows * row_bytes);
         let p = |s: &str| format!("blk.{layer}.{s}");
         let conv = f32_tensor(ct, &p("ple_conv1d.weight"), device)?; // GGUF {kernel, hc*e}: (hc*e, kernel)
         Ok(Self {
@@ -561,7 +589,31 @@ impl Ple {
 
     /// IQ4_NL rows of the mapped table, dequantized: `(rows.len(), head_dim)` flattened.
     fn gather(&self, rows: &[u32]) -> Result<Vec<f32>> {
+        let t0 = std::time::Instant::now();
+        let r = self.gather_rows(rows);
+        if ple_timing() {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            static US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let us = US.fetch_add(t0.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed) + t0.elapsed().as_micros() as u64;
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if n % 256 == 0 {
+                tracing::info!("{ARCH} PLE gather: {n} calls, mean {} us", us / n);
+            }
+        }
+        r
+    }
+
+    fn gather_rows(&self, rows: &[u32]) -> Result<Vec<f32>> {
         let row_bytes = self.head_dim / IQ4NL_BLOCK * IQ4NL_BYTES;
+        if ple_prefetch() {
+            // queue every row's page read before the first touch: cold rows fault in parallel, not one by one
+            let base = self.table.as_ptr() as usize + self.table_off;
+            for &r in rows.iter().filter(|r| (**r as usize) < self.table_rows) {
+                let a = base + r as usize * row_bytes;
+                let a0 = a & !(PAGE_BYTES - 1);
+                unsafe { libc::madvise(a0 as *mut libc::c_void, a + row_bytes - a0, libc::MADV_WILLNEED) };
+            }
+        }
         let mut out = vec![0f32; rows.len() * self.head_dim];
         for (r, o) in rows.iter().zip(out.chunks_exact_mut(self.head_dim)) {
             if *r as usize >= self.table_rows {
