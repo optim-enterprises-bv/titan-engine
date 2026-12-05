@@ -747,10 +747,15 @@ fn unknown_method_with_map_get(
     minijinja_contrib::pycompat::unknown_method_callback(state, value, method, args)
 }
 
-/// Off as the template spells it: "none" for templates that key efforts by "none" and have no "off" (Inkling).
+/// Off as the template spells it: "none" for templates that key efforts by "none" and have no "off" (Inkling). Medium
+/// as low for templates whose effort list skips it (Qwen4 raises on anything but xhigh, high, low and off, and clients
+/// such as Hermes send medium by default).
 fn effort_wire(effort: ReasoningEffort, template: &str) -> &'static str {
+    let lists = |e: &str| template.contains(&format!("'{e}'")) || template.contains(&format!("\"{e}\""));
     if effort.is_off() && template.contains("\"none\"") && !template.contains("\"off\"") {
         "none"
+    } else if effort == ReasoningEffort::Medium && lists("low") && lists("high") && !template.contains("medium") {
+        ReasoningEffort::Low.as_str()
     } else {
         effort.as_str()
     }
@@ -984,6 +989,16 @@ mod tests {
         tools::ToolCallFormat, Function, MessageContent, Tool, ToolType, DEFAULT_ENABLE_THINKING,
     };
     use tokenizers::Tokenizer;
+
+    #[test]
+    fn effort_wire_maps_medium_for_templates_without_it() {
+        let qwen4 = "{%- if reasoning_effort not in ('xhigh', 'high', 'low', 'off') -%}";
+        assert_eq!(super::effort_wire(ReasoningEffort::Medium, qwen4), "low");
+        assert_eq!(super::effort_wire(ReasoningEffort::High, qwen4), "high");
+        let with_medium = "{%- if reasoning_effort in ('high', 'medium', 'low') -%}";
+        assert_eq!(super::effort_wire(ReasoningEffort::Medium, with_medium), "medium");
+        assert_eq!(super::effort_wire(ReasoningEffort::Medium, "no effort list"), "medium");
+    }
 
     fn user_text_message(text: &str) -> IndexMap<String, MessageContent> {
         IndexMap::from([
