@@ -316,10 +316,16 @@ pub mod kernels {
             step /= 2;
         }
         let o = r as usize * hd + h as usize;
-        let g = sigmoid_f32(*glogit.add(r as usize));
-        let sh = float::mul_rn_f32(*shared.add(o), g);
-        let c = float::add_rn_f32(s[0], sh);
-        *out.add(o) = float::add_rn_f32(c, *x.add(o));
+        // null shared: the routed sum alone; null x: no residual
+        let mut c = s[0];
+        if !shared.is_null() {
+            let g = sigmoid_f32(*glogit.add(r as usize));
+            c = float::add_rn_f32(c, float::mul_rn_f32(*shared.add(o), g));
+        }
+        if !x.is_null() {
+            c = float::add_rn_f32(c, *x.add(o));
+        }
+        *out.add(o) = c;
     }
 
     /// candle fast_sum's shared-memory tree over the block: slot t += slot t + s for s = blockDim / 2, ..., 1.
