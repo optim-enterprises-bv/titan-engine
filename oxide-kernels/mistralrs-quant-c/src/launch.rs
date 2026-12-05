@@ -183,12 +183,26 @@ unsafe fn plain(
     if !(1..=8).contains(&b_size) {
         return;
     }
-    let n = kname(q, d, "plain", b_size);
-    unsafe {
-        launch(n.clone(), &n, (nblocks, 1, 1), (32, nwarps, 1), 0, stream, &[
-            A::P(vx), A::P(vy), A::P(dst), A::I(ncols_x), A::I(nrows_x), A::I(stride_col_y), A::I(stride_col_dst),
-        ])
+    let args = [A::P(vx), A::P(vy), A::P(dst), A::I(ncols_x), A::I(nrows_x), A::I(stride_col_y), A::I(stride_col_dst)];
+    if b_size >= 2 && grouped_on() {
+        // one warp per GROUP_ROWS rows, bit-identical to the reference geometry
+        let groups = (nrows_x as u32).div_ceil(GROUP_ROWS);
+        let n = kname(q, d, &format!("g{GROUP_ROWS}"), b_size);
+        unsafe { launch(n.clone(), &n, (groups.div_ceil(GROUP_WARPS), 1, 1), (32, GROUP_WARPS, 1), 0, stream, &args) }
+        return;
     }
+    let n = kname(q, d, "plain", b_size);
+    unsafe { launch(n.clone(), &n, (nblocks, 1, 1), (32, nwarps, 1), 0, stream, &args) }
+}
+
+/// Rows per warp and warps per block of the grouped plain kernels (main.rs `mmvq_g`, gen_kernels.py `GROUP_ROWS`).
+const GROUP_ROWS: u32 = 4;
+const GROUP_WARPS: u32 = 4;
+
+/// `TITAN_MMVQ_GROUPED=0` keeps 2..8-column plain matvecs on the reference geometry.
+fn grouped_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TITAN_MMVQ_GROUPED").map_or(true, |v| v != "0"))
 }
 
 /// `MMVQ_LAUNCHER_FUSED_GLU`: rows 2 (b_size <= 1) / 1 (<= 4) / 2, warps 4 (b_size == 1) / 2.

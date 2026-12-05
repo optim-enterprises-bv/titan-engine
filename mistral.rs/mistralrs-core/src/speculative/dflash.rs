@@ -194,6 +194,18 @@ fn dflash_prefix_replay(
     }
 }
 
+/// `TITAN_DFLASH_CTX_WINDOW` (default 0 = unbounded): context rows a full-attention drafter layer attends to, so its
+/// context lives in a fixed ring instead of growing with the sequence.
+fn full_attention_ctx_window() -> Option<usize> {
+    let w = mistralrs_quant::titan_cfg::var("TITAN_DFLASH_CTX_WINDOW")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_FULL_ATTENTION_CTX_WINDOW);
+    (w > 0).then_some(w)
+}
+
+const DEFAULT_FULL_ATTENTION_CTX_WINDOW: usize = 0;
+
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct DFlashSpecificConfig {
     pub target_layer_ids: Option<Vec<usize>>,
@@ -250,7 +262,7 @@ impl DFlashConfig {
     pub fn is_dflash(&self) -> bool {
         self.architectures
             .iter()
-            .any(|a| a.contains("DFlash") || a.contains("Dflash"))
+            .any(|a| a.contains("DFlash") || a.contains("Dflash") || a.contains("UBTree"))
     }
 
     fn is_v2(&self) -> bool {
@@ -378,7 +390,8 @@ impl DFlashConfig {
             .unwrap_or("full_attention");
         let sliding = layer_type == "sliding_attention";
         let is_causal = self.is_causal.unwrap_or(sliding);
-        (is_causal, sliding.then_some(self.sliding_window).flatten())
+        let window = if sliding { self.sliding_window } else { full_attention_ctx_window() };
+        (is_causal, window)
     }
 }
 

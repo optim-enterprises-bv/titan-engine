@@ -246,6 +246,17 @@ mod kernels {
     }
 
     /// Compile-time loop bounds (`#[unroll]` needs literal trip counts after monomorphization;
+    /// Warp-row hooks (gen_warp_row.py): the 16-value table lives in registers, nothing to stage in shared memory.
+    pub const GRID_W: u32 = 0;
+    #[inline(always)]
+    pub fn grid_w(_e: u32) -> u32 {
+        0
+    }
+    #[inline(always)]
+    pub unsafe fn vdot_w<const MUT: u32>(_gt: *const u32, vx: *const u8, yb: *const u8, kbx: i32, iqs: i32, acc: f32) -> f32 {
+        vdot_acc::<MUT>(vx, yb, kbx, iqs, acc)
+    }
+
     /// `tmp[j][i]` then stays in registers). `qi / vdr` = 8 threads per block, vdr = 4.
     pub struct K<const NC: usize, const SMALL_K: bool>;
     impl<const NC: usize, const SMALL_K: bool> K<NC, SMALL_K> {
@@ -386,6 +397,295 @@ mod kernels {
     // One entry per reference instance. Params: vx, vy, ids, fusion{x_bias, gate, gate_bias,
     // x_scale, gate_scale: u64; glu_op: u32; glu_limit: f32}, dst, ncols_x, nchannels_y(uint3),
     // stride_row_x, stride_col_y, stride_col_dst, channel_ratio(uint3), stride_channel_{x,y,dst},
+    // WARP-ROW BEGIN (gen_warp_row.py)
+
+    /// Warps per CUDA block of the warp-row kernels.
+    pub const WPB: usize = 4;
+
+    /// Titan's warp-row matvec: one warp computes what one CUDA block of `mmvq` computes (`RPB` rows of one column
+    /// group), `WPB` warps per CUDA block, so the block-wide costs (lookup-table copy, barrier) are shared by `WPB`
+    /// row groups and the cross-warp reduction happens in registers instead of through shared memory.
+    ///
+    /// Bit-identical to `mmvq`: lane `l` keeps one accumulator per reference warp `v` and walks exactly the blocks
+    /// reference thread `(v, l)` walks, in the same order (`kbx = 4v + l/8 + 4*NW*t`, `kqs = 4*(l%8)`), then
+    /// sums them `((a0 + a1) + a2) + a3` as the reference adds its shared-memory partials, then the same
+    /// xor-shuffle tree. A `GRID_W`-word lookup table is read from a shared-memory copy: a warp's 32 scattered
+    /// lookups cost a few bank-conflict replays there, against an L1 wavefront per distinct 128-byte line from
+    /// global.
+    ///
+    /// `nvb` (the reference ABI's otherwise unused `ids_stride` slot) = number of row groups, `ceil(nrows/RPB)`;
+    /// launch `(ceil(nvb / WPB), channels, samples)` blocks of `(32, WPB)`.
+    #[device]
+    pub unsafe fn mmvq_w<const NC: usize, const SMALL_K: bool, const MUT: u32, const OB: bool>(
+        vx: *const u8, vy: *const u8, ids: *const i32, dst: *mut f32, ncols_x: u32,
+        nchannels_y_mp: u32, nchannels_y_l: u32, nchannels_y_d: u32,
+        stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32,
+        channel_ratio_mp: u32, channel_ratio_l: u32,
+        stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32,
+        sample_ratio_mp: u32, sample_ratio_l: u32,
+        stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32,
+    ) {
+        static mut GRID_SHARED: SharedArray<u32, { if GRID_W == 0 { 4 } else { GRID_W as usize } }, 16> = SharedArray::UNINIT;
+        const QKB: i32 = 256;
+        const TPB: i32 = 8; // qi / vdr
+        let nw = K::<NC, SMALL_K>::NW;
+        let rpb = K::<NC, SMALL_K>::RPB as u32;
+        let tx = thread::threadIdx_x() as i32;
+        let ty = thread::threadIdx_y() as i32;
+        let sh = SharedArray::as_raw_mut_ptr(&raw mut GRID_SHARED) as *mut u32;
+        if GRID_W > 0 {
+            let mut e = (32 * ty + tx) as u32;
+            while e < GRID_W {
+                *sh.add(e as usize) = grid_w(e);
+                e += 32 * WPB as u32;
+            }
+            thread::sync_threads();
+        }
+        let gt = sh as *const u32;
+        let vb = thread::blockIdx_x().wrapping_mul(WPB as u32).wrapping_add(ty as u32);
+        if vb >= nvb {
+            return;
+        }
+        let row0 = rpb.wrapping_mul(vb);
+        let blocks_per_row_x = (ncols_x / QKB as u32) as i32;
+
+        let channel_dst = thread::blockIdx_y();
+        let (channel_x, channel_y) = if NC == 1 && !ids.is_null() {
+            let cx = *ids.add(channel_dst as usize) as u32;
+            let q = fastdiv(channel_dst, nchannels_y_mp, nchannels_y_l);
+            (cx, channel_dst.wrapping_sub(q.wrapping_mul(nchannels_y_d)))
+        } else {
+            (fastdiv(channel_dst, channel_ratio_mp, channel_ratio_l), channel_dst)
+        };
+        let sample_dst = thread::blockIdx_z();
+        let sample_x = fastdiv(sample_dst, sample_ratio_mp, sample_ratio_l);
+        let sample_y = sample_dst;
+
+        // acc[j][i][v]: column j, row i of the group, reference warp v
+        let mut acc = [[[0f32; 4]; 4]; NC];
+        let y = vy
+            .add(sample_y.wrapping_mul(stride_sample_y) as usize * 36)
+            .add(channel_y.wrapping_mul(stride_channel_y) as usize * 36);
+        let kbx_offset = sample_x
+            .wrapping_mul(stride_sample_x)
+            .wrapping_add(channel_x.wrapping_mul(stride_channel_x))
+            .wrapping_add(row0.wrapping_mul(stride_row_x));
+
+        let kqs = 4 * (tx % TPB);
+        let mut kb0 = 0i32;
+        while kb0 < blocks_per_row_x {
+            let mut v = 0usize;
+            #[unroll]
+            while v < 4 {
+                let kbx = kb0 + 4 * v as i32 + tx / TPB;
+                if (v as i32) < nw && kbx < blocks_per_row_x {
+                    let kby = 8 * kbx;
+                    let mut j = 0;
+                    #[unroll]
+                    while j < NC {
+                        let yi = (j as u32).wrapping_mul(stride_col_y).wrapping_add((kby + kqs / 4) as u32);
+                        let yb = y.add(yi as usize * 36);
+                        let mut i = 0;
+                        #[unroll]
+                        while i < K::<NC, SMALL_K>::RPB {
+                            let xk = kbx_offset.wrapping_add((i as u32).wrapping_mul(stride_row_x)).wrapping_add(kbx as u32) as i32;
+                            acc[j][i][v] = vdot_w::<MUT>(gt, vx, yb, xk, kqs, acc[j][i][v]);
+                            i += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                v += 1;
+            }
+            kb0 += K::<NC, SMALL_K>::BLOCKS_PER_ITER;
+        }
+
+        let dbase = sample_dst
+            .wrapping_mul(stride_sample_dst)
+            .wrapping_add(channel_dst.wrapping_mul(stride_channel_dst))
+            .wrapping_add(row0) as usize;
+        let dst16 = (dst as *mut u16).add(dbase);
+        let dst = dst.add(dbase);
+        let mut j = 0;
+        #[unroll]
+        while j < NC {
+            let mut i = 0;
+            #[unroll]
+            while i < K::<NC, SMALL_K>::RPB {
+                let mut t = acc[j][i][0];
+                let mut l = 1;
+                #[unroll]
+                while l < 4 {
+                    if (l as i32) < nw {
+                        t = add(t, acc[j][i][l]);
+                    }
+                    l += 1;
+                }
+                let mut k = 0;
+                #[unroll]
+                while k < 5 {
+                    t = add(t, warp::shuffle_xor_f32_sync(0xffff_ffff, t, 16 >> k));
+                    k += 1;
+                }
+                if tx == i as i32 && (rpb == 1 || row0.wrapping_add(i as u32) < stride_col_dst) {
+                    let o = (j as u32).wrapping_mul(stride_col_dst).wrapping_add(i as u32);
+                    if OB {
+                        // bf16 out: rounded as candle's cast_f32_bf16 rounds
+                        *dst16.add(o as usize) = f2bf(t);
+                    } else {
+                        *dst.add(o as usize) = t;
+                    }
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+    }
+
+    /// `mmvq_w` with `R` rows per warp instead of the reference's `RPB`: a row's sum only depends on the walk of its
+    /// own blocks (set by `NW`), so the bits stay the reference's, while each activation load serves `R` rows.
+    /// Stores the rows the reference stores, `< min(stride_col_dst, nrows rounded up to RPB)`; rows past that read the
+    /// last stored row. `nrows` sits in the ABI's ids_stride slot; launch `ceil(ceil(nrows / R) / WPB)` blocks.
+    #[device]
+    pub unsafe fn mmvq_g<const NC: usize, const R: usize>(
+        vx: *const u8, vy: *const u8, dst: *mut f32, ncols_x: u32,
+        stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32,
+        channel_ratio_mp: u32, channel_ratio_l: u32,
+        stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32,
+        sample_ratio_mp: u32, sample_ratio_l: u32,
+        stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nrows: u32,
+    ) {
+        static mut GRID_SHARED_G: SharedArray<u32, { if GRID_W == 0 { 4 } else { GRID_W as usize } }, 16> = SharedArray::UNINIT;
+        const QKB: i32 = 256;
+        const TPB: i32 = 8; // qi / vdr
+        let nw = K::<NC, false>::NW;
+        let tx = thread::threadIdx_x() as i32;
+        let ty = thread::threadIdx_y() as i32;
+        let sh = SharedArray::as_raw_mut_ptr(&raw mut GRID_SHARED_G) as *mut u32;
+        if GRID_W > 0 {
+            let mut e = (32 * ty + tx) as u32;
+            while e < GRID_W {
+                *sh.add(e as usize) = grid_w(e);
+                e += 32 * WPB as u32;
+            }
+            thread::sync_threads();
+        }
+        let gt = sh as *const u32;
+        let rpb = K::<NC, false>::RPB as u32;
+        let lim = nrows.div_ceil(rpb).wrapping_mul(rpb);
+        let lim = if lim < stride_col_dst { lim } else { stride_col_dst };
+        let vb = thread::blockIdx_x().wrapping_mul(WPB as u32).wrapping_add(ty as u32);
+        let row0 = (R as u32).wrapping_mul(vb);
+        if row0 >= lim {
+            return;
+        }
+        let blocks_per_row_x = (ncols_x / QKB as u32) as i32;
+        let channel_dst = thread::blockIdx_y();
+        let channel_x = fastdiv(channel_dst, channel_ratio_mp, channel_ratio_l);
+        let sample_dst = thread::blockIdx_z();
+        let sample_x = fastdiv(sample_dst, sample_ratio_mp, sample_ratio_l);
+        let y = vy
+            .add(sample_dst.wrapping_mul(stride_sample_y) as usize * 36)
+            .add(channel_dst.wrapping_mul(stride_channel_y) as usize * 36);
+        let xbase = sample_x.wrapping_mul(stride_sample_x).wrapping_add(channel_x.wrapping_mul(stride_channel_x));
+        let mut xrow = [0u32; R];
+        let mut i = 0;
+        #[unroll]
+        while i < R {
+            let r = row0.wrapping_add(i as u32);
+            let r = if r < lim { r } else { lim - 1 };
+            xrow[i] = xbase.wrapping_add(r.wrapping_mul(stride_row_x));
+            i += 1;
+        }
+
+        let mut acc = [[[0f32; 4]; R]; NC];
+        let kqs = 4 * (tx % TPB);
+        let mut kb0 = 0i32;
+        while kb0 < blocks_per_row_x {
+            let mut v = 0usize;
+            #[unroll]
+            while v < 4 {
+                let kbx = kb0 + 4 * v as i32 + tx / TPB;
+                if (v as i32) < nw && kbx < blocks_per_row_x {
+                    let kby = 8 * kbx;
+                    let mut j = 0;
+                    #[unroll]
+                    while j < NC {
+                        let yi = (j as u32).wrapping_mul(stride_col_y).wrapping_add((kby + kqs / 4) as u32);
+                        let yb = y.add(yi as usize * 36);
+                        let mut i = 0;
+                        #[unroll]
+                        while i < R {
+                            acc[j][i][v] = vdot_w::<0>(gt, vx, yb, xrow[i].wrapping_add(kbx as u32) as i32, kqs, acc[j][i][v]);
+                            i += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                v += 1;
+            }
+            kb0 += K::<NC, false>::BLOCKS_PER_ITER;
+        }
+
+        let dst = dst.add(sample_dst
+            .wrapping_mul(stride_sample_dst)
+            .wrapping_add(channel_dst.wrapping_mul(stride_channel_dst))
+            .wrapping_add(row0) as usize);
+        let mut j = 0;
+        #[unroll]
+        while j < NC {
+            let mut i = 0;
+            #[unroll]
+            while i < R {
+                let mut t = acc[j][i][0];
+                let mut l = 1;
+                #[unroll]
+                while l < 4 {
+                    if (l as i32) < nw {
+                        t = add(t, acc[j][i][l]);
+                    }
+                    l += 1;
+                }
+                let mut k = 0;
+                #[unroll]
+                while k < 5 {
+                    t = add(t, warp::shuffle_xor_f32_sync(0xffff_ffff, t, 16 >> k));
+                    k += 1;
+                }
+                if tx == i as i32 && row0.wrapping_add(i as u32) < lim {
+                    *dst.add((j as u32).wrapping_mul(stride_col_dst).wrapping_add(i as u32) as usize) = t;
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+    }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w1(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<1, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w1_bf16o(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<1, false, 0, true>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w1_small_k(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<1, true, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w1_small_k_bf16o(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<1, true, 0, true>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w2(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<2, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w3(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<3, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w4(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<4, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w5(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<5, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w6(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<6, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w7(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<7, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_w8(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { mmvq_w::<8, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g2r4(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<2, 4>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g2r8(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<2, 8>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g3r4(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<3, 4>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g3r8(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<3, 8>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g4r4(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<4, 4>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g4r8(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<4, 8>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g5r4(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<5, 4>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g5r8(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<5, 8>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g6r4(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<6, 4>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g6r8(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<6, 8>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g7r4(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<7, 4>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g7r8(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<7, 8>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g8r4(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<8, 4>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    #[kernel] pub unsafe fn iq4_xs_mmvq_g8r8(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nvb: u32) { let _ = ids; mmvq_g::<8, 8>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }
+    // WARP-ROW END
     // sample_ratio(uint3), stride_sample_{x,y,dst}, ids_stride.
     // GENERATED KERNELS BEGIN
     #[kernel] pub unsafe fn iq4_xs_mmvq_1(vx: *const u8, vy: *const u8, ids: *const i32, _f0: u64, _f1: u64, _f2: u64, _f3: u64, _f4: u64, _glu_op: u32, _glu_limit: f32, dst: *mut f32, ncols_x: u32, ncy_mp: u32, ncy_l: u32, ncy_d: u32, stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32, cr_mp: u32, cr_l: u32, _cr_d: u32, stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32, sr_mp: u32, sr_l: u32, _sr_d: u32, stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, _ids_stride: u32) { mmvq::<1, false, 0, false>(vx, vy, ids, dst, ncols_x, ncy_mp, ncy_l, ncy_d, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst) }

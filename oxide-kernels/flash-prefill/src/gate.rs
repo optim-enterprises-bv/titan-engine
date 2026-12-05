@@ -8,6 +8,8 @@
 //! (4) mutation: shifting `past` by one (a wrong causal limit) must break the accuracy check.
 //! (7) head dim 512 and the 256 kernels against the base PTX: gate512.rs.
 //! (5) FP_TIME=1: time at the 35B chunk shapes (512 rows, 16 heads, 2 KV heads, 256).
+//! (8) key selection (`flash_prefill_w8_sel`): an all-ones bitmap gives `flash_prefill_w8`'s bits; random bitmaps match
+//!     the f64 reference over the picked causal keys, also for a host tile (keys from `k0`); a flipped bit is caught.
 use kdiff::cuda_core::{CudaFunction, CudaStream, DeviceBuffer};
 use kdiff::Rng;
 
@@ -371,8 +373,164 @@ pub fn run() -> bool {
         }
     }
     println!("flash-prefill gate (head dim 256): {}", if ok { "PASS" } else { "FAIL" });
+    let ok = sel_gate(&st, &m, &fns[1]) && ok;
     let ok512 = crate::gate512::run(&ctx, &m);
     let ok = ok && ok512;
     println!("flash-prefill gate: {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
+const SEL_KEYS_PER_WORD: usize = 128;
+const SEL_KEYS_PER_BIT: usize = 4;
+
+fn picked(sel: &[u32], ws: usize, i: usize, t: usize) -> bool {
+    let b = t / SEL_KEYS_PER_BIT;
+    sel[i * ws + b / 32] >> (b % 32) & 1 != 0
+}
+
+/// f64 reference for row i over keys `a ..= past + i` its bitmap row picks: [H][D] (zeros when it picks none).
+fn reference_sel(c: &Case, dt: &Data, past: usize, i: usize, a: usize, sel: &[u32], ws: usize) -> Vec<f64> {
+    let n_rep = H / KVH;
+    let keys: Vec<usize> = (a..past + i + 1).filter(|&t| picked(sel, ws, i, t)).collect();
+    let mut out = vec![0f64; H * D];
+    if keys.is_empty() {
+        return out;
+    }
+    for h in 0..H {
+        let kvh = h / n_rep;
+        let qv: Vec<f64> = (0..D).map(|d| bf(dt.q[(h * c.s + i) * D + d]) / 16.0).collect();
+        let sc: Vec<f64> = keys.iter().map(|&t| (0..D).map(|d| qv[d] * bf(dt.k[(kvh * c.cap + t) * D + d])).sum()).collect();
+        let mx = sc.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
+        let w: Vec<f64> = sc.iter().map(|x| (x - mx).exp()).collect();
+        let den: f64 = w.iter().sum();
+        for (j, &t) in keys.iter().enumerate() {
+            for d in 0..D {
+                out[h * D + d] += w[j] / den * bf(dt.v[(kvh * c.cap + t) * D + d]);
+            }
+        }
+    }
+    out
+}
+
+/// `flash_prefill_w8_sel` (nsplit 1) over keys `a ..` of the cache (a host tile when a > 0): bf16 out [head][s][D].
+#[allow(clippy::too_many_arguments)]
+fn call_sel(st: &CudaStream, f: &CudaFunction, c: &Case, dq: &DeviceBuffer<u8>, dk: &DeviceBuffer<u8>, dv: &DeviceBuffer<u8>,
+            a: usize, sel: &DeviceBuffer<u8>, ws: usize) -> Vec<u16> {
+    let s = c.s;
+    let out = DeviceBuffer::from_host(st, &vec![0xffu8; H * s * D * 2]).unwrap();
+    let part = DeviceBuffer::from_host(st, &vec![0xffu8; 2 * H * s * D * 4]).unwrap();
+    let ml = DeviceBuffer::from_host(st, &vec![0xffu8; 2 * H * s * 2 * 4]).unwrap();
+    let scale = 1.0f32 / 16.0 * std::f32::consts::LOG2_E;
+    let ofs = (a * D * 2) as u64;
+    let mut args: Vec<[u8; 8]> = vec![
+        b8(dq.cu_deviceptr()), b8(dk.cu_deviceptr() + ofs), b8(dv.cu_deviceptr() + ofs), b8(out.cu_deviceptr()),
+        b8(part.cu_deviceptr()), b8(ml.cu_deviceptr()), b8(scale.to_bits() as u64), b8(s as u64), b8((c.past - a) as u64),
+        b8((c.past + s - a) as u64), b8(H as u64), b8(1), b8((s * D) as u64), b8((s * D) as u64),
+        b8((c.cap * D) as u64), b8((c.cap * D) as u64), b8(0), b8(sel.cu_deviceptr()), b8(ws as u64), b8(a as u64),
+    ];
+    let mut p: Vec<*mut std::ffi::c_void> = args.iter_mut().map(|v| v.as_mut_ptr() as *mut std::ffi::c_void).collect();
+    unsafe {
+        kdiff::cuda_core::simt::launch_kernel_on_stream(f, (s.div_ceil(16) as u32, KVH as u32, 1), (256, 1, 1), 0, st, &mut p).unwrap()
+    };
+    st.synchronize().unwrap();
+    let bytes = out.to_host_vec(st).unwrap();
+    bytes.chunks(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect()
+}
+
+/// Bitmaps (s, ws): each row picks random runs of blocks at density `dens` plus the block holding its own key.
+fn bitmaps(r: &mut Rng, s: usize, past: usize, ws: usize, dens: f64) -> Vec<u32> {
+    let mut sel = vec![0u32; s * ws];
+    for i in 0..s {
+        let nb = (past + i) / SEL_KEYS_PER_BIT + 1;
+        let mut b = 0;
+        while b < nb {
+            let run = 1 + (r.next() >> 60) as usize;
+            let on = ((r.next() >> 11) as f64 / (1u64 << 53) as f64) < dens;
+            for j in b..(b + run).min(nb) {
+                if on {
+                    sel[i * ws + j / 32] |= 1 << (j % 32);
+                }
+            }
+            b += run;
+        }
+        let own = (past + i) / SEL_KEYS_PER_BIT;
+        sel[i * ws + own / 32] |= 1 << (own % 32);
+    }
+    sel
+}
+
+fn sel_gate(st: &CudaStream, m: &std::sync::Arc<kdiff::cuda_core::CudaModule>, w8: &Fns) -> bool {
+    let f = m.load_function("flash_prefill_w8_sel").unwrap();
+    let mut rng = Rng(0x5E1_C0DE);
+    let mut ok = true;
+    let (mut n_same, mut n_diff, mut n_acc, mut worst, mut n_mut, mut n_caught) = (0usize, 0usize, 0usize, 0f64, 0usize, 0usize);
+    for &(s, past, a) in &[(64usize, 0usize, 0usize), (512, 512, 0), (200, 3000, 0), (512, 4608, 0), (300, 9000, 8192), (37, 2100, 1024)] {
+        let c = Case { s, past, cap: past + s + 40, qmul: 1.0 };
+        let dt = make(&mut rng, &c);
+        let dq = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.q)).unwrap();
+        let dk = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.k)).unwrap();
+        let dv = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.v)).unwrap();
+        let ws = (past + s).div_ceil(SEL_KEYS_PER_WORD) + 1;
+        if a == 0 {
+            let ones = DeviceBuffer::from_host(st, &kdiff::as_bytes(&vec![u32::MAX; s * ws])).unwrap();
+            let (plain, _) = call(st, w8, &c, &dq, &dk, &dv, past, 1, 0, 0);
+            let got = call_sel(st, &f, &c, &dq, &dk, &dv, 0, &ones, ws);
+            n_same += 1;
+            if got != plain {
+                n_diff += 1;
+                ok = false;
+                println!("  sel all-ones s {s} past {past}: differs from flash_prefill_w8");
+            }
+        }
+        for &dens in &[0.1, 0.5] {
+            let sel = bitmaps(&mut rng, s, past, ws, dens);
+            let ds = DeviceBuffer::from_host(st, &kdiff::as_bytes(&sel)).unwrap();
+            let got = call_sel(st, &f, &c, &dq, &dk, &dv, a, &ds, ws);
+            let rows: Vec<usize> = (0..s).step_by((s / 12).max(1)).chain([s - 1]).collect();
+            for &i in &rows {
+                let r = reference_sel(&c, &dt, past, i, a, &sel, ws);
+                for h in 0..H {
+                    for d in 0..D {
+                        let (o, rv) = (bf(got[(h * s + i) * D + d]), r[h * D + d]);
+                        let e = (o - rv).abs() / tol(rv);
+                        n_acc += 1;
+                        if !(e <= 1.0) {
+                            ok = false;
+                            if e.is_nan() || e > worst {
+                                println!("  sel acc s {s} past {past} a {a} row {i} head {h} dim {d}: {o} vs {rv}");
+                            }
+                        }
+                        worst = worst.max(if e.is_nan() { f64::INFINITY } else { e });
+                    }
+                }
+            }
+            // mutation: flip one picked-or-not block below the row's own key; the row must change
+            let i = s - 1;
+            let span = (past + i + 1 - a) / SEL_KEYS_PER_BIT;
+            if span > 1 {
+                let b = a / SEL_KEYS_PER_BIT + (rng.next() as usize) % (span - 1);
+                let mut sel2 = sel.clone();
+                sel2[i * ws + b / 32] ^= 1 << (b % 32);
+                let r2 = reference_sel(&c, &dt, past, i, a, &sel2, ws);
+                let ds2 = DeviceBuffer::from_host(st, &kdiff::as_bytes(&sel2)).unwrap();
+                let got2 = call_sel(st, &f, &c, &dq, &dk, &dv, a, &ds2, ws);
+                let r1 = reference_sel(&c, &dt, past, i, a, &sel, ws);
+                let moved = (0..H * D).any(|x| (r1[x] - r2[x]).abs() > 4.0 * tol(r1[x]));
+                if moved {
+                    n_mut += 1;
+                    let same = (0..H).all(|h| (0..D).all(|d| got2[(h * s + i) * D + d] == got[(h * s + i) * D + d]));
+                    if !same {
+                        n_caught += 1;
+                    }
+                }
+            }
+        }
+    }
+    if n_mut > 0 && n_caught * 10 < n_mut * 9 {
+        ok = false;
+    }
+    println!("sel: {n_same} all-ones calls, {n_diff} differing from flash_prefill_w8");
+    println!("sel: accuracy {n_acc} outputs, worst err/tol {worst:.3}; flipped bit caught {n_caught} of {n_mut}");
+    println!("flash-prefill sel gate: {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

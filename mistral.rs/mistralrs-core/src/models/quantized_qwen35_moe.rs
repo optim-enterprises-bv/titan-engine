@@ -28,7 +28,7 @@ use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::{
     EitherCache, ForwardMaskCache, KvCache, ModelForwardContext, RecurrentBatchKind, RecurrentMetadata,
 };
-use super::qwen4exp_parts::{self as q4x, HcMix, Ple, Qsa};
+use super::qwen4exp_parts::{self as q4x, HcMix, Ple, Qsa, QsaSel};
 use crate::utils::gguf_metadata::ContentMetadata;
 use crate::utils::model_config as ModelConfig;
 use crate::utils::progress::{new_multi_progress, NiceProgressBar};
@@ -501,8 +501,6 @@ impl QEmbedding {
 }
 
 struct FullAttention {
-    /// a custom mask carries more than causality (qwen4exp QSA): never take the mask-free flash prefill
-    exact_mask: bool,
     wq: Arc<dyn QuantMethod>,
     wk: Arc<dyn QuantMethod>,
     wv: Arc<dyn QuantMethod>,
@@ -526,6 +524,7 @@ impl FullAttention {
         kv_cache: &mut KvCache,
         ctx: &mut ModelForwardContext<'_>,
         layer_idx: usize,
+        sel: Option<&QsaSel>,
     ) -> Result<Tensor> {
         // IMRoPE: text uses 1D positions (t == h == w, partial NEOX); a vision prefill supplies
         // 3D [3, n] mrope positions (Qwen3-VL), applied per mrope-section in forward_with.
@@ -568,9 +567,10 @@ impl FullAttention {
             },
             None => {
                 let (k, v) = kv_cache.append_raw(k, v)?;
-                match kv_cache.host_parts()? {
-                    Some((hk, hv)) => self.attend_split(q, &k, &v, &hk, &hv),
-                    None => self.attend(q, &k, &v, mask, Some(ctx.flash_params())),
+                match (kv_cache.host_parts()?, sel) {
+                    (Some((hk, hv)), _) => self.attend_split(q, &k, &v, &hk, &hv),
+                    (None, Some(sel)) => self.attend_sel(q, &k, &v, sel, Some(ctx.flash_params())),
+                    (None, None) => self.attend(q, &k, &v, mask, Some(ctx.flash_params())),
                 }
             }
         })
@@ -616,7 +616,7 @@ impl FullAttention {
                 return crate::attention::flash_prefill_host_tiles(q, k, v, &self.sdpa_params, crate::titan_hostkv::tile());
             }
             let past = k.dim(2)? - rows;
-            if crate::attention::flash_decode_first_row(q, k, v, past, rows, &self.sdpa_params) == 0 {
+            if crate::attention::flash_decode_first_row(q, k, v, past, rows, &self.sdpa_params, None) == 0 {
                 // decode rows past TITAN_ATTN_FLASH_MIN keys: flash-decode reads F8E4M3 (as verify rows do)
                 let (b, h, m, d) = q.dims4()?;
                 return crate::attention::flash_decode_rows(q, k, v, past, &self.sdpa_params)?
@@ -628,7 +628,6 @@ impl FullAttention {
             return self.attend(q, &k, &v, mask, flash_params);
         }
         if matches!(mask, AttentionMask::Custom(_))
-            && !self.exact_mask
             && rows > MTP_CATCHUP_MAX_ROWS
             && crate::attention::flash_prefill_wanted(rows, k.dim(2)?)
             && crate::attention::flash_prefill_supported(q, k, v, &self.sdpa_params)
@@ -641,6 +640,41 @@ impl FullAttention {
             }
         }
         Sdpa.run_attention(q, k, v, mask, flash_params, &self.sdpa_params)
+    }
+
+    /// `attend` keeping only the keys the QSA selection `sel` picks per row (`sel` covers `q`'s rows): host caches on the
+    /// CPU (decode-shaped rows) or by device tiles, CUDA caches by the flash kernels' bitmap variants, anything else
+    /// eagerly with the selection spelled out as a mask. (1, h, s, d) in `q`'s dtype.
+    fn attend_sel(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        sel: &QsaSel,
+        flash_params: Option<&crate::pipeline::text_models_inputs_processor::FlashParams>,
+    ) -> Result<Tensor> {
+        let (b, h, rows, d) = q.dims4()?;
+        let past = k.dim(2)? - rows;
+        // TITAN_QSA_EAGER=1: the selection as a dense mask on the eager path (the kernels' reference)
+        let cuda_k = k.device().is_cuda();
+        if mistralrs_quant::titan_cfg::flag("TITAN_QSA_EAGER", false) {
+        } else if !cuda_k && rows <= crate::titan_hostkv::CPU_MAX_ROWS {
+            return crate::titan_hostkv::attend_sel(q, k, v, &self.sdpa_params, &sel.host_rows()?);
+        } else if !cuda_k || (rows > MTP_CATCHUP_MAX_ROWS && k.dtype() == DType::F8E4M3) {
+            return crate::attention::flash_prefill_tiles_sel(q, k, v, &self.sdpa_params, crate::titan_hostkv::tile(), &sel.bits);
+        } else if rows > MTP_CATCHUP_MAX_ROWS {
+            if crate::attention::flash_prefill_supported(q, k, v, &self.sdpa_params) && self.n_head / self.n_kv_head == FLASH_SEL_REP {
+                return crate::attention::flash_prefill_sel(q, k, v, &self.sdpa_params, &sel.bits);
+            }
+        } else if crate::attention::flash_decode_supported(q, k, v, &self.sdpa_params) {
+            return crate::attention::flash_decode_rows_sel(q, k, v, past, &self.sdpa_params, &sel.bits)?
+                .reshape((b, rows, h, d))?
+                .transpose(1, 2);
+        }
+        let widen = |t: &Tensor| -> Result<Tensor> { t.to_device(q.device())?.to_dtype(q.dtype()) };
+        let (k, v) = (widen(k)?, widen(v)?);
+        let mask = AttentionMask::Custom(sel.dense_mask(k.dim(2)?, q.dtype(), q.device())?);
+        Sdpa.run_attention(q, &k, &v, &mask, flash_params, &self.sdpa_params)
     }
 
     /// Eager attention over `kv_cache` at explicit RoPE `positions` (the MTP block, and one row of a
@@ -672,8 +706,27 @@ impl FullAttention {
         positions: &Tensor,
         flash_params: Option<&crate::pipeline::text_models_inputs_processor::FlashParams>,
     ) -> Result<Tensor> {
+        self.forward_decode_rows_sel(x, kv_cache, positions, flash_params, None)
+    }
+
+    /// `forward_decode_rows` with each row keeping only the keys its QSA selection row picks.
+    fn forward_decode_rows_sel(
+        &self,
+        x: &Tensor,
+        kv_cache: &mut KvCache,
+        positions: &Tensor,
+        flash_params: Option<&crate::pipeline::text_models_inputs_processor::FlashParams>,
+        sel: Option<&QsaSel>,
+    ) -> Result<Tensor> {
         let (q, k, v, gate) = self.decode_rows_qkv(x, positions)?;
-        let y = self.decode_rows_attend(&q, &k, &v, kv_cache, flash_params)?;
+        let y = match sel {
+            Some(sel) => {
+                let (b_sz, _, n, _) = q.dims4()?;
+                let (k, v) = kv_cache.append_raw(&k, &v)?;
+                self.attend_sel(&q, &k, &v, sel, flash_params)?.transpose(1, 2)?.reshape((b_sz, n, ()))?
+            }
+            None => self.decode_rows_attend(&q, &k, &v, kv_cache, flash_params)?,
+        };
         self.decode_rows_out(&y, &gate, x.dtype())
     }
 
@@ -766,7 +819,9 @@ impl FullAttention {
         let past = k.dim(2)? - n;
         // rows from `first` on (their key counts at or above TITAN_ATTN_FLASH_MIN) share one
         // flash-decode call; each still equals its decode step (the kernel is row-exact)
-        let first = crate::attention::flash_decode_first_row(q, &k, &v, past, n, &self.sdpa_params);
+        // wide verification is not row-exact anyway: every row on the one flash call, which reads the cache once
+        let min_kv = (n > 1 && verify_mmq_wide()).then_some(1);
+        let first = crate::attention::flash_decode_first_row(q, &k, &v, past, n, &self.sdpa_params, min_kv);
         let mut ys = (0..first)
             .map(|r| {
                 let q = q.narrow(2, r, 1)?.contiguous()?;
@@ -1509,6 +1564,8 @@ pub struct ModelWeights {
     graphs: super::titan_graph::SegmentGraphs,
     /// qwen4exp: the final hyper-connection mixer (it is the output norm) and the stream count
     hc_head: Option<(HcMix, usize)>,
+    ub_probe: Option<super::ubtree_probe::UbProbe>,
+    dflash: Option<super::qwen35_dflash::QwenDFlash>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1648,6 +1705,8 @@ const MTP_GROUPED_MIN_ROWS: usize = 128;
 
 /// Most rows an MTP catch-up pass takes through the flash-decode rows path (the row-exact matvec limit).
 const MTP_CATCHUP_MAX_ROWS: usize = 8;
+/// Query heads per KV head of the bitmap flash-prefill kernel (`flash_prefill_w8_sel`).
+const FLASH_SEL_REP: usize = 8;
 
 /// `TITAN_PREFILL_BIG_CHUNK=<tokens>` (a multiple of `TITAN_PREFILL_CHUNK`, default 2048; 0 = off): the bulk of a
 /// chunked prompt pass runs in chunks this large, the last stretch still in `TITAN_PREFILL_CHUNK` chunks, so every
@@ -2118,11 +2177,34 @@ fn verify_mmq() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_MMQ", true))
 }
 
+/// `TITAN_VERIFY_MMQ_WIDE=1`: verification rows in one MMQ launch (each weight read once) instead of x8 tiles; rows
+/// then round as a wider tile does, so they are no longer bit-identical to their decode steps.
+/// `TITAN_VERIFY_KROWS=1`: wide verification runs the K-quant / Q8_0 weights on the rows kernels (`mmvq_rows`).
+fn verify_krows() -> bool {
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_KROWS", false))
+}
+
+fn verify_mmq_wide() -> bool {
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_MMQ_WIDE", false))
+}
+
+/// A KV cache split between the GPU and host RAM (`TITAN_KV_SPILL`) attends without per-key selection.
+fn qsa_unsupported() -> bool {
+    crate::titan_hostkv::enabled() && crate::kv_cache::kv_spill()
+}
+
 /// bf16 narrowings of f32 tensors computed alongside them (`add_rmsnorm` writes the norm and its narrowing in one
 /// kernel), by tensor id: `narrow_matvec` of such a tensor returns the stored copy instead of casting again. Ids are
 /// unique per tensor, so a hit is always the narrowing of that very tensor.
 static NARROWED: std::sync::Mutex<std::collections::VecDeque<(candle_core::TensorId, Tensor)>> =
     std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// Drops the stored narrowings: they outlive the model that made them, and their buffers pin a pool chunk after unload.
+pub(crate) fn release_narrowed() {
+    NARROWED.lock().unwrap().clear();
+}
 
 fn remember_narrowed(x: &Tensor, b: Tensor) {
     let mut q = NARROWED.lock().unwrap();
@@ -2174,6 +2256,9 @@ fn lin_rows_decode(w: &Arc<dyn QuantMethod>, x: &Tensor) -> Result<Tensor> {
 /// `lin_rows_as` of several weights over the same rows: the BF16 cast and the Q8_1 quantization of the rows run once
 /// for all of them, each product the one `lin_rows_as` gives that weight alone.
 fn lin_rows_shared(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Result<Vec<Tensor>> {
+    if narrow && verify_mmq_wide() && x.elem_count() / x.dim(D::Minus1)? > 1 {
+        return ws.iter().map(|w| lin_rows_as(w, x, narrow)).collect();
+    }
     #[cfg(feature = "cuda")]
     if narrow && verify_mmq() {
         if let Some(ys) = lin_rows_mmq_shared(ws, x)? {
@@ -2207,8 +2292,9 @@ fn lin_rows_mmq_shared(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Optio
     };
     let xn = narrow_matvec(x).unwrap_or_else(|| x.clone()).reshape((rows, k))?;
     let mut parts: Vec<Vec<Tensor>> = vec![Vec::new(); qs.len()];
-    for r0 in (0..rows).step_by(mistralrs_quant::mmvq_rows::MAX_ROWS) {
-        let xc = xn.narrow(0, r0, mistralrs_quant::mmvq_rows::MAX_ROWS.min(rows - r0))?;
+    let tile = if verify_mmq_wide() { rows } else { mistralrs_quant::mmvq_rows::MAX_ROWS };
+    for r0 in (0..rows).step_by(tile) {
+        let xc = xn.narrow(0, r0, tile.min(rows - r0))?;
         let mut done = vec![false; qs.len()];
         for i in 0..qs.len() {
             if done[i] {
@@ -2340,14 +2426,26 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
     if rows <= PTQ1_0_ROWS && w.get_qtensor().is_some_and(|q| q.dtype() == GgmlDType::PTQ1_0) {
         return w.forward(x);
     }
+    if narrow && verify_mmq_wide() {
+        // the batched kernels, each weight read once for all rows; bf16 rows reach the IQ formats' direct mmvq
+        let xn = narrow_matvec(x).unwrap_or_else(|| x.clone());
+        #[cfg(feature = "cuda")]
+        if verify_krows() && rows <= mistralrs_quant::mmvq_rows::MAX_ROWS && !w.has_bias() {
+            if let Some(q) = w.get_qtensor().filter(|q| mistralrs_quant::mmvq_rows::supports(q, &xn)) {
+                return mistralrs_quant::mmvq_rows::plain_rows(&q, &xn)?.to_dtype(x.dtype());
+            }
+        }
+        return w.forward(&xn)?.to_dtype(x.dtype());
+    }
     #[cfg(feature = "cuda")]
     if narrow && rows <= VERIFY_MMQ_MAX_ROWS && verify_mmq() && !w.has_bias() {
         if let Some(q) = w.get_qtensor().filter(|q| q.device().is_cuda() && mistralrs_quant::supports_mmq(q.dtype())) {
             let xn = narrow_matvec(x).unwrap_or_else(|| x.clone()).reshape((rows, k))?;
             // launches of at most one x8 tile: a wider one picks a wider tile, whose rows round differently
+            let tile = if verify_mmq_wide() { rows } else { mistralrs_quant::mmvq_rows::MAX_ROWS };
             let ys = (0..rows)
-                .step_by(mistralrs_quant::mmvq_rows::MAX_ROWS)
-                .map(|r0| mistralrs_quant::mmq_plain(&q, &xn.narrow(0, r0, mistralrs_quant::mmvq_rows::MAX_ROWS.min(rows - r0))?))
+                .step_by(tile)
+                .map(|r0| mistralrs_quant::mmq_plain(&q, &xn.narrow(0, r0, tile.min(rows - r0))?))
                 .collect::<Result<Vec<_>>>()?;
             let mut dims = x.dims().to_vec();
             *dims.last_mut().unwrap() = ys[0].dim(D::Minus1)?;
@@ -2411,6 +2509,21 @@ struct MtpBlock {
     ffn: Ffn,
     head_norm: QRmsNorm,
     n_draft: usize,
+    /// qwen4exp: the block runs on the trunk's hyper-connection streams
+    hc: Option<MtpHc>,
+}
+
+/// qwen4exp MTP (llama.cpp qwen4exp graph_mtp): `[enorm(e) ; hnorm(h)_s] -> eh_proj` per stream, the layer's
+/// attention and FFN between their stream mixers, the head mixer before the LM head; the next draft step reads the
+/// block's streams as its `h`.
+struct MtpHc {
+    /// `(hc * e)` grouped RMS weight over the trunk streams
+    hnorm: Tensor,
+    attn: q4x::HcMix,
+    ffn: q4x::HcMix,
+    head: q4x::HcMix,
+    hc: usize,
+    eps: f64,
 }
 
 /// Speculation state shared with `speculative::unpaged` (the verifier rolls the trunk back through it).
@@ -2535,7 +2648,6 @@ fn load_full_attention<R: std::io::Seek + std::io::Read>(
     dtype: DType,
 ) -> Result<FullAttention> {
     Ok(FullAttention {
-        exact_mask: false,
         wq: prism.load_linear(ct, &format!("{prefix}.attn_q.weight"), device)?,
         wk: prism.load_linear(ct, &format!("{prefix}.attn_k.weight"), device)?,
         wv: prism.load_linear(ct, &format!("{prefix}.attn_v.weight"), device)?,
@@ -2769,6 +2881,7 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
     rms_norm_eps: f32,
     top_k: usize,
     dtype: DType,
+    hc: Option<(usize, usize)>,
 ) -> Result<MtpBlock> {
     let norm = |ct: &mut Content<'_, R>, name: &str| -> Result<QRmsNorm> {
         QRmsNorm::new(ct.tensor(&format!("{prefix}.{name}"), device)?, rms_norm_eps)
@@ -2787,7 +2900,29 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
         None
     };
     let attn = load_full_attention(ct, prism, prefix, device, rotary, None, heads, rms_norm_eps, dtype)?;
-    let ffn = if ct.has_tensor(&format!("{prefix}.ffn_gate_exps.weight")) {
+    let mtp_hc = match hc {
+        Some((count, rank)) => {
+            let eps = rms_norm_eps as f64;
+            Some(MtpHc {
+                hnorm: ct.tensor(&format!("{prefix}.nextn.hnorm.weight"), device)?.dequantize(device)?.to_dtype(DType::F32)?.flatten_all()?,
+                attn: q4x::HcMix::load(ct, &format!("{prefix}.hc_attn"), count, rank, eps, device)?,
+                ffn: q4x::HcMix::load(ct, &format!("{prefix}.hc_ffn"), count, rank, eps, device)?,
+                head: q4x::HcMix::load(ct, &format!("{prefix}.nextn.hc_head"), count, rank, eps, device)?,
+                hc: count,
+                eps,
+            })
+        }
+        None => None,
+    };
+    let ffn = if mtp_hc.is_some() {
+        // qwen4exp: tiered like the trunk's (the GPU has no room for 256 stock experts more)
+        Ffn::Moe(MoeBlock {
+            router: QMatMul::from_qtensor(ct.tensor(&format!("{prefix}.ffn_gate_inp.weight"), device)?)?,
+            experts: load_experts(ct, prefix, device)?,
+            shared: load_shared_expert(ct, prefix, device)?,
+            top_k,
+        })
+    } else if ct.has_tensor(&format!("{prefix}.ffn_gate_exps.weight")) {
         // The MTP experts stay stock (fully on the GPU): drafting never waits for a tiered miss.
         let exps = |ct: &mut Content<'_, R>, n: &str| -> Result<QMatMul> {
             QMatMul::from_qtensor(ct.tensor(&format!("{prefix}.{n}.weight"), device)?)
@@ -2806,7 +2941,14 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
     } else {
         Ffn::Dense(DenseFfn::load(ct, prefix, prism, device)?)
     };
-    let head_norm = if ct.has_tensor(&format!("{prefix}.nextn.shared_head_norm.weight")) {
+    // qwen4exp has no norms outside its stream mixers: unit ones keep the fields (unused)
+    let unit = |hidden: usize| -> Result<QRmsNorm> {
+        QRmsNorm::new(QTensor::quantize(&Tensor::ones(hidden, DType::F32, device)?, GgmlDType::F32)?, rms_norm_eps)
+    };
+    let hidden = ct.tensor(&format!("{prefix}.nextn.enorm.weight"), device)?.shape().elem_count();
+    let head_norm = if mtp_hc.is_some() {
+        unit(hidden)?
+    } else if ct.has_tensor(&format!("{prefix}.nextn.shared_head_norm.weight")) {
         norm(ct, "nextn.shared_head_norm.weight")?
     } else {
         QRmsNorm::new(ct.tensor("output_norm.weight", device)?, rms_norm_eps)?
@@ -2815,17 +2957,22 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
         embed,
         eh_proj: prism.load_linear(ct, &format!("{prefix}.nextn.eh_proj.weight"), device)?,
         enorm: norm(ct, "nextn.enorm.weight")?,
-        hnorm: norm(ct, "nextn.hnorm.weight")?,
-        attn_norm: norm(ct, "attn_norm.weight")?,
+        hnorm: if mtp_hc.is_some() { unit(hidden)? } else { norm(ct, "nextn.hnorm.weight")? },
+        attn_norm: if mtp_hc.is_some() { unit(hidden)? } else { norm(ct, "attn_norm.weight")? },
         attn,
-        post_attention_norm: norm(ct, "post_attention_norm.weight")?,
+        post_attention_norm: if mtp_hc.is_some() { unit(hidden)? } else { norm(ct, "post_attention_norm.weight")? },
         ffn,
         head_norm,
         n_draft: mtp_draft_len(),
+        hc: mtp_hc,
     };
     tracing::info!(
         "titan mtp: loaded {prefix} as the MTP draft head ({}{}), {} draft tokens per step",
-        if matches!(block.ffn, Ffn::Moe(_)) { "stock experts on the GPU" } else { "dense FFN" },
+        match (&block.ffn, &block.hc) {
+            (Ffn::Moe(_), Some(_)) => "tiered experts, hyper-connection streams",
+            (Ffn::Moe(_), None) => "stock experts on the GPU",
+            _ => "dense FFN",
+        },
         if block.embed.is_some() { ", own token embedding" } else { "" },
         block.n_draft
     );
@@ -2954,6 +3101,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
         }
 
         let mut layers = Vec::with_capacity(block_count);
+        let mut qsa_off_logged = false;
         for layer_idx in NiceProgressBar::<_, 'b'>(
             0..block_count,
             "Loading repeating layers",
@@ -3019,16 +3167,18 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 );
                 let ple = if ple_layers.contains(&layer_idx) { Some(Ple::load(&mut ct, layer_idx, hc_count, eps, device)?) } else { None };
                 let qsa = if is_attn[layer_idx] && Qsa::applies(&ct, layer_idx) {
-                    Some(Qsa::load(&mut ct, layer_idx, rope_dim, rope_freq_base, eps, device)?)
+                    let q = Qsa::load(&mut ct, layer_idx, rope_dim, rope_freq_base, eps, device)?;
+                    if qsa_unsupported() {
+                        if !qsa_off_logged {
+                            tracing::info!("qwen4exp: QSA off, a spilling KV cache attends without key selection (dense, as llama.cpp)");
+                            qsa_off_logged = true;
+                        }
+                        None
+                    } else {
+                        Some(q)
+                    }
                 } else {
                     None
-                };
-                let mixer = match mixer {
-                    Mixer::Attention(mut a) => {
-                        a.exact_mask = true;
-                        Mixer::Attention(a)
-                    }
-                    m => m,
                 };
                 layers.push(DecoderLayer { mixer, attn_norm: unit_norm(device)?, post_attention_norm: unit_norm(device)?, ffn, hc: Some(hc), ple, qsa });
                 continue;
@@ -3050,7 +3200,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             });
         }
 
-        let mtp = if nextn > 0 && mtp_draft_len() > 0 && !is_q4x {
+        let mtp = if nextn > 0 && mtp_draft_len() > 0 {
             if nextn > 1 {
                 tracing::warn!("{arch}: {nextn} nextn blocks, using the first only");
             }
@@ -3087,6 +3237,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 rms_norm_eps,
                 top_k,
                 dtype,
+                is_q4x.then_some((hc_count, hc_rank)),
             )?)
         } else {
             if nextn > 0 {
@@ -3164,7 +3315,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             recurrent_slots(),
         )?;
 
-        Ok(Self {
+        let mut model = Self {
             tok_embeddings,
             image_token_id: None,
             layers,
@@ -3182,7 +3333,16 @@ impl ModelConfig::FromGGUF for ModelWeights {
             #[cfg(feature = "cuda")]
             graphs: Default::default(),
             hc_head,
-        })
+            ub_probe: None,
+            dflash: None,
+        };
+        let n_layers = model.layers.len();
+        let embed = |ids: &Tensor| model.tok_embeddings.forward(ids, &model.device);
+        let probe = super::ubtree_probe::UbProbe::load(n_layers, embedding_length, &model.device, &embed)?;
+        model.ub_probe = probe;
+        let dflash = super::qwen35_dflash::QwenDFlash::load(n_layers, embedding_length, &model.device, &embed)?;
+        model.dflash = dflash;
+        Ok(model)
     }
 }
 
@@ -3281,7 +3441,7 @@ impl ModelWeights {
         {
             return self.forward_ragged(input_ids, ctx);
         }
-        if self.mtp.is_some() && input_ids.dim(0)? == 1 {
+        if (self.mtp.is_some() || self.dflash.is_some()) && input_ids.dim(0)? == 1 {
             let slot = ctx.recurrent_metadata().and_then(|m| m.state_indices_host()).and_then(|h| h.first().copied());
             if let Some(slot) = slot {
                 self.spec.lock().expect("spec state poisoned").switch_to(slot as usize);
@@ -3292,6 +3452,11 @@ impl ModelWeights {
         {
             // a decode step carrying staged speculative tokens
             let mut t = std::time::Instant::now();
+            if self.hc_head.is_some() {
+                let r = self.forward_verify_hc(input_ids, ctx);
+                prof(VERIFY_NAMES[input_ids.dim(1)?.min(8)], &self.device, &mut t);
+                return r;
+            }
             #[cfg(feature = "cuda")]
             // each verify width is its own set of captured graphs, and their outputs (the GDN state snapshots of every
             // row, ~2 MiB x 2 per row and layer) stay allocated for good: lookup drafts reach 10 rows, and the widths
@@ -3300,8 +3465,10 @@ impl ModelWeights {
             let graph_rows = mistralrs_quant::titan_cfg::var("TITAN_GRAPH_VERIFY_MAX_ROWS")
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(mtp_draft_len().max(1) + 1);
+                .unwrap_or(self.dflash.as_ref().map_or(mtp_draft_len(), |d| d.n_draft).max(1) + 1);
+            // DFlash taps are captured only by the host-KV segments
             let graphable = super::titan_graph::enabled()
+                && (self.dflash.is_none() || self.host_graphs_ok())
                 && input_ids.dim(0)? == 1
                 && input_ids.dim(1)? <= graph_rows
                 && !ctx.is_paged()
@@ -3337,8 +3504,15 @@ impl ModelWeights {
             }
         }
         let mut t_fwd = std::time::Instant::now();
+        if let Some(probe) = &self.ub_probe {
+            if !prefill && input_ids.dims2()? == (1, 1) {
+                let anchor = input_ids.flatten_all()?.to_vec1::<u32>()?[0];
+                let embed = |ids: &Tensor| self.tok_embeddings.forward(ids, &self.device);
+                probe.draft(anchor, base, &embed, self.output.as_ref())?;
+            }
+        }
         #[cfg(feature = "cuda")]
-        let x = if self.graphable_decode(input_ids, ctx)? {
+        let x = if self.ub_probe.is_none() && self.dflash.is_none() && self.graphable_decode(input_ids, ctx)? {
             if self.all_dense() && Self::dense_graphs_enabled() {
                 self.forward_trunk_graphed_dense(input_ids, ctx)?
             } else {
@@ -3518,15 +3692,11 @@ impl ModelWeights {
             }
             let (h, inject) = hc_attn.mix(&x)?;
             let h = h.to_dtype(out_dtype)?;
-            let qsa_mask = match &layer.qsa {
-                Some(qsa) => qsa.mask(&h, slot, pos, self.dtype)?.map(AttentionMask::Custom),
+            let sel = match &layer.qsa {
+                Some(qsa) => qsa.select(&h, slot, pos)?,
                 None => None,
             };
-            let layer_mask = match &qsa_mask {
-                Some(m) => m,
-                None => &mask.get(h.device()),
-            };
-            let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, layer_mask, ctx, conv_carry)?;
+            let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, &mask.get(h.device()), ctx, conv_carry, sel.as_ref())?;
             x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
             if i < HC_DUMP_LAYERS {
                 layer_dump_bin(1000 + i, pos, &x)?;
@@ -3539,7 +3709,12 @@ impl ModelWeights {
             }
         }
         drop(hybrid_cache);
-        let (out, _) = head.mix(&x.to_device(&self.device)?)?;
+        let x = x.to_device(&self.device)?;
+        if self.mtp.is_some() {
+            // the MTP head reads the streams before the final mixer
+            self.mtp_after_trunk(input_ids, &x, ctx)?;
+        }
+        let (out, _) = head.mix(&x)?;
         out.to_dtype(out_dtype)
     }
 
@@ -3593,7 +3768,7 @@ impl ModelWeights {
                 Some(h) => h,
                 None => layer.attn_norm.forward(&x)?,
             };
-            let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, &mask.get(h.device()), ctx, conv_carry)?;
+            let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, &mask.get(h.device()), ctx, conv_carry, None)?;
             if h.dim(1)? == 1 {
                 prof(if matches!(layer.mixer, Mixer::Attention(_)) { "d.attn" } else { "d.gdn" }, &self.device, &mut t);
             }
@@ -3611,6 +3786,7 @@ impl ModelWeights {
                     x = (d.to_dtype(x_attn.dtype())? + x_attn)?;
                 }
                 prof("d.moe", &self.device, &mut t);
+                self.tap(i, &x)?;
                 continue;
             }
             let x_attn = (h + residual)?;
@@ -3635,9 +3811,20 @@ impl ModelWeights {
                 layer_dump(i, &x)?;
                 layer_dump_bin(i, ctx.seqlen_offsets().first().copied().unwrap_or(0), &x)?;
             }
+            self.tap(i, &x)?;
         }
 
         drop(hybrid_cache);
+        let base = ctx.seqlen_offsets().first().copied().unwrap_or(0);
+        if let Some(probe) = &self.ub_probe {
+            probe.after_trunk(base)?;
+        }
+        if let Some(d) = &self.dflash {
+            match recurrent_metadata.state_indices_host().filter(|h| h.len() == 1) {
+                Some(h) => d.finish_pass(h[0] as usize, base, true)?,
+                None => d.discard(),
+            }
+        }
         if mtp_prof_on() && self.mtp.is_none() && x.dim(1)? == 1 {
             static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
             if STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 256 == 255 {
@@ -3665,11 +3852,12 @@ impl ModelWeights {
         mask: &AttentionMask,
         ctx: &mut ModelForwardContext<'_>,
         conv_carry: bool,
+        sel: Option<&QsaSel>,
     ) -> Result<Tensor> {
         let h = h.clone();
         Ok(match (&layer.mixer, cache) {
             (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
-                attn.forward(&h, mask, kv_cache, ctx, i)?
+                attn.forward(&h, mask, kv_cache, ctx, i, sel)?
             }
             (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
                 // Zero-copy decode: with one recurrent slot and one row, the pool row *is* the
@@ -3781,6 +3969,102 @@ impl ModelWeights {
         Ok(out)
     }
 
+    /// qwen4exp `forward_verify`: a decode step plus its drafts `(1, n)` through the hyper-connection trunk. Attention
+    /// rows take the verification path (flash-decode, no QSA mask, as the decode step past the threshold); the QSA
+    /// indexer only appends its keys; PLE and QSA states rewind on their own after a rejection. GDN rows record their
+    /// inputs for `SpecRollback` to replay.
+    fn forward_verify_hc(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let (head, hc) = self.hc_head.as_ref().expect("checked by the caller");
+        let (b, n) = input_ids.dims2()?;
+        if b != 1 || n > q4x::STATE_REWIND {
+            candle_core::bail!("qwen4exp: verification runs one sequence of at most {} rows, got {b} x {n}", q4x::STATE_REWIND);
+        }
+        let start = ctx.seqlen_offsets().first().copied().ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing seqlen offset"))?;
+        let recurrent_metadata = ctx
+            .recurrent_metadata()
+            .cloned()
+            .ok_or_else(|| candle_core::Error::msg("qwen4exp: hybrid recurrent metadata is required"))?;
+        let slot = recurrent_metadata
+            .state_indices_host()
+            .and_then(|h| h.first().copied())
+            .ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing recurrent slot"))? as usize;
+        let flash_params = ctx.flash_params();
+        let rows_positions = crate::pipeline::text_positions_tensor(&[start], n, &self.device)?;
+        // replay only: state snapshots (gather + copies per row) ran out of memory beside the tiered experts
+        let replay = true;
+        let x0 = self.tok_embeddings.forward(input_ids, &self.device)?;
+        let out_dtype = x0.dtype();
+        let ids_host: Vec<u32> = input_ids.flatten_all()?.to_vec1()?;
+        let mut x = q4x::hc_init(&x0, *hc)?;
+        let mut hybrid_cache = self.cache.hybrid();
+        let mut gdn_states = Vec::new();
+        let mut gdn_replay = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(mapper) = &self.mapper {
+                x = mapper.map(x, i)?;
+            }
+            let (hc_attn, hc_ffn) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+            if let Some(ple) = &layer.ple {
+                x = ple.forward(&x, &ids_host, slot, start)?;
+            }
+            let (h, inject) = hc_attn.mix(&x)?;
+            let h = h.to_dtype(out_dtype)?;
+            let sel = match &layer.qsa {
+                Some(qsa) => qsa.select(&h, slot, start)?,
+                None => None,
+            };
+            let h = match (&layer.mixer, hybrid_cache.get_mut(i)) {
+                (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
+                    attn.forward_decode_rows_sel(&h, kv_cache, &rows_positions, Some(flash_params), sel.as_ref())?
+                }
+                (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
+                    let indices = &pool_indices(recurrent_metadata.state_indices(), pool.device())?;
+                    let host = recurrent_metadata.state_indices_host();
+                    let mut gdn_cache = GdnLayerCache {
+                        conv_state: pool.gather_conv_state(indices)?,
+                        recurrent_state: pool.gather_recurrent_state(indices)?,
+                    };
+                    let input = to_dtype_narrowed(&h, self.gdn_dtype)?;
+                    let out = if replay {
+                        let mut rows = Vec::new();
+                        let out = gdn.forward_decode_rows_tail(&input, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
+                            keep_row_zero(pool, indices, host, r, n, c, inputs, &mut rows)
+                        })?;
+                        gdn_replay.push((i, gdn.state_step(self.gdn_dtype), rows));
+                        out
+                    } else {
+                        let mut snaps = Vec::with_capacity(n - 1);
+                        let out = gdn.forward_decode_rows(&input, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, _| {
+                            if r + 1 < n {
+                                snaps.push((c.conv_state.copy()?, c.recurrent_state.copy()?));
+                            }
+                            Ok(())
+                        })?;
+                        pool.scatter_conv_state_with_host_indices(indices, host, &gdn_cache.conv_state)?;
+                        pool.scatter_recurrent_state_with_host_indices(indices, host, &gdn_cache.recurrent_state)?;
+                        gdn_states.push((i, snaps));
+                        out
+                    };
+                    out.to_dtype(DType::F32)?
+                }
+                _ => candle_core::bail!("qwen4exp: layer {i} cache kind does not match its mixer"),
+            };
+            x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
+            let (h, inject) = hc_ffn.mix(&x)?;
+            let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
+            x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
+        }
+        drop(hybrid_cache);
+        let x = x.to_device(&self.device)?;
+        let (out, _) = head.mix(&x)?;
+        let logits = lin_rows(&self.output, &out.to_dtype(out_dtype)?.contiguous()?)?;
+        let mut st = self.spec.lock().expect("spec state poisoned");
+        st.last = Some((start, x.squeeze(0)?));
+        let gdn = if replay { GdnRollback::Replay(gdn_replay) } else { GdnRollback::States(gdn_states) };
+        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn });
+        Ok(logits)
+    }
+
     /// Target forward of a decode step plus its staged drafts, `(1, n)` tokens at positions
     /// `start..start + n`. Every row reproduces the plain decode step bit for bit: each op runs on one
     /// row with the decode kernels (so the mmvq/cuBLAS/GDN kernel choice is the one-token choice),
@@ -3856,7 +4140,7 @@ impl ModelWeights {
                         let host = recurrent_metadata.state_indices_host();
                         if replay {
                             let mut rows = Vec::new();
-                            let out = gdn.forward_decode_rows(
+                            let out = gdn.forward_decode_rows_tail(
                                 &to_dtype_narrowed(&h, self.gdn_dtype)?,
                                 &mut gdn_cache,
                                 &VERIFY_MATMULS,
@@ -3900,6 +4184,7 @@ impl ModelWeights {
                 let h = layer.ffn.forward_rows(&h)?;
                 x = (h + x_attn)?;
                 prof("v.moe", &self.device, &mut t);
+                self.tap(i, &x)?;
                 continue;
             }
             let mut x_attn_rows = Vec::with_capacity(n);
@@ -3960,8 +4245,12 @@ impl ModelWeights {
                 .collect::<Result<Vec<_>>>()?;
             let h = layer.ffn.forward_rows(&Tensor::cat(&h, 1)?)?;
             x = (h + Tensor::cat(&x_attn_rows, 1)?)?;
+            self.tap(i, &x)?;
         }
         drop(hybrid_cache);
+        if let Some(d) = &self.dflash {
+            d.finish_pass(slot, start, false)?;
+        }
 
         let x = x.to_device(&self.device)?;
         let (normed, logits) = if mtp_verify_rowwise() {
@@ -4048,7 +4337,7 @@ impl ModelWeights {
                     };
                     let host = recurrent_metadata.state_indices_host();
                     let mut rows = Vec::with_capacity(n - 1);
-                    let out = gdn.forward_decode_rows(
+                    let out = gdn.forward_decode_rows_tail(
                         &to_dtype_narrowed(&h, self.gdn_dtype)?,
                         &mut gdn_cache,
                         mm,
@@ -4190,6 +4479,9 @@ impl ModelWeights {
         start: usize,
         want_logits: bool,
     ) -> Result<(Option<Tensor>, Tensor)> {
+        if let Some(q) = &mtp.hc {
+            return self.mtp_forward_hc(mtp, q, kv, tokens, h_prev, start, want_logits);
+        }
         let m = tokens.dim(1)?;
         let e = mtp
             .embed
@@ -4265,6 +4557,64 @@ impl ModelWeights {
         let last = mtp.head_norm.forward(&x.narrow(1, m - 1, 1)?)?;
         let logits = if want_logits {
             Some(self.output.forward(&last.contiguous()?)?.flatten_all()?)
+        } else {
+            None
+        };
+        Ok((logits, last.squeeze(0)?))
+    }
+
+    /// The MTP block's attention over `kv` for `h` `(1, m, hidden)` at `start..start + m` (causal; a prompt chunk
+    /// that flash-prefill takes gets the placeholder mask, catch-up rows past the flash-decode threshold the rows path).
+    fn mtp_attend(&self, mtp: &MtpBlock, kv: &mut KvCache, tokens: &Tensor, h: &Tensor, start: usize) -> Result<Tensor> {
+        let m = tokens.dim(1)?;
+        let past = [kv.current_seq_len()];
+        let past: &[usize] = &past;
+        let mask = if m > MTP_CATCHUP_MAX_ROWS && crate::attention::flash_prefill_wanted(m, past[0] + m) {
+            AttentionMask::Custom(Tensor::zeros((1, 1), self.dtype, &self.device)?)
+        } else {
+            CausalMasker.make_causal_mask(tokens, &past as &dyn PastKvLenCache, self.dtype, &CausalMaskConfig::default())?
+        };
+        let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
+        if (2..=MTP_CATCHUP_MAX_ROWS).contains(&m) && crate::attention::flash_decode_min_kv().is_some_and(|t| past[0] + m >= t) {
+            mtp.attn.forward_decode_rows(h, kv, &positions, None)
+        } else {
+            mtp.attn.forward_eager(h, &mask, kv, &positions, None)
+        }
+    }
+
+    /// qwen4exp `mtp_forward`: `h_prev` `(m, hc * hidden)` are trunk (or previous MTP step) streams; returns the last
+    /// row's draft logits (when asked) and its streams `(1, hc * hidden)`. Attention is dense causal, as the trunk's
+    /// decode and verification rows run it (flash-decode past the threshold takes no QSA mask).
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_forward_hc(
+        &self,
+        mtp: &MtpBlock,
+        q: &MtpHc,
+        kv: &mut KvCache,
+        tokens: &Tensor,
+        h_prev: &Tensor,
+        start: usize,
+        want_logits: bool,
+    ) -> Result<(Option<Tensor>, Tensor)> {
+        let m = tokens.dim(1)?;
+        let raw = mtp.embed.as_ref().unwrap_or(&self.tok_embeddings).forward(tokens, &self.device)?;
+        let dt = raw.dtype();
+        let e = mtp.enorm.forward(&raw.to_dtype(DType::F32)?)?;
+        let width = e.dim(D::Minus1)?;
+        let hn = q4x::grouped_rms(&h_prev.unsqueeze(0)?.to_dtype(DType::F32)?, &q.hnorm, q.hc, q.eps)?;
+        let cat = Tensor::cat(&[e.unsqueeze(2)?.repeat((1, 1, q.hc, 1))?, hn.reshape((1, m, q.hc, width))?], D::Minus1)?;
+        let proj = mtp.eh_proj.forward(&cat.reshape((1, m * q.hc, 2 * width))?.contiguous()?)?;
+        let mut x = proj.to_dtype(DType::F32)?.reshape((1, m, q.hc * width))?;
+        let (h, inject) = q.attn.mix(&x)?;
+        let a = self.mtp_attend(mtp, kv, tokens, &h.to_dtype(dt)?, start)?;
+        x = q4x::hc_combine(&x, &a, &inject.expect("hc_attn injects"))?;
+        let (h, inject) = q.ffn.mix(&x)?;
+        let f = mtp.ffn.forward(&h.to_dtype(dt)?)?;
+        x = q4x::hc_combine(&x, &f, &inject.expect("hc_ffn injects"))?;
+        let last = x.narrow(1, m - 1, 1)?;
+        let logits = if want_logits {
+            let (o, _) = q.head.mix(&last)?;
+            Some(self.output.forward(&o.to_dtype(dt)?.contiguous()?)?.flatten_all()?)
         } else {
             None
         };
@@ -5100,6 +5450,10 @@ impl ModelWeights {
                 gdns.push((i, gdn, pool));
             }
             let prev_attn = prev.as_ref().map(|(p, ..)| *p);
+            let seg_taps: Vec<usize> = match &self.dflash {
+                Some(d) => prev_attn.into_iter().chain(first..last).filter(|&j| d.is_tap(j)).collect(),
+                None => Vec::new(),
+            };
             let nc = carry.len();
             let mut inputs: Vec<&Tensor> = carry.iter().collect();
             if let Some((_, y, gate, residual)) = &prev {
@@ -5110,12 +5464,16 @@ impl ModelWeights {
             let outs = g.run(SegKey { tag: "h.seg", layer: last, extra }, &inputs, |ins| {
                 let mut k = nc;
                 let mut cur = ins[..nc].to_vec();
+                let mut taps_out = Vec::with_capacity(seg_taps.len());
                 if let Some(p) = prev_attn {
                     let Mixer::Attention(attn) = &self.layers[p].mixer else {
                         candle_core::bail!("qwen35 graphs: layer {p} is not an attention layer");
                     };
                     let out = attn.decode_rows_out(&ins[k], &ins[k + 1], ins[k + 2].dtype())?;
                     cur = self.graph_dense_route_rows(p, out, &ins[k + 2])?;
+                    if seg_taps.contains(&p) {
+                        taps_out.push(self.graph_dense_rows_input(p + 1, &cur)?);
+                    }
                     k += 3;
                 }
                 let (idx, pos) = (&ins[k], &ins[k + 1]);
@@ -5128,7 +5486,7 @@ impl ModelWeights {
                         recurrent_state: pool.gather_recurrent_state(idx)?,
                     };
                     let mut rows = Vec::with_capacity(n - 1);
-                    let out = gdn.forward_decode_rows(
+                    let out = gdn.forward_decode_rows_tail(
                         &to_dtype_narrowed(&h, self.gdn_dtype)?,
                         &mut gdn_cache,
                         &VERIFY_MATMULS,
@@ -5139,6 +5497,9 @@ impl ModelWeights {
                         pool.scatter_recurrent_state_with_host_indices(idx, host, &gdn_cache.recurrent_state)?;
                     }
                     cur = self.graph_dense_route_rows(*i, out.to_dtype(DType::F32)?, &x)?;
+                    if seg_taps.contains(i) {
+                        taps_out.push(self.graph_dense_rows_input(*i + 1, &cur)?);
+                    }
                     for r in rows {
                         rows_out.extend([r.mixed_qkv, r.b, r.a]);
                     }
@@ -5156,9 +5517,14 @@ impl ModelWeights {
                     None => vec![self.norm.forward(&self.graph_dense_rows_input(nl, &cur)?)?],
                 };
                 o.extend(rows_out);
+                o.extend(taps_out);
                 Ok(o)
             })?;
             let head = if end.is_some() { 5 } else { 1 };
+            // detach: the drafter keeps tap rows past the next replay of this segment
+            for (j, t) in seg_taps.iter().zip(&outs[outs.len() - seg_taps.len()..]) {
+                self.tap(*j, &t.copy()?)?;
+            }
             let mut row_outs = outs[head..].chunks(3);
             for (i, gdn, _) in &gdns {
                 let rows = (1..n)
@@ -5191,6 +5557,9 @@ impl ModelWeights {
         drop(hybrid_cache);
 
         let normed = normed.ok_or_else(|| candle_core::Error::msg("qwen35 graphs: no final segment"))?;
+        if let Some(d) = &self.dflash {
+            d.finish_pass(slot, start, false)?;
+        }
         static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         if STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 256 == 2 {
             tracing::info!("titan graphs: {}", g.report(&self.device));
@@ -5202,12 +5571,26 @@ impl ModelWeights {
         Ok(logits)
     }
 
+    /// A speculative proposer: the file's MTP block or a DFlash drafter.
     pub(crate) fn has_mtp(&self) -> bool {
-        self.mtp.is_some()
+        self.mtp.is_some() || self.dflash.is_some()
     }
 
     pub(crate) fn mtp_draft_len(&self) -> Option<usize> {
-        self.mtp.as_ref().map(|m| m.n_draft)
+        match &self.dflash {
+            Some(d) => Some(d.n_draft),
+            None => self.mtp.as_ref().map(|m| m.n_draft),
+        }
+    }
+
+    fn tap(&self, i: usize, x: &Tensor) -> Result<()> {
+        if let Some(probe) = &self.ub_probe {
+            probe.capture(i, x)?;
+        }
+        if let Some(d) = &self.dflash {
+            d.capture(i, x)?;
+        }
+        Ok(())
     }
 
     /// Final-normed trunk hidden of `(batch index, row)` of the last forward; one sequence only.
@@ -5295,8 +5678,22 @@ impl ModelWeights {
     /// The draft for the sequence in `slot` after `pos_c`: MTP's, extended by a context lookup's continuation where
     /// the lookup agrees with MTP's drafts (a lookup alone guesses the next token worse than MTP).
     pub(crate) fn speculative_draft(&self, slot: usize, toks: &[u32], pos_c: usize, max_len: usize) -> Result<Vec<u32>> {
+        if let Some(d) = &self.dflash {
+            {
+                let mut st = self.spec.lock().expect("spec state poisoned");
+                st.switch_to(slot);
+                st.lookup_drafted = None;
+            }
+            let t0 = std::time::Instant::now();
+            let room = self.max_seq_len.saturating_sub(pos_c + 2);
+            let embed = |ids: &Tensor| self.tok_embeddings.forward(ids, &self.device);
+            let drafts = d.propose(slot, toks, pos_c, max_len.min(room), &embed, self.output.as_ref())?;
+            self.spec.lock().expect("spec state poisoned").stats.draft_time += t0.elapsed();
+            return Ok(drafts);
+        }
         let mtp = self.mtp_propose(slot, toks, pos_c)?.unwrap_or_default();
-        if mtp.is_empty() || toks.len() != pos_c + 1 {
+        // qwen4exp: MTP drafts only (its PLE and QSA states rewind at most STATE_REWIND positions)
+        if mtp.is_empty() || toks.len() != pos_c + 1 || self.hc_head.is_some() {
             return Ok(mtp);
         }
         let mut st = self.spec.lock().expect("spec state poisoned");
@@ -5319,6 +5716,7 @@ impl ModelWeights {
         Arc::new(SpecRollback {
             spec: self.spec.clone(),
             hybrid: hybrid.clone(),
+            dflash_pending: self.dflash.as_ref().map(|d| d.pending.clone()),
         })
     }
 }
@@ -5796,6 +6194,7 @@ impl ModelWeights {
 struct SpecRollback {
     spec: Arc<Mutex<SpecState>>,
     hybrid: Arc<Mutex<HybridCache>>,
+    dflash_pending: Option<super::qwen35_dflash::PendingTaps>,
 }
 
 impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
@@ -5811,6 +6210,9 @@ impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
             return Ok(());
         };
         let kept = keep_len.saturating_sub(rec.start).clamp(1, rec.rows);
+        if let Some(pending) = &self.dflash_pending {
+            super::qwen35_dflash::truncate_pending(pending, rec.slot, rec.start + kept)?;
+        }
         if let Some((mtp, extra)) = st.lookup_drafted.take() {
             let got = (kept - 1).saturating_sub(mtp).min(extra);
             st.lookup_budget = if got == extra { (st.lookup_budget * 2).min(LOOKUP_BUDGET_MAX) } else { got + 1 };

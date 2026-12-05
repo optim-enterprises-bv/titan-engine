@@ -376,6 +376,18 @@ impl GenerationConfig {
     }
 }
 
+/// Jinja2's `default`: minijinja's maps an explicit `none` argument to "" (Qwen4's `reasoning_effort | default(none)`
+/// then fails its own effort check).
+fn default_filter(value: Value, args: minijinja::value::Rest<Value>) -> Value {
+    let other = args.first().cloned().unwrap_or_else(|| Value::from(""));
+    let boolean = args.get(1).is_some_and(Value::is_true);
+    if value.is_undefined() || (boolean && !value.is_true()) {
+        other
+    } else {
+        value
+    }
+}
+
 fn tojson(value: Value, kwargs: Kwargs) -> Result<Value, Error> {
     if let Ok(indent) = kwargs.get::<usize>("indent") {
         // Cap the indent: it feeds `b" ".repeat(indent)`, so an attacker-controlled template could request a huge allocation or capacity-overflow panic.
@@ -854,6 +866,8 @@ pub fn apply_chat_template_to(
     env.add_template("chat_template", &template)?;
     env.add_function("raise_exception", raise_exception);
     env.add_filter("tojson", tojson);
+    env.add_filter("default", default_filter);
+    env.add_filter("d", default_filter);
     env.add_function("strftime_now", strftime_now);
     let tmpl = env.get_template("chat_template")?;
 

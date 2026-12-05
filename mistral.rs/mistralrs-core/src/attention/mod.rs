@@ -387,14 +387,15 @@ pub(crate) fn flash_decode_first_row(
     past: usize,
     n: usize,
     sdpa_params: &SdpaParams,
+    min_kv: Option<usize>,
 ) -> usize {
     #[cfg(feature = "cuda")]
     {
-        flash_decode::first_row(q, k, v, past, n, sdpa_params)
+        flash_decode::first_row(q, k, v, past, n, sdpa_params, min_kv)
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (q, k, v, past, sdpa_params);
+        let _ = (q, k, v, past, sdpa_params, min_kv);
         n
     }
 }
@@ -509,6 +510,33 @@ pub(crate) fn flash_prefill_host_tiles(q: &Tensor, k: &Tensor, v: &Tensor, sdpa_
     }
 }
 
+/// `flash_prefill_host_tiles` over a host or F8E4M3 CUDA cache attending only the keys `sel` (s, words) u32 keeps
+/// (QSA key blocks).
+pub(crate) fn flash_prefill_tiles_sel(q: &Tensor, k: &Tensor, v: &Tensor, sdpa_params: &SdpaParams, tile: usize, sel: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        flash_prefill::attend_tiles_sel(q, k, v, sdpa_params, tile, sel)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v, sdpa_params, tile, sel);
+        candle_core::bail!("host-tiled flash-prefill needs CUDA")
+    }
+}
+
+/// `flash_prefill` over a bf16 CUDA cache attending only the keys `sel` (s, words) u32 keeps (QSA key blocks).
+pub(crate) fn flash_prefill_sel(q: &Tensor, k: &Tensor, v: &Tensor, sdpa_params: &SdpaParams, sel: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        flash_prefill::attend_sel(q, k, v, sdpa_params, sel)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v, sdpa_params, sel);
+        candle_core::bail!("flash-prefill needs CUDA")
+    }
+}
+
 /// Causal attention of the last `s` query positions `q` (1, h, s, d) over `k`, `v` (1, kvh, kv_len, d) with the
 /// flash-prefill kernel: (1, h, s, d).
 pub(crate) fn flash_prefill(q: &Tensor, k: &Tensor, v: &Tensor, sdpa_params: &SdpaParams) -> Result<Tensor> {
@@ -616,6 +644,32 @@ pub(crate) fn flash_decode_rows(
     #[cfg(not(feature = "cuda"))]
     {
         let _ = (q, k, v, past, sdpa_params);
+        candle_core::bail!("flash-decode needs CUDA")
+    }
+}
+
+/// Whether the flash-decode kernels take these shapes (the key count aside).
+pub(crate) fn flash_decode_supported(q: &Tensor, k: &Tensor, v: &Tensor, sdpa_params: &SdpaParams) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        flash_decode::supported(q, k, v, sdpa_params)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v, sdpa_params);
+        false
+    }
+}
+
+/// `flash_decode_rows` over the keys `sel` (m, words) u32 keeps per row (QSA key blocks).
+pub(crate) fn flash_decode_rows_sel(q: &Tensor, k: &Tensor, v: &Tensor, past: usize, sdpa_params: &SdpaParams, sel: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        flash_decode::decode_rows_sel(q, k, v, past, sdpa_params, Some(sel))
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v, past, sdpa_params, sel);
         candle_core::bail!("flash-decode needs CUDA")
     }
 }
@@ -977,7 +1031,7 @@ impl Sdpa {
         // titan flash-decode: one decode row at or above TITAN_ATTN_FLASH_MIN keys (it sees them all)
         if mask.is_none() && seq_len == 1 {
             let kv_len = k.dim(2)?;
-            if kv_len > 0 && flash_decode_first_row(q, k, v, kv_len - 1, 1, sdpa_params) == 0 {
+            if kv_len > 0 && flash_decode_first_row(q, k, v, kv_len - 1, 1, sdpa_params, None) == 0 {
                 return flash_decode_rows(q, k, v, kv_len - 1, sdpa_params)?
                     .reshape((b_sz, n_attn_heads, 1, v_head_dim));
             }

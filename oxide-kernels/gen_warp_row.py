@@ -179,8 +179,128 @@ T = r'''
             j += 1;
         }
     }
+
+    /// `mmvq_w` with `R` rows per warp instead of the reference's `RPB`: a row's sum only depends on the walk of its
+    /// own blocks (set by `NW`), so the bits stay the reference's, while each activation load serves `R` rows.
+    /// Stores the rows the reference stores, `< min(stride_col_dst, nrows rounded up to RPB)`; rows past that read the
+    /// last stored row. `nrows` sits in the ABI's ids_stride slot; launch `ceil(ceil(nrows / R) / WPB)` blocks.
+    #[device]
+    pub unsafe fn mmvq_g<const NC: usize, const R: usize>(
+        vx: *const u8, vy: *const u8, dst: *mut f32, ncols_x: u32,
+        stride_row_x: u32, stride_col_y: u32, stride_col_dst: u32,
+        channel_ratio_mp: u32, channel_ratio_l: u32,
+        stride_channel_x: u32, stride_channel_y: u32, stride_channel_dst: u32,
+        sample_ratio_mp: u32, sample_ratio_l: u32,
+        stride_sample_x: u32, stride_sample_y: u32, stride_sample_dst: u32, nrows: u32,
+    ) {
+        static mut GRID_SHARED_G: SharedArray<u32, { if GRID_W == 0 { 4 } else { GRID_W as usize } }, 16> = SharedArray::UNINIT;
+        const QKB: i32 = 256;
+        const TPB: i32 = 8; // qi / vdr
+        let nw = K::<NC, false>::NW;
+        let tx = thread::threadIdx_x() as i32;
+        let ty = thread::threadIdx_y() as i32;
+        let sh = SharedArray::as_raw_mut_ptr(&raw mut GRID_SHARED_G) as *mut u32;
+        if GRID_W > 0 {
+            let mut e = (32 * ty + tx) as u32;
+            while e < GRID_W {
+                *sh.add(e as usize) = grid_w(e);
+                e += 32 * WPB as u32;
+            }
+            thread::sync_threads();
+        }
+        let gt = sh as *const u32;
+        let rpb = K::<NC, false>::RPB as u32;
+        let lim = nrows.div_ceil(rpb).wrapping_mul(rpb);
+        let lim = if lim < stride_col_dst { lim } else { stride_col_dst };
+        let vb = thread::blockIdx_x().wrapping_mul(WPB as u32).wrapping_add(ty as u32);
+        let row0 = (R as u32).wrapping_mul(vb);
+        if row0 >= lim {
+            return;
+        }
+        let blocks_per_row_x = (ncols_x / QKB as u32) as i32;
+        let channel_dst = thread::blockIdx_y();
+        let channel_x = fastdiv(channel_dst, channel_ratio_mp, channel_ratio_l);
+        let sample_dst = thread::blockIdx_z();
+        let sample_x = fastdiv(sample_dst, sample_ratio_mp, sample_ratio_l);
+        let y = vy
+            .add(sample_dst.wrapping_mul(stride_sample_y) as usize * 36)
+            .add(channel_dst.wrapping_mul(stride_channel_y) as usize * 36);
+        let xbase = sample_x.wrapping_mul(stride_sample_x).wrapping_add(channel_x.wrapping_mul(stride_channel_x));
+        let mut xrow = [0u32; R];
+        let mut i = 0;
+        #[unroll]
+        while i < R {
+            let r = row0.wrapping_add(i as u32);
+            let r = if r < lim { r } else { lim - 1 };
+            xrow[i] = xbase.wrapping_add(r.wrapping_mul(stride_row_x));
+            i += 1;
+        }
+
+        let mut acc = [[[0f32; 4]; R]; NC];
+        let kqs = KQM * (tx % TPB);
+        let mut kb0 = 0i32;
+        while kb0 < blocks_per_row_x {
+            let mut v = 0usize;
+            #[unroll]
+            while v < 4 {
+                let kbx = kb0 + 4 * v as i32 + tx / TPB;
+                if (v as i32) < nw && kbx < blocks_per_row_x {
+                    let kby = 8 * kbx;
+                    let mut j = 0;
+                    #[unroll]
+                    while j < NC {
+                        let yi = (j as u32).wrapping_mul(stride_col_y).wrapping_add((kby + kqs / KQM) as u32);
+                        let yb = y.add(yi as usize * 36);
+                        let mut i = 0;
+                        #[unroll]
+                        while i < R {
+                            acc[j][i][v] = vdot_w::<0>(gt, vx, yb, xrow[i].wrapping_add(kbx as u32) as i32, kqs, acc[j][i][v]);
+                            i += 1;
+                        }
+                        j += 1;
+                    }
+                }
+                v += 1;
+            }
+            kb0 += K::<NC, false>::BLOCKS_PER_ITER;
+        }
+
+        let dst = dst.add(sample_dst
+            .wrapping_mul(stride_sample_dst)
+            .wrapping_add(channel_dst.wrapping_mul(stride_channel_dst))
+            .wrapping_add(row0) as usize);
+        let mut j = 0;
+        #[unroll]
+        while j < NC {
+            let mut i = 0;
+            #[unroll]
+            while i < R {
+                let mut t = acc[j][i][0];
+                let mut l = 1;
+                #[unroll]
+                while l < 4 {
+                    if (l as i32) < nw {
+                        t = add(t, acc[j][i][l]);
+                    }
+                    l += 1;
+                }
+                let mut k = 0;
+                #[unroll]
+                while k < 5 {
+                    t = add(t, warp::shuffle_xor_f32_sync(0xffff_ffff, t, 16 >> k));
+                    k += 1;
+                }
+                if tx == i as i32 && row0.wrapping_add(i as u32) < lim {
+                    *dst.add((j as u32).wrapping_mul(stride_col_dst).wrapping_add(i as u32) as usize) = t;
+                }
+                i += 1;
+            }
+            j += 1;
+        }
+    }
 '''.replace("KQM", str(kqm))
 
+GROUP_ROWS = (4, 8)
 ents = []
 def ent(name, nc, sk, ob):
     ents.append(f"    #[kernel] pub unsafe fn {name}({wparams}) {{ mmvq_w::<{nc}, {sk}, 0, {ob}>({wargs}) }}\n")
@@ -190,6 +310,9 @@ ent(f"{P}_mmvq_w1_small_k", 1, "true", "false")
 ent(f"{P}_mmvq_w1_small_k_bf16o", 1, "true", "true")
 for n in range(2, 9):
     ent(f"{P}_mmvq_w{n}", n, "false", "false")
+for n in range(2, 9):
+    for r in GROUP_ROWS:
+        ents.append(f"    #[kernel] pub unsafe fn {P}_mmvq_g{n}r{r}({wparams}) {{ let _ = ids; mmvq_g::<{n}, {r}>(vx, vy, dst, ncols_x, stride_row_x, stride_col_y, stride_col_dst, cr_mp, cr_l, stride_channel_x, stride_channel_y, stride_channel_dst, sr_mp, sr_l, stride_sample_x, stride_sample_y, stride_sample_dst, nvb) }}\n")
 
 block = BEGIN + T + "".join(ents) + END
 anchor = s.index("    // GENERATED KERNELS BEGIN")
@@ -233,6 +356,17 @@ wgate = GB + '''    if !OXNAME.contains("mut") {
         let wname = OXNAME.replacen("PFX_mmvq_", "PFX_mmvq_w", 1);
         let w = launch(func(m.oxide, &wname), wgrid, (32, 4, 1), &pw, &slots, &bufs, &[2]);
         let _ = compare(t, &format!("{wname}: {label}"), &a, &wEXTRA);
+        if c.nc >= 2 && !c.ids {
+            for r in [GROUPS] {
+                let nvg = c.nrows.div_ceil(r);
+                let mut pg = Params(p.0.clone());
+                let n = pg.0.len();
+                pg.0[n - 4..].copy_from_slice(&c.nrows.to_le_bytes());
+                let gname = format!("PFX_mmvq_g{}r{r}", c.nc);
+                let g = launch(func(m.oxide, &gname), (nvg.div_ceil(4), c.nch_dst, c.nsamp_dst), (32, 4, 1), &pg, &slots, &bufs, &[2]);
+                let _ = compare(t, &format!("{gname}: {label}"), &a, &gEXTRA);
+            }
+        }
         if c.nc == 1 {
             // bf16 out: the reference's f32 sums rounded to nearest even (NaN stays NaN), the rest untouched
             let mut fb = bufs.clone();
@@ -260,7 +394,7 @@ wgate = GB + '''    if !OXNAME.contains("mut") {
         }
     }
 ''' + GE
-wgate = wgate.replace("PFX", P).replace("OXNAME", oxname).replace("EXTRA", extra)
+wgate = wgate.replace("GROUPS", ", ".join(f"{r}u32" for r in GROUP_ROWS)).replace("PFX", P).replace("OXNAME", oxname).replace("EXTRA", extra)
 if cm.group(2) == ";":
     nb = body[: cm.start()] + "    let bad = " + cm.group(1) + ";\n" + wgate + "    let _ = bad;\n"
 else:
@@ -281,9 +415,11 @@ fn bench() {
     let mut r = Rng(7);
     let iters: usize = std::env::var("ITERS").ok().and_then(|v| v.parse().ok()).unwrap_or(200);
     let rot = std::env::var("ROT").is_ok_and(|v| v == "1");
+    let nc: usize = std::env::var("NC").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+    let (nw, rpb): (u32, u32) = if nc == 1 { (4, 1) } else if nc <= 4 { (4, 2) } else { (2, 2) };
     for &(bpr, nrows) in &[(20u32, 17408u32), (68, 5120), (20, 5120), (20, 10240), (24, 5120)] {
         let x = x_blocks(&mut r, (bpr * (nrows + 1)) as usize, 512);
-        let y = q8_1_blocks(&mut r, (8 * bpr + 8) as usize, 512);
+        let y = q8_1_blocks(&mut r, (nc as u32 * 8 * bpr + 8) as usize, 512);
         unsafe {
             let ncopy = if rot { (512usize << 20).div_ceil(x.len()).max(2) } else { 1 };
             let mut copies = vec![];
@@ -295,7 +431,7 @@ fn bench() {
             }
             let (mut dy, mut dd): (cu::CUdeviceptr, cu::CUdeviceptr) = (0, 0);
             ck!(cu::cuMemAlloc_v2(&mut dy, y.len()));
-            ck!(cu::cuMemAlloc_v2(&mut dd, nrows as usize * 4));
+            ck!(cu::cuMemAlloc_v2(&mut dd, nrows as usize * 4 * nc));
             ck!(cu::cuMemcpyHtoD_v2(dy, y.as_ptr() as *const c_void, y.len()));
             let one = fastdiv_values(1);
             let mut p = Params::default();
@@ -306,8 +442,16 @@ fn bench() {
             p.put(one[0]).put(one[1]).put(one[2]).put(0u32).put(0u32).put(0u32).put(0u32);
             // the kernels are timed interleaved, in rounds of 100 launches each, so drift in clocks (the decode power
             // cap settles over ~100 ms) hits all of them alike; timing one after another favoured whichever ran first
-            let mut ms = [0f32; 3];
-            let fs = [func(m.mmvq, &mmvq_ref_name(1, false)), func(m.oxide, "PFX_mmvq_1"), func(m.oxide, "PFX_mmvq_w1")];
+            let mut ms = [0f32; 5];
+            let mut fs = vec![func(m.mmvq, &mmvq_ref_name(nc, false)), func(m.oxide, &format!("PFX_mmvq_{nc}")), func(m.oxide, &format!("PFX_mmvq_w{nc}"))];
+            // (row groups, grid x, block y) per kernel
+            let mut geo = vec![(0u32, nrows.div_ceil(rpb), nw), (0, nrows.div_ceil(rpb), nw), (nrows.div_ceil(rpb), nrows.div_ceil(rpb).div_ceil(4), 4)];
+            if nc >= 2 {
+                for g in [4u32, 8] {
+                    fs.push(func(m.oxide, &format!("PFX_mmvq_g{nc}r{g}")));
+                    geo.push((nrows, nrows.div_ceil(g).div_ceil(4), 4));
+                }
+            }
             let shm: u32 = std::env::var("SHM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
             let only = std::env::var("ONLY").ok().and_then(|v| v.parse::<usize>().ok());
             let mut pbs = vec![];
@@ -316,9 +460,9 @@ fn bench() {
                     ck!(cu::cuFuncSetAttribute(f, cu::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT, c));
                 }
                 let mut pb = p.0.clone();
-                if k == 2 {
+                if geo[k].0 > 0 {
                     let n = pb.len();
-                    pb[n - 4..].copy_from_slice(&nrows.to_le_bytes());
+                    pb[n - 4..].copy_from_slice(&geo[k].0.to_le_bytes());
                 }
                 pbs.push(pb);
             }
@@ -332,12 +476,12 @@ fn bench() {
                     let pb = &mut pbs[k];
                     let mut size = pb.len();
                     let mut extra: [*mut c_void; 5] = [1 as *mut c_void, pb.as_mut_ptr() as *mut c_void, 2 as *mut c_void, &mut size as *mut usize as *mut c_void, std::ptr::null_mut()];
-                    let gx = if k == 2 { nrows.div_ceil(4) } else { nrows };
+                    let (gx, by) = (geo[k].1, geo[k].2);
                     ck!(cu::cuEventRecord(e0, std::ptr::null_mut()));
                     for _ in 0..100 {
                         (*pb)[0..8].copy_from_slice(&copies[it % copies.len()].to_le_bytes());
                         it += 1;
-                        ck!(cu::cuLaunchKernel(f, gx, 1, 1, 32, 4, 1, if k > 0 { shm } else { 0 }, std::ptr::null_mut(), std::ptr::null_mut(), extra.as_mut_ptr()));
+                        ck!(cu::cuLaunchKernel(f, gx, 1, 1, 32, by, 1, if k > 0 { shm } else { 0 }, std::ptr::null_mut(), std::ptr::null_mut(), extra.as_mut_ptr()));
                     }
                     ck!(cu::cuEventRecord(e1, std::ptr::null_mut()));
                     ck!(cu::cuEventSynchronize(e1));
@@ -349,8 +493,9 @@ fn bench() {
             for v in ms.iter_mut() { *v *= 1e3 / (100 * (iters / 100).max(1)) as f32; }
             let gb = (x.len() as f64 * nrows as f64 / (nrows + 1) as f64) / 1e9;
             let gbs = |us: f32| gb / (us as f64 / 1e6);
-            println!("mmvq nc=1 K={} N={nrows}: ref {:.2} us ({:.0} GB/s), oxide {:.2} ({:.0}), warp-row {:.2} ({:.0})", bpr * QK,
-                ms[0], gbs(ms[0]), ms[1], gbs(ms[1]), ms[2], gbs(ms[2]));
+            let names = ["ref", "oxide", "warp-row", "g4", "g8"];
+            let cols: Vec<String> = (0..fs.len()).map(|k| format!("{} {:.2} us ({:.0})", names[k], ms[k], gbs(ms[k]))).collect();
+            println!("mmvq nc={nc} K={} N={nrows}: {}", bpr * QK, cols.join(", "));
             for d in copies { cu::cuMemFree_v2(d); }
             cu::cuMemFree_v2(dy);
             cu::cuMemFree_v2(dd);

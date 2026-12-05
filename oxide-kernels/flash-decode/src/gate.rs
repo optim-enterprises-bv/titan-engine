@@ -10,6 +10,9 @@
 //! (3) mutation checks: the same comparison against the neighbouring key count, and across chunk
 //!     sizes, must find differences (the bit-exact check is not vacuous).
 //! (4) FD_TIME=1: time split + combine at the 35B shapes (16 heads, 2 KV heads, 256).
+//! (5) the `_sel` kernels (QSA block bitmaps): an all-ones bitmap bit-identical to the plain kernels, random
+//!     clustered selections against the f64 reference over the selected keys only, row exactness with each
+//!     row's own bitmap, and a flipped block bit must change the output.
 use kdiff::cuda_core::{CudaFunction, CudaStream, DeviceBuffer};
 use kdiff::Rng;
 
@@ -69,6 +72,8 @@ struct Fns {
     g24: CudaFunction,
     comb: CudaFunction,
     f8: [CudaFunction; 3],
+    /// g8, g16, g24 over bf16, then over F8E4M3
+    sel: [CudaFunction; 6],
 }
 
 /// OCP e4m3 to f32 (finite codes; 0x7f / 0xff are NaN and never generated).
@@ -83,22 +88,23 @@ fn e4m3_f32(b: u8) -> f32 {
 #[allow(clippy::too_many_arguments)]
 fn call(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &DeviceBuffer<u8>, dv: &DeviceBuffer<u8>,
        r0: usize, rows: usize, l: usize, chunk: usize, reps: usize) -> (Vec<u16>, f64) {
-    call_k(st, f, c, dq, dk, dv, r0, rows, l, chunk, reps, false)
+    call_k(st, f, c, dq, dk, dv, r0, rows, l, chunk, reps, false, None)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn call_k(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &DeviceBuffer<u8>, dv: &DeviceBuffer<u8>,
-       r0: usize, rows: usize, l: usize, chunk: usize, reps: usize, fp8: bool) -> (Vec<u16>, f64) {
+       r0: usize, rows: usize, l: usize, chunk: usize, reps: usize, fp8: bool, sel: Option<(u64, usize)>) -> (Vec<u16>, f64) {
     let n_rep = c.n_heads / c.n_kv;
     let g = n_rep * rows;
-    let func = match (fp8, g <= 8, g <= 16) {
+    let gi = if g <= 8 { 0 } else if g <= 16 { 1 } else { 2 };
+    let func = if sel.is_some() { &f.sel[gi + if fp8 { 3 } else { 0 }] } else { match (fp8, g <= 8, g <= 16) {
         (false, true, _) => &f.g8,
         (false, false, true) => &f.g16,
         (false, false, false) => &f.g24,
         (true, true, _) => &f.f8[0],
         (true, false, true) => &f.f8[1],
         (true, false, false) => &f.f8[2],
-    };
+    } };
     assert!(g <= 24);
     let nchunks = l.div_ceil(chunk);
     let nq = rows * c.n_heads;
@@ -114,6 +120,10 @@ fn call_k(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &Device
             b8(chunk as u64), b8(nchunks as u64), b8((c.rows * D) as u64), b8(D as u64),
             b8((c.cap * D) as u64), b8((c.cap * D) as u64),
         ];
+        if let Some((ptr, ws)) = sel {
+            a.push(b8(ptr));
+            a.push(b8(ws as u64));
+        }
         let mut p: Vec<*mut std::ffi::c_void> = a.iter_mut().map(|v| v.as_mut_ptr() as *mut std::ffi::c_void).collect();
         unsafe { kdiff::cuda_core::simt::launch_kernel_on_stream(func, (nchunks as u32, c.n_kv as u32, 1), (256, 1, 1), 0, st, &mut p).unwrap() };
         let mut b: Vec<[u8; 8]> = vec![
@@ -144,6 +154,15 @@ fn call_k(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &Device
 
 /// f64 reference for query row r (0-based within the case's rows), all heads: [n_heads][D].
 fn reference(c: &Case, dt: &Data, r: usize) -> Vec<f64> {
+    reference_sel(c, dt, r, None)
+}
+
+fn picked(words: Option<&[u32]>, t: usize) -> bool {
+    words.is_none_or(|w| (w[t / 128] >> ((t % 128) / 4)) & 1 != 0)
+}
+
+/// `reference` over the keys row r's bitmap `words` keeps.
+fn reference_sel(c: &Case, dt: &Data, r: usize, words: Option<&[u32]>) -> Vec<f64> {
     let n_rep = c.n_heads / c.n_kv;
     let len = c.l - c.rows + r + 1;
     let mut out = vec![0f64; c.n_heads * D];
@@ -153,6 +172,10 @@ fn reference(c: &Case, dt: &Data, r: usize) -> Vec<f64> {
         let mut s = vec![0f64; len];
         let mut mx = f64::NEG_INFINITY;
         for (t, st) in s.iter_mut().enumerate() {
+            if !picked(words, t) {
+                *st = f64::NEG_INFINITY;
+                continue;
+            }
             let kr = &dt.k[(kvh * c.cap + t) * D..(kvh * c.cap + t + 1) * D];
             *st = (0..D).map(|d| qv[d] * bf(kr[d])).sum();
             mx = mx.max(*st);
@@ -190,7 +213,18 @@ pub fn run() -> bool {
             m.load_function("flash_decode_split_g16_fp8").unwrap(),
             m.load_function("flash_decode_split_g24_fp8").unwrap(),
         ],
+        sel: [
+            m.load_function("flash_decode_split_g8_sel").unwrap(),
+            m.load_function("flash_decode_split_g16_sel").unwrap(),
+            m.load_function("flash_decode_split_g24_sel").unwrap(),
+            m.load_function("flash_decode_split_g8_fp8_sel").unwrap(),
+            m.load_function("flash_decode_split_g16_fp8_sel").unwrap(),
+            m.load_function("flash_decode_split_g24_fp8_sel").unwrap(),
+        ],
     };
+    if !sel_gate(&st, &f) {
+        return false;
+    }
     // (0) F8E4M3 cache, bit for bit: the fp8 kernels against the bf16 kernels on the same cache cast to bf16
     {
         let (mut n8, mut bad8) = (0usize, 0usize);
@@ -229,8 +263,8 @@ pub fn run() -> bool {
                     let (dkb, dvb) = (DeviceBuffer::from_host(&st, &kdiff::as_bytes(&kb)).unwrap(), DeviceBuffer::from_host(&st, &kdiff::as_bytes(&vb)).unwrap());
                     let (dk8, dv8) = (DeviceBuffer::from_host(&st, &k8).unwrap(), DeviceBuffer::from_host(&st, &v8).unwrap());
                     for &chunk in &[128usize, 256] {
-                        let (a, _) = call_k(&st, &f, &c, &dq, &dkb, &dvb, 0, rows, l, chunk, 0, false);
-                        let (b, _) = call_k(&st, &f, &c, &dq, &dk8, &dv8, 0, rows, l, chunk, 0, true);
+                        let (a, _) = call_k(&st, &f, &c, &dq, &dkb, &dvb, 0, rows, l, chunk, 0, false, None);
+                        let (b, _) = call_k(&st, &f, &c, &dq, &dk8, &dv8, 0, rows, l, chunk, 0, true, None);
                         n8 += 1;
                         if a != b {
                             bad8 += 1;
@@ -346,5 +380,125 @@ pub fn run() -> bool {
         }
     }
     println!("flash-decode gate: {}", if ok { "PASS" } else { "FAIL" });
+    ok
+}
+
+/// Bitmaps for `rows` rows over `l` keys, `ws` words each: runs of picked 4-key blocks (density about `dens`), each
+/// row's last (partial) block always picked, as QSA's tail is.
+fn bitmaps(rng: &mut Rng, rows: usize, l: usize, ws: usize, dens: f64) -> Vec<u32> {
+    let mut b = vec![0u32; rows * ws];
+    let nb = l.div_ceil(4);
+    for r in 0..rows {
+        let mut j = 0;
+        while j < nb {
+            let u = (rng.next() >> 11) as f64 / (1u64 << 53) as f64;
+            let run = 1 + (rng.next() >> 60) as usize;
+            if u < dens / 4.0 {
+                for jj in j..(j + run).min(nb) {
+                    b[r * ws + jj / 32] |= 1 << (jj % 32);
+                }
+            }
+            j += run;
+        }
+        let own = l - rows + r;
+        b[r * ws + own / 128] |= 1 << ((own % 128) / 4);
+    }
+    b
+}
+
+/// (5): the `_sel` kernels.
+fn sel_gate(st: &CudaStream, f: &Fns) -> bool {
+    let mut rng = Rng(0x5E1E_C7ED);
+    let (mut n_id, mut bad_id, mut n_acc, mut worst, mut n_ex, mut bad_ex, mut n_mut, mut caught) = (0usize, 0usize, 0usize, 0f64, 0usize, 0usize, 0usize, 0usize);
+    let mut ok = true;
+    for &(n_heads, n_kv) in &[(16usize, 2usize), (8, 1)] {
+        let n_rep = n_heads / n_kv;
+        for &l in &[3usize, 129, 1000, 2051, 4099, 13000] {
+            for rows in 1..=(24 / n_rep).clamp(1, 3) {
+                if rows > l {
+                    continue;
+                }
+                let c = Case { n_heads, n_kv, l, rows, cap: l + 37, qmul: if l % 2 == 0 { 1.0 } else { 3.0 } };
+                let dt = make(&mut rng, &c);
+                let dq = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.q)).unwrap();
+                let dk = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.k)).unwrap();
+                let dv = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.v)).unwrap();
+                let ws = l.div_ceil(128) + 1;
+                for &chunk in &[128usize, 512] {
+                    // all ones: the plain kernel's bits
+                    let ones = DeviceBuffer::from_host(st, &kdiff::as_bytes(&vec![u32::MAX; rows * ws])).unwrap();
+                    let (a, _) = call_k(st, f, &c, &dq, &dk, &dv, 0, rows, l, chunk, 0, false, None);
+                    let (b, _) = call_k(st, f, &c, &dq, &dk, &dv, 0, rows, l, chunk, 0, false, Some((ones.cu_deviceptr(), ws)));
+                    n_id += 1;
+                    if a != b {
+                        bad_id += 1;
+                        println!("SEL ALL-ONES MISMATCH heads {n_heads}/{n_kv} l {l} rows {rows} chunk {chunk}");
+                    }
+                    for &dens in &[0.05f64, 0.4] {
+                        let bm = bitmaps(&mut rng, rows, l, ws, dens);
+                        let dsel = DeviceBuffer::from_host(st, &kdiff::as_bytes(&bm)).unwrap();
+                        let (o, _) = call_k(st, f, &c, &dq, &dk, &dv, 0, rows, l, chunk, 0, false, Some((dsel.cu_deviceptr(), ws)));
+                        for r in 0..rows {
+                            let rf = reference_sel(&c, &dt, r, Some(&bm[r * ws..(r + 1) * ws]));
+                            for i in 0..n_heads * D {
+                                let got = bf(o[r * n_heads * D + i]);
+                                let err = (got - rf[i]).abs();
+                                let tol = rf[i].abs() / 256.0 + 1.0 / 4096.0;
+                                worst = worst.max(err / tol);
+                                n_acc += 1;
+                                if !(err <= tol) {
+                                    if ok {
+                                        println!("SEL ACCURACY FAIL heads {n_heads}/{n_kv} L {l} rows {rows} chunk {chunk} dens {dens} row {r} i {i}: got {got} ref {}", rf[i]);
+                                    }
+                                    ok = false;
+                                }
+                            }
+                            let own = l - rows + r + 1;
+                            let row_sel = dsel.cu_deviceptr() + (r * ws * 4) as u64;
+                            let (o1, _) = call_k(st, f, &c, &dq, &dk, &dv, r, 1, own, chunk, 0, false, Some((row_sel, ws)));
+                            n_ex += 1;
+                            if o[r * n_heads * D..(r + 1) * n_heads * D] != o1[..] {
+                                bad_ex += 1;
+                                println!("SEL ROW-EXACT FAIL heads {n_heads}/{n_kv} L {l} rows {rows} chunk {chunk} row {r}");
+                            }
+                        }
+                        // flip the lowest picked block of row 0 off: the output must move
+                        if let Some(j) = (0..(l - rows + 1).div_ceil(4)).find(|&j| bm[j / 32] >> (j % 32) & 1 != 0) {
+                            let mut bm2 = bm.clone();
+                            bm2[j / 32] &= !(1 << (j % 32));
+                            if bm2[..ws].iter().any(|&w| w != 0) {
+                                let d2 = DeviceBuffer::from_host(st, &kdiff::as_bytes(&bm2)).unwrap();
+                                let (o2, _) = call_k(st, f, &c, &dq, &dk, &dv, 0, rows, l, chunk, 0, false, Some((d2.cu_deviceptr(), ws)));
+                                n_mut += 1;
+                                if o2[..n_heads * D] != o[..n_heads * D] {
+                                    caught += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    println!("sel: {n_id} all-ones launches, {bad_id} differing from the plain kernel");
+    println!("sel: accuracy {n_acc} outputs, worst err/tol {worst:.3}; row exactness {n_ex} rows, {bad_ex} failing; flipped bit caught {caught} of {n_mut}");
+    ok &= bad_id == 0 && bad_ex == 0 && caught * 10 >= n_mut * 9;
+    if std::env::var("FD_TIME").is_ok_and(|v| v == "1") {
+        for &l in &[30000usize, 100000] {
+            let c = Case { n_heads: 16, n_kv: 2, l, rows: 1, cap: l + 64, qmul: 1.0 };
+            let dt = make(&mut rng, &c);
+            let dq = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.q)).unwrap();
+            let dk = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.k)).unwrap();
+            let dv = DeviceBuffer::from_host(st, &kdiff::as_bytes(&dt.v)).unwrap();
+            let ws = l.div_ceil(128);
+            let bm = bitmaps(&mut rng, 1, l, ws, 2048.0 / l as f64);
+            let dsel = DeviceBuffer::from_host(st, &kdiff::as_bytes(&bm)).unwrap();
+            let picked: u32 = bm.iter().map(|w| w.count_ones()).sum();
+            let (_, dense) = call_k(st, f, &c, &dq, &dk, &dv, 0, 1, l, 512, 200, false, None);
+            let (_, sparse) = call_k(st, f, &c, &dq, &dk, &dv, 0, 1, l, 512, 200, false, Some((dsel.cu_deviceptr(), ws)));
+            println!("  sel time L {l}: dense {dense:.1} us, {} picked keys {sparse:.1} us", picked * 4);
+        }
+    }
+    println!("flash-decode sel gate: {}", if ok { "PASS" } else { "FAIL" });
     ok
 }

@@ -14,6 +14,8 @@ use crate::gguf::Content;
 pub(crate) const ARCH: &str = "qwen4exp";
 /// Floor of |gate| before the signed square root of the PLE gate.
 const PLE_GATE_FLOOR: f64 = 1e-6;
+/// Positions a PLE or QSA state can step back (a rejected speculative draft): more than the widest verification.
+pub(crate) const STATE_REWIND: usize = 16;
 /// kvalues_iq4nl (ggml-common.h).
 const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 const IQ4NL_BLOCK: usize = 32;
@@ -28,7 +30,7 @@ fn f32_tensor<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, name: &
 }
 
 /// RMS over each of the `hc` groups of the last dim, times `w` (`hc * e`, the converter's folded 1 + w).
-fn grouped_rms(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
+pub(crate) fn grouped_rms(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
     let dims = x.dims().to_vec();
     let e = dims[dims.len() - 1] / hc;
     let mut g = dims[..dims.len() - 1].to_vec();
@@ -105,7 +107,8 @@ pub(crate) fn hc_init(x: &Tensor, hc: usize) -> Result<Tensor> {
     x.to_dtype(DType::F32)?.repeat((1, 1, hc))
 }
 
-/// Per sequence slot: the last `ngram - 1` tokens and the conv history, both valid for the next position `pos`.
+/// Per sequence slot: the last `ngram - 1 + STATE_REWIND` tokens and `history_len() + STATE_REWIND` conv rows (the
+/// oldest zero until filled), valid for the next position `pos`; a pass up to `STATE_REWIND` positions back trims them.
 struct PleState {
     pos: usize,
     tokens: Vec<u32>,
@@ -277,14 +280,22 @@ impl Ple {
         let n_prev = self.ngram - 1;
         let hist_len = self.history_len();
         let mut states = self.state.lock().expect("ple state poisoned");
-        let prior = states.remove(&slot).filter(|s| s.pos == pos && pos > 0);
+        let keep_rows = hist_len + STATE_REWIND;
+        let prior = states.remove(&slot).filter(|s| pos > 0 && s.pos >= pos && s.pos - pos <= STATE_REWIND);
         if prior.is_none() && pos > 0 {
             tracing::warn!("{ARCH}: PLE has no history for slot {slot} at position {pos}; the n-gram window and conv restart");
         }
-        let (prev_tokens, hist) = match prior {
-            Some(s) => (s.tokens, s.hist),
-            None => (Vec::new(), Tensor::zeros((hist_len, hd), DType::F32, x.device())?),
+        // `kept`: the stored conv rows up to `pos` (oldest first)
+        let (prev_tokens, kept) = match prior {
+            Some(s) => {
+                let back = s.pos - pos;
+                let mut t = s.tokens;
+                t.truncate(t.len().saturating_sub(back));
+                (t, s.hist.narrow(0, 0, keep_rows - back)?)
+            }
+            None => (Vec::new(), Tensor::zeros((keep_rows, hd), DType::F32, x.device())?),
         };
+        let hist = kept.narrow(0, kept.dim(0)? - hist_len, hist_len)?;
         let mut ctx_tokens = prev_tokens;
         ctx_tokens.extend_from_slice(tokens);
         let rows = self.rows(&ctx_tokens, t);
@@ -312,18 +323,56 @@ impl Ple {
         }
         let conv = candle_nn::ops::silu(&conv.expect("kernel > 0"))?.unsqueeze(0)?;
 
-        let keep = ctx_tokens.len().min(n_prev);
+        let keep = ctx_tokens.len().min(n_prev + STATE_REWIND);
         let new_tokens = ctx_tokens[ctx_tokens.len() - keep..].to_vec();
-        let new_hist = padded.narrow(0, padded.dim(0)? - hist_len, hist_len)?.contiguous()?;
+        let all = Tensor::cat(&[&kept, &normed], 0)?;
+        let new_hist = all.narrow(0, all.dim(0)? - keep_rows, keep_rows)?.contiguous()?;
         states.insert(slot, PleState { pos: pos + t, tokens: new_tokens, hist: new_hist });
         (x + gated)? + conv
     }
 }
 
-/// Raw indexer keys of one sequence slot, valid for positions `0..len`.
+/// Indexer state of one sequence slot, valid for positions `0..len`: raw keys, and the pooled (normed, rotated) key of
+/// each of the first `nb` complete blocks, both in buffers with spare rows.
 struct QsaKeys {
     len: usize,
-    keys: Tensor,
+    buf: Tensor,
+    pooled: Tensor,
+    nb: usize,
+}
+
+/// Keys per bit of a selection bitmap (a QSA block), and blocks per u32 word.
+pub(crate) const SEL_KEYS_PER_BIT: usize = 4;
+const SEL_BITS: usize = 32;
+pub(crate) const SEL_KEYS_PER_WORD: usize = SEL_KEYS_PER_BIT * SEL_BITS;
+
+/// The keys a QSA pass keeps: row i (position `pos + i`) attends the blocks set in row i of `bits` (bit b of word w =
+/// keys 128w + 4b .. +4), causally. The attention kernels read it as is; `dense_mask` spells it out for the eager path.
+pub(crate) struct QsaSel {
+    pub(crate) bits: Tensor,
+    pub(crate) pos: usize,
+}
+
+impl QsaSel {
+    pub(crate) fn host_rows(&self) -> Result<Vec<Vec<u32>>> {
+        self.bits.to_vec2::<u32>()
+    }
+
+    /// Additive `(rows, kv_len)` mask in `dtype` on `device`: 0 where row i keeps the key and it is causal, -inf elsewhere.
+    pub(crate) fn dense_mask(&self, kv_len: usize, dtype: DType, device: &Device) -> Result<Tensor> {
+        let rows = self.host_rows()?;
+        let mut m = vec![f32::NEG_INFINITY; rows.len() * kv_len];
+        for (i, w) in rows.iter().enumerate() {
+            let p = self.pos + i;
+            for (key, x) in m[i * kv_len..][..kv_len].iter_mut().enumerate().take(p + 1) {
+                let blk = key / SEL_KEYS_PER_BIT;
+                if w[blk / SEL_BITS] >> (blk % SEL_BITS) & 1 != 0 {
+                    *x = 0.0;
+                }
+            }
+        }
+        Tensor::from_vec(m, (rows.len(), kv_len), device)?.to_dtype(dtype)
+    }
 }
 
 /// QSA: each query attends to the `budget / ratio` best blocks of `ratio` consecutive keys (scored by the indexer)
@@ -341,6 +390,8 @@ pub(crate) struct Qsa {
     inv_freq: Vec<f32>,
     eps: f64,
     keys: Mutex<HashMap<usize, QsaKeys>>,
+    /// `1 << b` for b < 32, (1, 1, 32) u32: packs a row's block flags into bitmap words
+    pow2: Tensor,
 }
 
 impl Qsa {
@@ -364,8 +415,8 @@ impl Qsa {
             Some(v) => v.to_vec()?.get(layer).map(int_u64).transpose()?.unwrap_or(0) as usize,
             None => 0,
         };
-        if ratio < 2 || budget % ratio != 0 {
-            candle_core::bail!("{ARCH}: layer {layer} has QSA ratio {ratio} for budget {budget}");
+        if ratio != SEL_KEYS_PER_BIT || budget % ratio != 0 {
+            candle_core::bail!("{ARCH}: layer {layer} has QSA ratio {ratio} for budget {budget} (the kernels take blocks of {SEL_KEYS_PER_BIT})");
         }
         let p = |s: &str| format!("blk.{layer}.indexer.{s}");
         let inv_freq = (0..rope_dims / 2).map(|j| rope_base.powf(-(2.0 * j as f32) / rope_dims as f32)).collect();
@@ -381,7 +432,13 @@ impl Qsa {
             inv_freq,
             eps,
             keys: Mutex::new(HashMap::new()),
+            pow2: Tensor::from_vec((0..SEL_BITS as u32).map(|b| 1u32 << b).collect::<Vec<_>>(), (1, 1, SEL_BITS), device)?,
         })
+    }
+
+    /// Keys a query sees before the selection drops any block.
+    pub(crate) fn dense_keys(&self) -> usize {
+        self.budget + self.ratio - 1
     }
 
     /// Whether the layer is in QSA (needs the indexer) given the file's compress ratio.
@@ -395,6 +452,27 @@ impl Qsa {
     fn rms(&self, x: &Tensor, w: &Tensor) -> Result<Tensor> {
         let inv = (x.sqr()?.mean_keepdim(D::Minus1)? + self.eps)?.sqrt()?.recip()?;
         x.broadcast_mul(&inv)?.broadcast_mul(w)
+    }
+
+    /// `rope` of pooled keys `x` `(n, head_dim)` at the first positions of blocks `b0 .. b0 + n`, from a device table of
+    /// block angles shared by the layers (no host upload per pass).
+    fn rope_blocks(&self, x: &Tensor, b0: usize) -> Result<Tensor> {
+        let n = x.dim(0)?;
+        let (cos, sin) = {
+            let mut tabs = BLOCK_ROPE.lock().expect("qsa rope table poisoned");
+            let key = (format!("{:?}", x.device().location()), self.ratio, self.inv_freq.iter().map(|f| f.to_bits()).collect::<Vec<_>>());
+            let have = tabs.get(&key).map_or(0, |(c, _)| c.dim(0).unwrap_or(0));
+            if have < b0 + n {
+                let rows = (b0 + n).div_ceil(ROPE_BLOCKS_STEP) * ROPE_BLOCKS_STEP;
+                let angles: Vec<f32> = (0..rows).flat_map(|b| self.inv_freq.iter().map(move |f| (b * self.ratio) as f32 * f)).collect();
+                let half = self.inv_freq.len();
+                let a = Tensor::from_vec(angles, (rows, half), x.device())?;
+                tabs.insert(key.clone(), (Tensor::cat(&[&a, &a], 1)?.cos()?, Tensor::cat(&[&a, &a], 1)?.sin()?));
+            }
+            let (c, s) = &tabs[&key];
+            (c.narrow(0, b0, n)?, s.narrow(0, b0, n)?)
+        };
+        self.rotate(x, &cos, &sin)
     }
 
     /// Rotate-half RoPE on the first dims of `x` `(rows, .., head_dim)` at `positions` (one per row).
@@ -416,71 +494,146 @@ impl Qsa {
         shape.push(2 * half);
         let cos = Tensor::from_vec(cos, shape.clone(), x.device())?;
         let sin = Tensor::from_vec(sin, shape, x.device())?;
+        self.rotate(x, &cos, &sin)
+    }
+
+    /// Rotate-half on the first `cos.dim(-1)` dims of `x`, `cos` / `sin` broadcasting over its rows.
+    fn rotate(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+        let half = self.inv_freq.len();
         let r = x.narrow(D::Minus1, 0, 2 * half)?;
         let rest = x.narrow(D::Minus1, 2 * half, self.head_dim - 2 * half)?;
         let (r1, r2) = (r.narrow(D::Minus1, 0, half)?, r.narrow(D::Minus1, half, half)?);
         let rot = Tensor::cat(&[&r2.neg()?, &r1], D::Minus1)?;
-        let r = (r.broadcast_mul(&cos)? + rot.broadcast_mul(&sin)?)?;
+        let r = (r.broadcast_mul(cos)? + rot.broadcast_mul(sin)?)?;
         Tensor::cat(&[&r, &rest], D::Minus1)
     }
 
+    /// Append the indexer keys of `h` `(1, t, e)` at positions `pos..` to `slot`'s (a longer state, rows of rejected
+    /// drafts, is cut back to `pos`) and, past the dense budget, pool the complete blocks not pooled yet; the slot's pooled
+    /// keys `(nb, head_dim)` (all `(pos + t) / ratio` complete blocks past the budget), `None` when it has no keys up to `pos`.
+    pub(crate) fn append_keys(&self, h: &Tensor, slot: usize, pos: usize) -> Result<Option<Tensor>> {
+        let t = h.dim(1)?;
+        let raw = self.k_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.head_dim))?;
+        let dev = raw.device();
+        let need = pos + t;
+        let nb = need / self.ratio;
+        let grow = |old: &Tensor, rows: usize, keep: usize| -> Result<Tensor> {
+            let b = Tensor::zeros((rows, self.head_dim), DType::F32, dev)?;
+            if keep > 0 {
+                b.slice_set(&old.narrow(0, 0, keep)?, 0, 0)?;
+            }
+            Ok(b)
+        };
+        let mut cache = self.keys.lock().expect("qsa keys poisoned");
+        let (buf, pooled, done) = match cache.remove(&slot).filter(|c| c.len >= pos) {
+            Some(c) => {
+                let done = c.nb.min(pos / self.ratio);
+                let buf = if c.buf.dim(0)? >= need { c.buf } else { grow(&c.buf, key_rows(need), pos)? };
+                let pooled = if c.pooled.dim(0)? >= nb { c.pooled } else { grow(&c.pooled, key_rows(need) / self.ratio, done)? };
+                (buf, pooled, done)
+            }
+            None if pos == 0 => (grow(&raw, key_rows(need), 0)?, grow(&raw, key_rows(need) / self.ratio, 0)?, 0),
+            None => return Ok(None),
+        };
+        // in place: views handed out earlier are only read within their own pass
+        buf.slice_set(&raw, 0, pos)?;
+        // pooled only once some query sees past the dense budget: short contexts never score blocks
+        let nb = if need > self.dense_keys() { nb } else { done };
+        if nb > done {
+            let n = nb - done;
+            let mean = buf.narrow(0, done * self.ratio, n * self.ratio)?.reshape((n, self.ratio, self.head_dim))?.mean(1)?;
+            pooled.slice_set(&self.rope_blocks(&self.rms(&mean, &self.k_norm)?, done)?, 0, done)?;
+        }
+        let out = pooled.narrow(0, 0, nb)?;
+        cache.insert(slot, QsaKeys { len: need, buf, pooled, nb });
+        Ok(Some(out))
+    }
+
     /// Append this pass's indexer keys, and when some query sees more than `budget + ratio - 1` keys return the
-    /// additive `(t, pos + t)` mask (causal and the block selection) in `dtype`; `None` means dense causal.
-    pub(crate) fn mask(&self, h: &Tensor, slot: usize, pos: usize, dtype: DType) -> Result<Option<Tensor>> {
+    /// pass's key selection; `None` means dense causal.
+    pub(crate) fn select(&self, h: &Tensor, slot: usize, pos: usize) -> Result<Option<QsaSel>> {
         let (b, t, _) = h.dims3()?;
         if b != 1 {
             candle_core::bail!("{ARCH}: QSA runs one sequence at a time");
         }
-        let raw = self.k_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.head_dim))?;
-        let mut cache = self.keys.lock().expect("qsa keys poisoned");
-        let prior = cache.remove(&slot).filter(|c| c.len == pos);
-        let keys = match prior {
-            Some(c) => Tensor::cat(&[&c.keys, &raw], 0)?,
-            None if pos == 0 => raw,
-            None => {
-                tracing::warn!("{ARCH}: QSA has no indexer keys for slot {slot} at position {pos}; attending densely");
-                return Ok(None);
-            }
+        let Some(pooled) = self.append_keys(h, slot, pos)? else {
+            tracing::warn!("{ARCH}: QSA has no indexer keys for slot {slot} at position {pos}; attending densely");
+            return Ok(None);
         };
         let l = pos + t;
-        cache.insert(slot, QsaKeys { len: l, keys: keys.clone() });
-        drop(cache);
         // TITAN_QSA=0: dense causal attention (debug comparison against the selection)
-        if l <= self.budget + self.ratio - 1 || !mistralrs_quant::titan_cfg::flag("TITAN_QSA", true) {
+        if l <= self.dense_keys() || !mistralrs_quant::titan_cfg::flag("TITAN_QSA", true) {
             return Ok(None);
         }
         let dev = h.device();
         let q = self.q_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.n_heads, self.head_dim))?;
         let q = self.rope(&self.rms(&q, &self.q_norm)?, &(pos..l).collect::<Vec<_>>())?;
-        let nb = l / self.ratio;
-        let pooled = keys.narrow(0, 0, nb * self.ratio)?.reshape((nb, self.ratio, self.head_dim))?.mean(1)?;
-        let starts: Vec<usize> = (0..nb).map(|j| j * self.ratio).collect();
-        let pooled = self.rope(&self.rms(&pooled, &self.k_norm)?, &starts)?; // (nb, head_dim)
-        let scores = q.reshape((t * self.n_heads, self.head_dim))?.matmul(&pooled.t()?)?.relu()?;
-        let scores = (scores.reshape((t, self.n_heads, nb))?.sum(1)? / (self.head_dim as f64).sqrt())?; // (t, nb)
+        let nb = pooled.dim(0)?;
+        let words = l.div_ceil(SEL_KEYS_PER_WORD);
+        let nbp = words * SEL_BITS;
         let top = self.budget / self.ratio;
-        // blocks a row cannot see (beyond its own complete blocks) score -inf
-        let nb_row: Vec<f32> = (0..t).map(|i| ((pos + i + 1) / self.ratio) as f32).collect();
-        let nb_row = Tensor::from_vec(nb_row, (t, 1), dev)?;
         let block_ids = Tensor::arange(0f32, nb as f32, dev)?.unsqueeze(0)?;
-        let valid = block_ids.broadcast_lt(&nb_row)?;
-        let neg = Tensor::full(f32::NEG_INFINITY, (t, nb), dev)?;
-        let scores = valid.where_cond(&scores, &neg)?;
-        // k-th best score per row (rows with fewer blocks keep all of them)
-        let sorted = scores.sort_last_dim(false)?.0;
-        let k_row: Vec<u32> = (0..t).map(|i| (((pos + i + 1) / self.ratio).min(top).max(1) - 1) as u32).collect();
-        let thr = sorted.gather(&Tensor::from_vec(k_row, (t, 1), dev)?, 1)?;
-        let chosen = scores.broadcast_ge(&thr)?.mul(&valid)?; // (t, nb) u8
-        let tok = chosen.unsqueeze(2)?.repeat((1, 1, self.ratio))?.reshape((t, nb * self.ratio))?;
-        let tok = if nb * self.ratio < l { Tensor::cat(&[&tok, &Tensor::zeros((t, l - nb * self.ratio), DType::U8, dev)?], 1)? } else { tok };
-        // the tail: keys at or after the row's last complete block, up to the row itself
-        let cols = Tensor::arange(0f32, l as f32, dev)?.unsqueeze(0)?;
-        let tail_from = (nb_row * self.ratio as f64)?;
-        let row_pos = Tensor::from_vec((0..t).map(|i| (pos + i) as f32).collect::<Vec<_>>(), (t, 1), dev)?;
-        let tail = cols.broadcast_ge(&tail_from)?.mul(&cols.broadcast_le(&row_pos)?)?;
-        let allowed = (tok + tail)?.gt(0u8)?;
-        let zero = Tensor::zeros((t, l), dtype, dev)?;
-        let ninf = Tensor::full(f32::NEG_INFINITY, (t, l), dev)?.to_dtype(dtype)?;
-        Ok(Some(allowed.where_cond(&zero, &ninf)?))
+        let padded_ids = Tensor::arange(0f32, nbp as f32, dev)?.unsqueeze(0)?;
+        let neg = Tensor::full(f32::NEG_INFINITY, (1, 1), dev)?;
+        let bits = Tensor::zeros((t, words), DType::U32, dev)?;
+        // built in row blocks: the scores are (rows * heads, nb) f32, 128 MiB per 256 rows at 128k keys
+        for r0 in (0..t).step_by(MASK_ROWS) {
+            let r = MASK_ROWS.min(t - r0);
+            let qr = q.narrow(0, r0, r)?.reshape((r * self.n_heads, self.head_dim))?;
+            let scores = qr.matmul(&pooled.t()?)?.relu()?;
+            let scores = (scores.reshape((r, self.n_heads, nb))?.sum(1)? / (self.head_dim as f64).sqrt())?; // (r, nb)
+            // blocks a row cannot see (beyond its own complete blocks) score -inf
+            let nb_row: Vec<f32> = (r0..r0 + r).map(|i| ((pos + i + 1) / self.ratio) as f32).collect();
+            let nb_row = Tensor::from_vec(nb_row, (r, 1), dev)?;
+            let valid = block_ids.broadcast_lt(&nb_row)?;
+            let scores = valid.where_cond(&scores, &neg.broadcast_as((r, nb))?)?;
+            // k-th best score per row (rows with fewer blocks keep all of them)
+            let sorted = top_sorted(&scores, top)?;
+            let k_row: Vec<u32> = (r0..r0 + r).map(|i| (((pos + i + 1) / self.ratio).min(top).max(1) - 1) as u32).collect();
+            let thr = sorted.gather(&Tensor::from_vec(k_row, (r, 1), dev)?, 1)?;
+            let chosen = scores.broadcast_ge(&thr)?.mul(&valid)?; // (r, nb) u8
+            let chosen = Tensor::cat(&[&chosen, &Tensor::zeros((r, nbp - nb), DType::U8, dev)?], 1)?;
+            // the tail: the row's incomplete block (empty when the row ends a block, causality covers that)
+            let tail = padded_ids.broadcast_eq(&nb_row)?;
+            let keep = (chosen + tail)?.gt(0u8)?.to_dtype(DType::U32)?.reshape((r, words, SEL_BITS))?;
+            bits.slice_set(&keep.broadcast_mul(&self.pow2)?.sum(2)?, 0, r0)?;
+        }
+        Ok(Some(QsaSel { bits, pos }))
     }
+}
+
+/// Block RoPE angle tables (cos, sin) `(blocks, rope dims)` by device, block size and frequencies, shared by the layers.
+type RopeTables = HashMap<(String, usize, Vec<u32>), (Tensor, Tensor)>;
+static BLOCK_ROPE: std::sync::LazyLock<Mutex<RopeTables>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Block RoPE tables grow in steps of this many blocks (16k positions at 4 per block).
+const ROPE_BLOCKS_STEP: usize = 4096;
+
+/// QSA key buffers grow in steps of this many rows (2 MiB per layer): one copy per 4096 decoded tokens, little slack.
+const KEY_ROWS_STEP: usize = 4096;
+
+fn key_rows(need: usize) -> usize {
+    need.div_ceil(KEY_ROWS_STEP) * KEY_ROWS_STEP
+}
+
+/// Query rows per block of the QSA selection.
+const MASK_ROWS: usize = 256;
+
+/// Widest row candle's CUDA sort takes (it sorts a power-of-two padded row in 48 KiB of shared memory).
+const SORT_MAX_COLS: usize = 8192;
+
+/// Each row of `(t, n)` scores sorted descending, at least its best `top` (all of it when `n <= SORT_MAX_COLS`).
+/// Wider rows sort in segments and keep each segment's best `top`: the row's best `top` are among them.
+fn top_sorted(scores: &Tensor, top: usize) -> Result<Tensor> {
+    let n = scores.dim(1)?;
+    if n <= SORT_MAX_COLS {
+        return Ok(scores.contiguous()?.sort_last_dim(false)?.0);
+    }
+    let mut best = Vec::new();
+    for start in (0..n).step_by(SORT_MAX_COLS) {
+        let len = SORT_MAX_COLS.min(n - start);
+        let seg = scores.narrow(1, start, len)?.contiguous()?.sort_last_dim(false)?.0;
+        best.push(seg.narrow(1, 0, top.min(len))?);
+    }
+    top_sorted(&Tensor::cat(&best, 1)?, top)
 }
