@@ -437,6 +437,99 @@ pub mod kernels {
         let ov = if ob.is_null() { *o.add(r * e + j) } else { f32::from_bits((*ob.add(r * e + j) as u32) << 16) };
         *y.add(i) = float::add_rn_f32(*x.add(i), float::mul_rn_f32(ov, *w.add(r * hc + g)));
     }
+
+    const Q8_0_BYTES: usize = 34;
+    const Q8_0_BLOCK: usize = 32;
+    /// Values a thread takes per step (two u16 loads; a block's quants are only 2-byte aligned).
+    const MV_VEC: usize = 4;
+
+    /// y[r, o] = sum_k w[o, k] * x[r, k] for a Q8_0 `w` `(n, k)` and `rows` <= R f32 rows of `x`: the f32 products of
+    /// the dequantized weights (no activation quantization). Each output's K is split over `tpr` threads (power of
+    /// two, 32..=256) in groups of MV_VEC values: thread j takes groups j, j + tpr, .. (fma per row), then a warp
+    /// butterfly and the warps' sums in order, so the result does not depend on the launch. block 256 = 256 / tpr
+    /// outputs, grid ceil(n / that).
+    #[inline(always)]
+    unsafe fn q8_0_matvec<const R: usize>(w: *const u8, x: *const f32, y: *mut f32, n: u32, k: u32, rows: u32, tpr: u32) {
+        static mut SH: SharedArray<f32, 64> = SharedArray::UNINIT;
+        let sh = SharedArray::as_raw_mut_ptr(&raw mut SH);
+        let tid = thread::threadIdx_x() as usize;
+        let tpr = tpr as usize;
+        let (sub, local) = (tid % tpr, tid / tpr);
+        let per_block = thread::blockDim_x() as usize / tpr;
+        let out = thread::blockIdx_x() as usize * per_block + local;
+        let (n, k, rows) = (n as usize, k as usize, rows as usize);
+        let mut acc = [0f32; R];
+        if out < n {
+            let rb = w.add(out * (k / Q8_0_BLOCK) * Q8_0_BYTES);
+            let groups = k / MV_VEC;
+            let mut g = sub;
+            while g < groups {
+                let e = g * MV_VEC;
+                let blk = rb.add((e / Q8_0_BLOCK) * Q8_0_BYTES);
+                let dbits = *(blk as *const u16);
+                let d: f32;
+                ptx_asm!("cvt.f32.f16 %0, %1;", out("=f") d, in("h") dbits, options(register_only));
+                let qp = blk.add(2 + e % Q8_0_BLOCK) as *const u16;
+                let (lo, hi) = (*qp, *qp.add(1));
+                let q = [(lo & 0xff) as u8 as i8, (lo >> 8) as u8 as i8, (hi & 0xff) as u8 as i8, (hi >> 8) as u8 as i8];
+                let mut v = 0usize;
+                while v < MV_VEC {
+                    let wv = float::mul_rn_f32(d, q[v] as f32);
+                    let mut r = 0usize;
+                    while r < R {
+                        if r < rows {
+                            acc[r] = float::fma_rn_f32(wv, *x.add(r * k + e + v), acc[r]);
+                        }
+                        r += 1;
+                    }
+                    v += 1;
+                }
+                g += tpr;
+            }
+        }
+        let (warp, lane) = (tid / 32, tid % 32);
+        let wpr = tpr / 32;
+        let mut r = 0usize;
+        while r < R {
+            let s = warp_sum(acc[r]);
+            if wpr > 1 {
+                if lane == 0 {
+                    *sh.add(warp) = s;
+                }
+                thread::sync_threads();
+                if sub == 0 && out < n && r < rows {
+                    let mut t = *sh.add(warp);
+                    let mut i = 1usize;
+                    while i < wpr {
+                        t = float::add_rn_f32(t, *sh.add(warp + i));
+                        i += 1;
+                    }
+                    *y.add(r * n + out) = t;
+                }
+                thread::sync_threads();
+            } else if sub == 0 && out < n && r < rows {
+                *y.add(r * n + out) = s;
+            }
+            r += 1;
+        }
+    }
+
+    #[kernel]
+    pub unsafe fn titan_q8_0_matvec_r1(w: *const u8, x: *const f32, y: *mut f32, n: u32, k: u32, rows: u32, tpr: u32) {
+        q8_0_matvec::<1>(w, x, y, n, k, rows, tpr)
+    }
+    #[kernel]
+    pub unsafe fn titan_q8_0_matvec_r2(w: *const u8, x: *const f32, y: *mut f32, n: u32, k: u32, rows: u32, tpr: u32) {
+        q8_0_matvec::<2>(w, x, y, n, k, rows, tpr)
+    }
+    #[kernel]
+    pub unsafe fn titan_q8_0_matvec_r4(w: *const u8, x: *const f32, y: *mut f32, n: u32, k: u32, rows: u32, tpr: u32) {
+        q8_0_matvec::<4>(w, x, y, n, k, rows, tpr)
+    }
+    #[kernel]
+    pub unsafe fn titan_q8_0_matvec_r8(w: *const u8, x: *const f32, y: *mut f32, n: u32, k: u32, rows: u32, tpr: u32) {
+        q8_0_matvec::<8>(w, x, y, n, k, rows, tpr)
+    }
 }
 
 fn main() {

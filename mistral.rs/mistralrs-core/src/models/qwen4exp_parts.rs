@@ -21,6 +21,43 @@ const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13
 const IQ4NL_BLOCK: usize = 32;
 const IQ4NL_BYTES: usize = 18;
 
+/// A projection and its quantized weight (for `fused::q8_0_matvec`).
+struct Proj {
+    m: Arc<dyn QuantMethod>,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    q: Arc<candle_core::quantized::QTensor>,
+}
+
+impl Proj {
+    fn load(q: candle_core::quantized::QTensor) -> Result<Self> {
+        let q = Arc::new(q);
+        let m: Arc<dyn QuantMethod> = Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf { q_weight: q.clone(), b: None })?);
+        Ok(Self { m, q })
+    }
+
+    /// `x @ w.T` as f32.
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let Some(y) = fused::q8_0_matvec(&self.q, x)? {
+            if titan_fused_check_on() {
+                let exact = x.broadcast_matmul(&self.q.dequantize(x.device())?.to_dtype(DType::F32)?.t()?)?;
+                let rel = |a: &Tensor| -> Result<f32> {
+                    Ok((((a - &exact)?.sqr()?.sum_all()?.to_scalar::<f32>()?) / exact.sqr()?.sum_all()?.to_scalar::<f32>()?).sqrt())
+                };
+                let stock = self.m.forward(x)?.to_dtype(DType::F32)?;
+                tracing::info!("{ARCH} q8_0 matvec check {:?}: relative L2 vs f32 exact: split-K {:.2e}, stock {:.2e}", x.dims(), rel(&y)?, rel(&stock)?);
+            }
+            return Ok(y);
+        }
+        self.m.forward(x)?.to_dtype(DType::F32)
+    }
+}
+
+#[cfg(feature = "cuda")]
+fn titan_fused_check_on() -> bool {
+    crate::models::quantized_qwen35_moe::titan_fused_check()
+}
+
 fn linear(q: candle_core::quantized::QTensor) -> Result<Arc<dyn QuantMethod>> {
     Ok(Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf { q_weight: Arc::new(q), b: None })?))
 }
@@ -121,6 +158,61 @@ mod fused {
             tracing::warn!("{ARCH} fused check: {name} {n} of {} differ, first at {first}: {x:?} vs {y:?}", a.len());
         }
         Ok(())
+    }
+
+    /// `TITAN_HC_MATVEC` (default on): `q8_0_matvec`.
+    fn hc_matvec_on() -> bool {
+        static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+        *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_HC_MATVEC", true))
+    }
+
+    /// Most rows the `titan_q8_0_matvec_r*` kernels take.
+    const MATVEC_ROWS: usize = 8;
+    /// Values per thread step of those kernels (their MV_VEC), and the fewest steps a thread is given.
+    const MATVEC_VEC: usize = 4;
+    const MATVEC_MIN_STEPS: usize = 2;
+    const MATVEC_BLOCK: u32 = 256;
+    /// Q8_0 values per block.
+    const Q8_0_BLOCK: usize = 32;
+
+    /// `x @ w.T` f32 for a Q8_0 `w` `(n, k)` and at most `MATVEC_ROWS` f32 rows: K split over up to 256 threads per
+    /// output (the stock matvec gives a 260-output, K = 8192 projection one warp per output). `None` elsewhere.
+    pub(super) fn q8_0_matvec(w: &candle_core::quantized::QTensor, x: &Tensor) -> Result<Option<Tensor>> {
+        let (n, k) = match w.shape().dims() {
+            &[n, k] => (n, k),
+            _ => return Ok(None),
+        };
+        let rows = x.elem_count() / k.max(1);
+        if !hc_matvec_on() || w.dtype() != GgmlDType::Q8_0 || !usable(&[x]) || x.dim(D::Minus1)? != k || rows == 0
+            || rows > MATVEC_ROWS || k % Q8_0_BLOCK != 0
+        {
+            return Ok(None);
+        }
+        let x = x.contiguous()?;
+        let d = dev(&x)?;
+        let tpr = (k / MATVEC_VEC / MATVEC_MIN_STEPS).next_power_of_two().clamp(32, MATVEC_BLOCK as usize) as u32;
+        let name = match rows {
+            1 => "titan_q8_0_matvec_r1",
+            2 => "titan_q8_0_matvec_r2",
+            3 | 4 => "titan_q8_0_matvec_r4",
+            _ => "titan_q8_0_matvec_r8",
+        };
+        let per_block = MATVEC_BLOCK / tpr;
+        let y = unsafe { d.alloc::<f32>(rows * n)? };
+        let f = d.get_or_load_custom_func(name, "titan_fused_oxide", TITAN_FUSED_PTX)?;
+        let (pw, px, py) = (w.device_ptr()? as u64, addr(&x)?, y.device_ptr(&d.cuda_stream()).0);
+        let (n32, k32, r32) = (n as u32, k as u32, rows as u32);
+        let mut b = f.builder();
+        b.arg(&pw).arg(&px).arg(&py).arg(&n32).arg(&k32).arg(&r32).arg(&tpr);
+        let cfg = LaunchConfig {
+            grid_dim: ((n as u32).div_ceil(per_block), 1, 1),
+            block_dim: (MATVEC_BLOCK, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
+        let mut dims = x.dims().to_vec();
+        *dims.last_mut().expect("rank > 0") = n;
+        Ok(Some(wrap(y, &d, &dims)))
     }
 
     pub(super) fn grouped_rms(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
@@ -246,8 +338,8 @@ fn grouped_rms_ops(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor
 /// mixer) the weights that scatter the sub-block output back into the streams.
 pub(crate) struct HcMix {
     norm: Tensor,
-    down: Arc<dyn QuantMethod>,
-    up: Arc<dyn QuantMethod>,
+    down: Proj,
+    up: Proj,
     hc: usize,
     low_rank: usize,
     inject: bool,
@@ -267,14 +359,14 @@ impl HcMix {
         let norm = f32_tensor(ct, &format!("{prefix}_norm.weight"), device)?.flatten_all()?;
         let merged = format!("{prefix}_down_inject.weight");
         let (down, inject) = if ct.has_tensor(&merged) {
-            (linear(ct.tensor(&merged, device)?)?, true)
+            (Proj::load(ct.tensor(&merged, device)?)?, true)
         } else {
             if ct.has_tensor(&format!("{prefix}_inject.weight")) {
                 candle_core::bail!("{prefix}: separate hc down / inject weights are not supported, re-convert with merges");
             }
-            (linear(ct.tensor(&format!("{prefix}_down.weight"), device)?)?, false)
+            (Proj::load(ct.tensor(&format!("{prefix}_down.weight"), device)?)?, false)
         };
-        let up = linear(ct.tensor(&format!("{prefix}_up.weight"), device)?)?;
+        let up = Proj::load(ct.tensor(&format!("{prefix}_up.weight"), device)?)?;
         Ok(Self { norm, down, up, hc, low_rank, inject, eps })
     }
 
@@ -285,16 +377,16 @@ impl HcMix {
         let xn = grouped_rms(x, &self.norm, self.hc, self.eps)?;
         #[cfg(feature = "cuda")]
         if fused::usable(&[&xn]) {
-            let li = self.down.forward(&xn)?.to_dtype(DType::F32)?;
+            let li = self.down.forward(&xn)?;
             let (lo, inject) = fused::gates(&li, self.low_rank, self.hc, self.inject)?;
-            let glogit = self.up.forward(&lo)?.to_dtype(DType::F32)?;
+            let glogit = self.up.forward(&lo)?;
             if let Some(mixed) = fused::mix(&xn, &glogit, self.hc)? {
                 return Ok((mixed, inject));
             }
         }
-        let li = (self.down.forward(&xn)?.to_dtype(DType::F32)? / self.hc as f64)?;
+        let li = (self.down.forward(&xn)? / self.hc as f64)?;
         let lo = candle_nn::ops::silu(&li.narrow(2, 0, self.low_rank)?.contiguous()?)?;
-        let gate = candle_nn::ops::sigmoid(&self.up.forward(&lo)?.to_dtype(DType::F32)?)?;
+        let gate = candle_nn::ops::sigmoid(&self.up.forward(&lo)?)?;
         let mixed = (pow2_sum(&(xn * gate)?.reshape((b, t, self.hc, e))?, 2)? / self.hc as f64)?;
         let inject = if self.inject {
             let logits = li.narrow(2, self.low_rank, self.hc)?.contiguous()?;
