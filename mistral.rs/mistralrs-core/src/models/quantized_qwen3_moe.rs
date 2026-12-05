@@ -426,7 +426,8 @@ pub(crate) fn load_experts<R: std::io::Seek + std::io::Read>(
                     Ok((info.shape.dims3()?, info.ggml_dtype, ct.tensor_mapped(n)))
                 })
                 .collect::<Result<Vec<_>>>()?;
-            if mapped.iter().all(|(_, dtype, m)| m.is_some() && TieredExperts::supports(*dtype)) {
+            // the file can be mapped for another reason (qwen4exp's PLE table): owned host experts unless TITAN_TIERED_MMAP
+            if TieredExperts::mmap_enabled() && mapped.iter().all(|(_, dtype, m)| m.is_some() && TieredExperts::supports(*dtype)) {
                 let [g, u, d] = [(0, "gate"), (1, "up"), (2, "down")].map(|(i, proj)| {
                     let (shape, dtype, m) = &mapped[i];
                     let (map, offset) = m.clone().expect("checked");

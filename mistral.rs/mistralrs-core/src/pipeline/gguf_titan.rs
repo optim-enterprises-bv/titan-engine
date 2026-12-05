@@ -140,6 +140,10 @@ const AUTO_PREFIX_CACHE_MIB: &str = "6144";
 const AUTO_PREFIX_CACHE_ENTRIES: &str = "4";
 /// Models whose files exceed this share of RAM keep host experts in the GGUF mmap and stream them for prefill.
 const AUTO_MMAP_RAM_SHARE: f64 = 0.6;
+/// Tensors read in place from the mmap whatever the expert placement (qwen4exp's 11.5 GB PLE table), left out of the
+/// file size `AUTO_MMAP_RAM_SHARE` is compared with: owned, page-locked host experts stream to the staging ring by DMA,
+/// mapped ones are re-read from the file every prompt chunk (Qwen4-35B-A3B 30k prompt 35 s -> 16 s).
+const ALWAYS_MAPPED: &[&str] = &["per_layer_token_embd.weight"];
 /// VRAM headroom (MiB) kept next to the weights and KV when deciding whether KV goes to host RAM.
 const AUTO_KV_HEADROOM_MIB: u64 = 1536;
 /// VRAM kept free (prompt chunks, kernel workspaces) when sizing the context of a model that cannot offload layers.
@@ -182,6 +186,17 @@ fn auto_settings(arch: &str, paths: &dyn ModelPaths, device: &Device, max_seq_le
         return Ok(std::collections::HashMap::new());
     };
     let file_bytes: u64 = files.iter().filter_map(|f| std::fs::metadata(f).ok()).map(|m| m.len()).sum();
+    let always_mapped: u64 = files
+        .iter()
+        .filter_map(|f| candle_core::quantized::gguf_file::Content::read(&mut std::fs::File::open(f).ok()?).ok())
+        .flat_map(|c| {
+            c.tensor_infos
+                .iter()
+                .filter(|(n, _)| ALWAYS_MAPPED.contains(&n.as_str()))
+                .map(|(_, i)| (i.shape.elem_count() / i.ggml_dtype.block_size() * i.ggml_dtype.type_size()) as u64)
+                .collect::<Vec<_>>()
+        })
+        .sum();
     let mut file = std::fs::File::open(first)?;
     let content = candle_core::quantized::gguf_file::Content::read(&mut file)
         .map_err(|e| anyhow::anyhow!("reading GGUF header of {}: {e}", first.display()))?;
@@ -226,7 +241,7 @@ fn auto_settings(arch: &str, paths: &dyn ModelPaths, device: &Device, max_seq_le
         if let Some(p) = candidates.iter().find(|p| p.is_file()) {
             put("TITAN_TIERED_PROFILE", &p.display().to_string());
         }
-        if ram > 0 && file_bytes as f64 > AUTO_MMAP_RAM_SHARE * ram as f64 {
+        if ram > 0 && file_bytes.saturating_sub(always_mapped) as f64 > AUTO_MMAP_RAM_SHARE * ram as f64 {
             // measured on the 125B (78.5 GB, 30 GB RAM): 2048-token chunks stream each expert once per chunk, and the
             // 1536 MiB reserve ran a 6k prompt out of memory next to the staging ring
             put("TITAN_TIERED_MMAP", "1");
