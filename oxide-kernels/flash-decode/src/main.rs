@@ -149,6 +149,12 @@ pub mod kernels {
         (a, b)
     }
     #[inline(always)]
+    pub unsafe fn ldg_u32(p: *const u32) -> u32 {
+        let r: u32;
+        ptx_asm!("ld.global.nc.u32 %0, [%1];", out("=r") r, in("l") p as u64);
+        r
+    }
+    #[inline(always)]
     pub unsafe fn ldg_u8(p: *const u8) -> u16 {
         let r: u16;
         ptx_asm!("ld.global.nc.u8 %0, [%1];", out("=h") r, in("l") p as u64);
@@ -207,10 +213,10 @@ pub mod kernels {
     /// query index `r * n_heads + hd`.
     #[device]
     #[inline(always)]
-    pub unsafe fn split<const G: usize, const FP8: bool>(
+    pub unsafe fn split<const G: usize, const FP8: bool, const SEL: bool>(
         q: *const u16, k: *const u8, v: *const u8, part: *mut f32, meta: *mut f32, scale: f32,
         n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
-        q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64,
+        q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64, sel: *const u32, sel_ws: i32,
     ) {
         static mut SMEM: SharedArray<f32, 9504, 16> = SharedArray::UNINIT;
         let sm = SharedArray::as_raw_mut_ptr(&raw mut SMEM);
@@ -253,6 +259,21 @@ pub mod kernels {
 
         let mut t0 = c0;
         while t0 < c1 {
+            // SEL: a tile is one bitmap word per row (bit b = keys 4b..4b+4 of the tile); a tile no row selects
+            // is skipped, which leaves every query's state exactly as masking all its keys would
+            let wi = (t0 >> 7) as usize;
+            if SEL {
+                let mut any = 0u32;
+                let mut r = 0;
+                while r < n_rows {
+                    any |= ldg_u32(sel.add(r as usize * sel_ws as usize + wi));
+                    r += 1;
+                }
+                if any == 0 {
+                    t0 += TILE;
+                    continue;
+                }
+            }
             // ---- phase A: scores. Key t0 + tid/2; thread `half` takes 16-byte chunks 2i + half.
             let key = t0 + (tid >> 1);
             let mut s = [0f32; G];
@@ -299,7 +320,12 @@ pub mod kernels {
                 let o = warp::shuffle_xor_f32_sync(0xffff_ffff, s[j], 1);
                 let tot = add(s[j], o);
                 let len = lds(sb + w(OFF_LEN + j as u32)).to_bits() as i32;
-                s[j] = if key < len { tot } else { NEG_INF };
+                let mut seen = key < len;
+                if SEL && seen {
+                    let wd = ldg_u32(sel.add((j as i32 / n_rep) as usize * sel_ws as usize + wi));
+                    seen = (wd >> ((key & 127) >> 2)) & 1 != 0;
+                }
+                s[j] = if seen { tot } else { NEG_INF };
                 let mut m = s[j];
                 m = fmaxf(m, warp::shuffle_xor_f32_sync(0xffff_ffff, m, 16));
                 m = fmaxf(m, warp::shuffle_xor_f32_sync(0xffff_ffff, m, 8));
@@ -483,7 +509,7 @@ pub mod kernels {
         n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
         q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64,
     ) {
-        split::<8, false>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs)
+        split::<8, false, false>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, core::ptr::null(), 0)
     }
     /// `flash_decode_split_g8` over an F8E4M3 KV cache (strides in elements): each key and value is converted to
     /// f32 exactly where the bf16 kernel widens its bf16, so it equals that kernel on the cache cast to bf16.
@@ -493,7 +519,7 @@ pub mod kernels {
         n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
         q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64,
     ) {
-        split::<8, true>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs)
+        split::<8, true, false>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, core::ptr::null(), 0)
     }
     #[kernel]
     pub unsafe fn flash_decode_split_g16(
@@ -501,7 +527,7 @@ pub mod kernels {
         n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
         q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64,
     ) {
-        split::<16, false>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs)
+        split::<16, false, false>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, core::ptr::null(), 0)
     }
     /// `flash_decode_split_g16` over an F8E4M3 KV cache (strides in elements): each key and value is converted to
     /// f32 exactly where the bf16 kernel widens its bf16, so it equals that kernel on the cache cast to bf16.
@@ -511,7 +537,7 @@ pub mod kernels {
         n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
         q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64,
     ) {
-        split::<16, true>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs)
+        split::<16, true, false>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, core::ptr::null(), 0)
     }
     #[kernel]
     pub unsafe fn flash_decode_split_g24(
@@ -519,7 +545,7 @@ pub mod kernels {
         n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
         q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64,
     ) {
-        split::<24, false>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs)
+        split::<24, false, false>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, core::ptr::null(), 0)
     }
     /// `flash_decode_split_g24` over an F8E4M3 KV cache (strides in elements): each key and value is converted to
     /// f32 exactly where the bf16 kernel widens its bf16, so it equals that kernel on the cache cast to bf16.
@@ -529,9 +555,69 @@ pub mod kernels {
         n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
         q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64,
     ) {
-        split::<24, true>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs)
+        split::<24, true, false>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, core::ptr::null(), 0)
     }
 
+    /// `flash_decode_split_g8` attending only the keys `sel` keeps: row r's bitmap at `sel + r * sel_ws`, bit b of
+    /// word w = keys 128w + 4b .. +4 (QSA blocks).
+    #[kernel]
+    pub unsafe fn flash_decode_split_g8_sel(
+        q: *const u16, k: *const u16, v: *const u16, part: *mut f32, meta: *mut f32, scale: f32,
+        n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
+        q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64, sel: *const u32, sel_ws: i32,
+    ) {
+        split::<8, false, true>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, sel, sel_ws)
+    }
+    /// `flash_decode_split_g8_fp8` attending only the keys `sel` keeps: row r's bitmap at `sel + r * sel_ws`, bit b of
+    /// word w = keys 128w + 4b .. +4 (QSA blocks).
+    #[kernel]
+    pub unsafe fn flash_decode_split_g8_fp8_sel(
+        q: *const u16, k: *const u8, v: *const u8, part: *mut f32, meta: *mut f32, scale: f32,
+        n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
+        q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64, sel: *const u32, sel_ws: i32,
+    ) {
+        split::<8, true, true>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, sel, sel_ws)
+    }
+    /// `flash_decode_split_g16` attending only the keys `sel` keeps: row r's bitmap at `sel + r * sel_ws`, bit b of
+    /// word w = keys 128w + 4b .. +4 (QSA blocks).
+    #[kernel]
+    pub unsafe fn flash_decode_split_g16_sel(
+        q: *const u16, k: *const u16, v: *const u16, part: *mut f32, meta: *mut f32, scale: f32,
+        n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
+        q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64, sel: *const u32, sel_ws: i32,
+    ) {
+        split::<16, false, true>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, sel, sel_ws)
+    }
+    /// `flash_decode_split_g16_fp8` attending only the keys `sel` keeps: row r's bitmap at `sel + r * sel_ws`, bit b of
+    /// word w = keys 128w + 4b .. +4 (QSA blocks).
+    #[kernel]
+    pub unsafe fn flash_decode_split_g16_fp8_sel(
+        q: *const u16, k: *const u8, v: *const u8, part: *mut f32, meta: *mut f32, scale: f32,
+        n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
+        q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64, sel: *const u32, sel_ws: i32,
+    ) {
+        split::<16, true, true>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, sel, sel_ws)
+    }
+    /// `flash_decode_split_g24` attending only the keys `sel` keeps: row r's bitmap at `sel + r * sel_ws`, bit b of
+    /// word w = keys 128w + 4b .. +4 (QSA blocks).
+    #[kernel]
+    pub unsafe fn flash_decode_split_g24_sel(
+        q: *const u16, k: *const u16, v: *const u16, part: *mut f32, meta: *mut f32, scale: f32,
+        n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
+        q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64, sel: *const u32, sel_ws: i32,
+    ) {
+        split::<24, false, true>(q, k as *const u8, v as *const u8, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, sel, sel_ws)
+    }
+    /// `flash_decode_split_g24_fp8` attending only the keys `sel` keeps: row r's bitmap at `sel + r * sel_ws`, bit b of
+    /// word w = keys 128w + 4b .. +4 (QSA blocks).
+    #[kernel]
+    pub unsafe fn flash_decode_split_g24_fp8_sel(
+        q: *const u16, k: *const u8, v: *const u8, part: *mut f32, meta: *mut f32, scale: f32,
+        n_rep: i32, n_heads: i32, kv_total: i32, n_rows: i32, chunk: i32, nchunks: i32,
+        q_hs: i32, q_rs: i32, k_hs: u64, v_hs: u64, sel: *const u32, sel_ws: i32,
+    ) {
+        split::<24, true, true>(q, k, v, part, meta, scale, n_rep, n_heads, kv_total, n_rows, chunk, nchunks, q_hs, q_rs, k_hs, v_hs, sel, sel_ws)
+    }
     /// Merge row r's chunks `0..ceil(len_r / chunk)` in chunk order (flash_attn_combine_results) and
     /// write bf16 `out[r * out_rs + head * out_hs + d]`. grid (n_heads, n_rows), block 256.
     #[kernel]

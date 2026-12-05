@@ -28,7 +28,7 @@ use crate::pipeline::text_models_inputs_processor::PagedAttentionInputMetadata;
 use crate::pipeline::{
     EitherCache, ForwardMaskCache, KvCache, ModelForwardContext, RecurrentBatchKind, RecurrentMetadata,
 };
-use super::qwen4exp_parts::{self as q4x, HcMix, Ple, Qsa};
+use super::qwen4exp_parts::{self as q4x, HcMix, Ple, Qsa, QsaSel};
 use crate::utils::gguf_metadata::ContentMetadata;
 use crate::utils::model_config as ModelConfig;
 use crate::utils::progress::{new_multi_progress, NiceProgressBar};
@@ -501,8 +501,6 @@ impl QEmbedding {
 }
 
 struct FullAttention {
-    /// a custom mask carries more than causality (qwen4exp QSA): never take the mask-free flash prefill
-    exact_mask: bool,
     wq: Arc<dyn QuantMethod>,
     wk: Arc<dyn QuantMethod>,
     wv: Arc<dyn QuantMethod>,
@@ -526,6 +524,7 @@ impl FullAttention {
         kv_cache: &mut KvCache,
         ctx: &mut ModelForwardContext<'_>,
         layer_idx: usize,
+        sel: Option<&QsaSel>,
     ) -> Result<Tensor> {
         // IMRoPE: text uses 1D positions (t == h == w, partial NEOX); a vision prefill supplies
         // 3D [3, n] mrope positions (Qwen3-VL), applied per mrope-section in forward_with.
@@ -568,9 +567,10 @@ impl FullAttention {
             },
             None => {
                 let (k, v) = kv_cache.append_raw(k, v)?;
-                match kv_cache.host_parts()? {
-                    Some((hk, hv)) => self.attend_split(q, &k, &v, &hk, &hv),
-                    None => self.attend(q, &k, &v, mask, Some(ctx.flash_params())),
+                match (kv_cache.host_parts()?, sel) {
+                    (Some((hk, hv)), _) => self.attend_split(q, &k, &v, &hk, &hv),
+                    (None, Some(sel)) => self.attend_sel(q, &k, &v, sel, Some(ctx.flash_params())),
+                    (None, None) => self.attend(q, &k, &v, mask, Some(ctx.flash_params())),
                 }
             }
         })
@@ -628,7 +628,6 @@ impl FullAttention {
             return self.attend(q, &k, &v, mask, flash_params);
         }
         if matches!(mask, AttentionMask::Custom(_))
-            && !self.exact_mask
             && rows > MTP_CATCHUP_MAX_ROWS
             && crate::attention::flash_prefill_wanted(rows, k.dim(2)?)
             && crate::attention::flash_prefill_supported(q, k, v, &self.sdpa_params)
@@ -641,6 +640,41 @@ impl FullAttention {
             }
         }
         Sdpa.run_attention(q, k, v, mask, flash_params, &self.sdpa_params)
+    }
+
+    /// `attend` keeping only the keys the QSA selection `sel` picks per row (`sel` covers `q`'s rows): host caches on the
+    /// CPU (decode-shaped rows) or by device tiles, CUDA caches by the flash kernels' bitmap variants, anything else
+    /// eagerly with the selection spelled out as a mask. (1, h, s, d) in `q`'s dtype.
+    fn attend_sel(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        sel: &QsaSel,
+        flash_params: Option<&crate::pipeline::text_models_inputs_processor::FlashParams>,
+    ) -> Result<Tensor> {
+        let (b, h, rows, d) = q.dims4()?;
+        let past = k.dim(2)? - rows;
+        // TITAN_QSA_EAGER=1: the selection as a dense mask on the eager path (the kernels' reference)
+        let cuda_k = k.device().is_cuda();
+        if mistralrs_quant::titan_cfg::flag("TITAN_QSA_EAGER", false) {
+        } else if !cuda_k && rows <= crate::titan_hostkv::CPU_MAX_ROWS {
+            return crate::titan_hostkv::attend_sel(q, k, v, &self.sdpa_params, &sel.host_rows()?);
+        } else if !cuda_k || (rows > MTP_CATCHUP_MAX_ROWS && k.dtype() == DType::F8E4M3) {
+            return crate::attention::flash_prefill_tiles_sel(q, k, v, &self.sdpa_params, crate::titan_hostkv::tile(), &sel.bits);
+        } else if rows > MTP_CATCHUP_MAX_ROWS {
+            if crate::attention::flash_prefill_supported(q, k, v, &self.sdpa_params) && self.n_head / self.n_kv_head == FLASH_SEL_REP {
+                return crate::attention::flash_prefill_sel(q, k, v, &self.sdpa_params, &sel.bits);
+            }
+        } else if crate::attention::flash_decode_supported(q, k, v, &self.sdpa_params) {
+            return crate::attention::flash_decode_rows_sel(q, k, v, past, &self.sdpa_params, &sel.bits)?
+                .reshape((b, rows, h, d))?
+                .transpose(1, 2);
+        }
+        let widen = |t: &Tensor| -> Result<Tensor> { t.to_device(q.device())?.to_dtype(q.dtype()) };
+        let (k, v) = (widen(k)?, widen(v)?);
+        let mask = AttentionMask::Custom(sel.dense_mask(k.dim(2)?, q.dtype(), q.device())?);
+        Sdpa.run_attention(q, &k, &v, &mask, flash_params, &self.sdpa_params)
     }
 
     /// Eager attention over `kv_cache` at explicit RoPE `positions` (the MTP block, and one row of a
@@ -672,8 +706,27 @@ impl FullAttention {
         positions: &Tensor,
         flash_params: Option<&crate::pipeline::text_models_inputs_processor::FlashParams>,
     ) -> Result<Tensor> {
+        self.forward_decode_rows_sel(x, kv_cache, positions, flash_params, None)
+    }
+
+    /// `forward_decode_rows` with each row keeping only the keys its QSA selection row picks.
+    fn forward_decode_rows_sel(
+        &self,
+        x: &Tensor,
+        kv_cache: &mut KvCache,
+        positions: &Tensor,
+        flash_params: Option<&crate::pipeline::text_models_inputs_processor::FlashParams>,
+        sel: Option<&QsaSel>,
+    ) -> Result<Tensor> {
         let (q, k, v, gate) = self.decode_rows_qkv(x, positions)?;
-        let y = self.decode_rows_attend(&q, &k, &v, kv_cache, flash_params)?;
+        let y = match sel {
+            Some(sel) => {
+                let (b_sz, _, n, _) = q.dims4()?;
+                let (k, v) = kv_cache.append_raw(&k, &v)?;
+                self.attend_sel(&q, &k, &v, sel, flash_params)?.transpose(1, 2)?.reshape((b_sz, n, ()))?
+            }
+            None => self.decode_rows_attend(&q, &k, &v, kv_cache, flash_params)?,
+        };
         self.decode_rows_out(&y, &gate, x.dtype())
     }
 
@@ -1652,6 +1705,8 @@ const MTP_GROUPED_MIN_ROWS: usize = 128;
 
 /// Most rows an MTP catch-up pass takes through the flash-decode rows path (the row-exact matvec limit).
 const MTP_CATCHUP_MAX_ROWS: usize = 8;
+/// Query heads per KV head of the bitmap flash-prefill kernel (`flash_prefill_w8_sel`).
+const FLASH_SEL_REP: usize = 8;
 
 /// `TITAN_PREFILL_BIG_CHUNK=<tokens>` (a multiple of `TITAN_PREFILL_CHUNK`, default 2048; 0 = off): the bulk of a
 /// chunked prompt pass runs in chunks this large, the last stretch still in `TITAN_PREFILL_CHUNK` chunks, so every
@@ -2135,13 +2190,9 @@ fn verify_mmq_wide() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_VERIFY_MMQ_WIDE", false))
 }
 
-/// Host-RAM KV and an F8E4M3 CUDA cache past the flash-decode threshold attend positionally (prompt tiles,
-/// flash-decode rows): a QSA mask would be built every pass and never applied.
-fn qsa_ignored(qsa: &Qsa, device: &Device) -> bool {
-    crate::titan_hostkv::enabled()
-        || (device.is_cuda()
-            && crate::kv_cache::cuda_kv_fp8()
-            && crate::attention::flash_decode_min_kv().is_some_and(|t| t <= qsa.dense_keys()))
+/// A KV cache split between the GPU and host RAM (`TITAN_KV_SPILL`) attends without per-key selection.
+fn qsa_unsupported() -> bool {
+    crate::titan_hostkv::enabled() && crate::kv_cache::kv_spill()
 }
 
 /// bf16 narrowings of f32 tensors computed alongside them (`add_rmsnorm` writes the norm and its narrowing in one
@@ -2597,7 +2648,6 @@ fn load_full_attention<R: std::io::Seek + std::io::Read>(
     dtype: DType,
 ) -> Result<FullAttention> {
     Ok(FullAttention {
-        exact_mask: false,
         wq: prism.load_linear(ct, &format!("{prefix}.attn_q.weight"), device)?,
         wk: prism.load_linear(ct, &format!("{prefix}.attn_k.weight"), device)?,
         wv: prism.load_linear(ct, &format!("{prefix}.attn_v.weight"), device)?,
@@ -3118,9 +3168,9 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 let ple = if ple_layers.contains(&layer_idx) { Some(Ple::load(&mut ct, layer_idx, hc_count, eps, device)?) } else { None };
                 let qsa = if is_attn[layer_idx] && Qsa::applies(&ct, layer_idx) {
                     let q = Qsa::load(&mut ct, layer_idx, rope_dim, rope_freq_base, eps, device)?;
-                    if qsa_ignored(&q, device) {
+                    if qsa_unsupported() {
                         if !qsa_off_logged {
-                            tracing::info!("qwen4exp: QSA off, the KV cache attends positionally and would ignore its mask (dense, as llama.cpp)");
+                            tracing::info!("qwen4exp: QSA off, a spilling KV cache attends without key selection (dense, as llama.cpp)");
                             qsa_off_logged = true;
                         }
                         None
@@ -3129,13 +3179,6 @@ impl ModelConfig::FromGGUF for ModelWeights {
                     }
                 } else {
                     None
-                };
-                let mixer = match mixer {
-                    Mixer::Attention(mut a) => {
-                        a.exact_mask = true;
-                        Mixer::Attention(a)
-                    }
-                    m => m,
                 };
                 layers.push(DecoderLayer { mixer, attn_norm: unit_norm(device)?, post_attention_norm: unit_norm(device)?, ffn, hc: Some(hc), ple, qsa });
                 continue;
@@ -3649,15 +3692,11 @@ impl ModelWeights {
             }
             let (h, inject) = hc_attn.mix(&x)?;
             let h = h.to_dtype(out_dtype)?;
-            let qsa_mask = match &layer.qsa {
-                Some(qsa) => qsa.mask(&h, slot, pos, self.dtype)?.map(AttentionMask::Custom),
+            let sel = match &layer.qsa {
+                Some(qsa) => qsa.select(&h, slot, pos)?,
                 None => None,
             };
-            let layer_mask = match &qsa_mask {
-                Some(m) => m,
-                None => &mask.get(h.device()),
-            };
-            let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, layer_mask, ctx, conv_carry)?;
+            let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, &mask.get(h.device()), ctx, conv_carry, sel.as_ref())?;
             x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
             if i < HC_DUMP_LAYERS {
                 layer_dump_bin(1000 + i, pos, &x)?;
@@ -3729,7 +3768,7 @@ impl ModelWeights {
                 Some(h) => h,
                 None => layer.attn_norm.forward(&x)?,
             };
-            let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, &mask.get(h.device()), ctx, conv_carry)?;
+            let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, &mask.get(h.device()), ctx, conv_carry, None)?;
             if h.dim(1)? == 1 {
                 prof(if matches!(layer.mixer, Mixer::Attention(_)) { "d.attn" } else { "d.gdn" }, &self.device, &mut t);
             }
@@ -3813,11 +3852,12 @@ impl ModelWeights {
         mask: &AttentionMask,
         ctx: &mut ModelForwardContext<'_>,
         conv_carry: bool,
+        sel: Option<&QsaSel>,
     ) -> Result<Tensor> {
         let h = h.clone();
         Ok(match (&layer.mixer, cache) {
             (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
-                attn.forward(&h, mask, kv_cache, ctx, i)?
+                attn.forward(&h, mask, kv_cache, ctx, i, sel)?
             }
             (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
                 // Zero-copy decode: with one recurrent slot and one row, the pool row *is* the
@@ -3969,12 +4009,13 @@ impl ModelWeights {
             }
             let (h, inject) = hc_attn.mix(&x)?;
             let h = h.to_dtype(out_dtype)?;
-            if let Some(qsa) = &layer.qsa {
-                qsa.append_keys(&h, slot, start)?;
-            }
+            let sel = match &layer.qsa {
+                Some(qsa) => qsa.select(&h, slot, start)?,
+                None => None,
+            };
             let h = match (&layer.mixer, hybrid_cache.get_mut(i)) {
                 (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
-                    attn.forward_decode_rows(&h, kv_cache, &rows_positions, Some(flash_params))?
+                    attn.forward_decode_rows_sel(&h, kv_cache, &rows_positions, Some(flash_params), sel.as_ref())?
                 }
                 (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
                     let indices = &pool_indices(recurrent_metadata.state_indices(), pool.device())?;

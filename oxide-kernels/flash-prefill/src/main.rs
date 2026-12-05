@@ -105,6 +105,12 @@ pub mod kernels {
         (a, b, c, d)
     }
     #[inline(always)]
+    pub unsafe fn ldg_sel(p: *const u32) -> u32 {
+        let r: u32;
+        ptx_asm!("ld.global.nc.u32 %0, [%1];", out("=r") r, in("l") p as u64);
+        r
+    }
+    #[inline(always)]
     pub unsafe fn ldg_u32(p: *const u16) -> u32 {
         let r: u32;
         ptx_asm!("ld.global.nc.u32 %0, [%1];", out("=r") r, in("l") p as u64);
@@ -465,10 +471,10 @@ pub mod kernels {
     /// `NW` warps per block take `2 NW` positions (grid x = ceil(s / (2 NW)), block 32 NW). Every product and sum
     /// is v1's in v1's order, so with the same split ranges the output is bit-identical to v1.
     #[inline(always)]
-    pub unsafe fn body<const NW: i32, const QREG: bool, const F16: bool, const REP: i32, const O32: bool>(
+    pub unsafe fn body<const NW: i32, const QREG: bool, const F16: bool, const REP: i32, const O32: bool, const SEL: bool>(
         sk: u32, q: *const u16, k: *const u16, v: *const u16, out: *mut u16, part: *mut f32, ml: *mut f32,
         scale_log2: f32, s: i32, past: i32, kv_len: i32, n_heads: i32, nsplit: i32,
-        q_hs: i32, o_hs: i32, k_hs: u64, v_hs: u64, win: i32,
+        q_hs: i32, o_hs: i32, k_hs: u64, v_hs: u64, win: i32, sel: *const u32, sel_ws: i32, sel_k0: i32,
     ) {
         let sv = sk + V_OFF;
         let tid = thread::threadIdx_x() as i32;
@@ -577,16 +583,26 @@ pub mod kernels {
             // scale, causal mask, tile row maxima (as v1)
             let ea = imin(lim_a, k1);
             let eb = imin(lim_b, k1);
+            // SEL: the tile's 32 keys are 8 bits of the row's bitmap word (bit b = keys 4b..4b+4 of 128); a key pair
+            // 2t, 2t + 1 shares one block
+            let (mut wa, mut wb) = (u32::MAX, u32::MAX);
+            if SEL {
+                let wi = ((t0 + sel_k0) >> 7) as usize;
+                wa = if va { ldg_sel(sel.add(pos_a as usize * sel_ws as usize + wi)) } else { 0 };
+                wb = if vb { ldg_sel(sel.add(pos_b as usize * sel_ws as usize + wi)) } else { 0 };
+            }
             let mut tm_a = NEG_INF;
             let mut tm_b = NEG_INF;
             let mut nj = 0;
             while nj < 4 {
                 unroll!();
                 let key = t0 + 8 * nj as i32 + 2 * t;
-                sc[nj][0] = if key < ea && key >= lo_a { mul(sc[nj][0], scale_log2) } else { NEG_INF };
-                sc[nj][1] = if key + 1 < ea && key + 1 >= lo_a { mul(sc[nj][1], scale_log2) } else { NEG_INF };
-                sc[nj][2] = if key < eb && key >= lo_b { mul(sc[nj][2], scale_log2) } else { NEG_INF };
-                sc[nj][3] = if key + 1 < eb && key + 1 >= lo_b { mul(sc[nj][3], scale_log2) } else { NEG_INF };
+                let bit = (((key + sel_k0) & 127) >> 2) as u32;
+                let (pa, pb) = if SEL { ((wa >> bit) & 1 != 0, (wb >> bit) & 1 != 0) } else { (true, true) };
+                sc[nj][0] = if pa && key < ea && key >= lo_a { mul(sc[nj][0], scale_log2) } else { NEG_INF };
+                sc[nj][1] = if pa && key + 1 < ea && key + 1 >= lo_a { mul(sc[nj][1], scale_log2) } else { NEG_INF };
+                sc[nj][2] = if pb && key < eb && key >= lo_b { mul(sc[nj][2], scale_log2) } else { NEG_INF };
+                sc[nj][3] = if pb && key + 1 < eb && key + 1 >= lo_b { mul(sc[nj][3], scale_log2) } else { NEG_INF };
                 tm_a = fmaxf(tm_a, fmaxf(sc[nj][0], sc[nj][1]));
                 tm_b = fmaxf(tm_b, fmaxf(sc[nj][2], sc[nj][3]));
                 nj += 1;
@@ -725,7 +741,7 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<4, true, false, 8, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<4, true, false, 8, false, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
     }
 
     /// Q in registers, 8 warps (16 positions) per block: grid (ceil(s / 16), kv_heads, nsplit), block 256.
@@ -738,7 +754,21 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<8, true, false, 8, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<8, true, false, 8, false, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
+    }
+
+    /// `flash_prefill_w8` attending only the keys `sel` keeps (QSA): row i's bitmap at `sel + i * sel_ws`, bit b of word
+    /// w = keys 128w + 4b .. +4 counted from `sel_k0` below this call's key 0 (a host tile's first key; a multiple of 32).
+    #[kernel]
+    #[launch_bounds(256, 1)]
+    pub unsafe fn flash_prefill_w8_sel(
+        q: *const u16, k: *const u16, v: *const u16, out: *mut u16, part: *mut f32, ml: *mut f32,
+        scale_log2: f32, s: i32, past: i32, kv_len: i32, n_heads: i32, nsplit: i32,
+        q_hs: i32, o_hs: i32, k_hs: u64, v_hs: u64, win: i32, sel: *const u32, sel_ws: i32, sel_k0: i32,
+    ) {
+        static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
+        let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
+        body::<8, true, false, 8, false, true>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, sel, sel_ws, sel_k0);
     }
 
     /// `flash_prefill_w8` for 6 query heads per KV head (no padding to 8): 21 positions per block, grid
@@ -752,7 +782,7 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<8, true, false, 6, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<8, true, false, 6, false, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
     }
 
     /// Q fragments from L1 each tile (fewer registers), 4 warps.
@@ -765,7 +795,7 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<4, false, false, 8, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<4, false, false, 8, false, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
     }
 
     /// Q fragments from L1 each tile, 8 warps.
@@ -778,7 +808,7 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<8, false, false, 8, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<8, false, false, 8, false, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
     }
 
     /// Merge the splits of row (pos, head) in split order: `sum_i 2^(m_i - M) O_i / sum_i 2^(m_i - M) l_i`, bf16 to
@@ -844,7 +874,8 @@ pub mod kernels {
         let ln2 = core::f64::consts::LN_2 as f32;
         let (mr, lr) = if first != 0 { (NEG_INF, 0.0) } else { (*run_ml.add(row * 2), *run_ml.add(row * 2 + 1)) };
         let mx = if first != 0 { max_f32(m0, m1) } else { max_f32(max_f32(mr, m0), m1) };
-        let w = |m: f32| __nv_expf(float::fma_rn_f32(float::add_rn_f32(m, -mx), ln2, 0.0));
+        // a row with no key yet (QSA can drop a whole tile) keeps o = l = 0 instead of exp(-inf + inf)
+        let w = |m: f32| if m == NEG_INF { 0.0 } else { __nv_expf(float::fma_rn_f32(float::add_rn_f32(m, -mx), ln2, 0.0)) };
         let (w0, w1) = (w(m0), w(m1));
         let mut o = float::add_rn_f32(float::mul_rn_f32(p0, w0), float::mul_rn_f32(p1, w1));
         let mut l = float::add_rn_f32(float::mul_rn_f32(l0, w0), float::mul_rn_f32(l1, w1));
@@ -890,7 +921,8 @@ pub mod kernels {
         let ln2 = core::f64::consts::LN_2 as f32;
         let (mr, lr) = if first != 0 { (NEG_INF, 0.0) } else { (*run_ml.add(row * 2), *run_ml.add(row * 2 + 1)) };
         let mx = if first != 0 { max_f32(m0, m1) } else { max_f32(max_f32(mr, m0), m1) };
-        let w = |m: f32| __nv_expf(float::fma_rn_f32(float::add_rn_f32(m, -mx), ln2, 0.0));
+        // a row with no key yet (QSA can drop a whole tile) keeps o = l = 0 instead of exp(-inf + inf)
+        let w = |m: f32| if m == NEG_INF { 0.0 } else { __nv_expf(float::fma_rn_f32(float::add_rn_f32(m, -mx), ln2, 0.0)) };
         let (w0, w1) = (w(m0), w(m1));
         let mut o = float::add_rn_f32(float::mul_rn_f32(p0, w0), float::mul_rn_f32(p1, w1));
         let mut l = float::add_rn_f32(float::mul_rn_f32(l0, w0), float::mul_rn_f32(l1, w1));
@@ -1234,7 +1266,7 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<8, true, true, 8, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<8, true, true, 8, false, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
     }
 
     /// `flash_prefill_d512` on f16 Q / K / V; bf16 out.
@@ -1273,7 +1305,7 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<8, true, false, 2, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<8, true, false, 2, false, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
     }
 
     /// `flash_prefill_r2_w8` on f16 Q / K / V with f32 output (llama.cpp layout: f16 KV, f32 activations).
@@ -1286,7 +1318,7 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<8, true, true, 2, true>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<8, true, true, 2, true, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
     }
 
     /// `flash_prefill_w8_f16` with f32 output.
@@ -1299,7 +1331,7 @@ pub mod kernels {
     ) {
         static mut SMEM: SharedArray<u16, 16384, 16> = SharedArray::UNINIT;
         let sk = cuda_device::shared::cvta_generic_to_shared_u32(SharedArray::as_raw_mut_ptr(&raw mut SMEM) as *const u8);
-        body::<8, true, true, 8, true>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win);
+        body::<8, true, true, 8, true, false>(sk, q, k, v, out, part, ml, scale_log2, s, past, kv_len, n_heads, nsplit, q_hs, o_hs, k_hs, v_hs, win, core::ptr::null(), 0, 0);
     }
 
     /// `flash_prefill_d512_f16` with f32 output.

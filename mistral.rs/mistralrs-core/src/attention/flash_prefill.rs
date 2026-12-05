@@ -53,6 +53,8 @@ const DEFAULT_UNITS: usize = 480;
 const MIN_SPLIT_TILES: usize = 8;
 const MAX_SPLITS: usize = 16;
 const HOST_TILE_SPLITS: usize = 2;
+/// Keys one u32 of a key-selection bitmap covers (32 blocks of 4).
+const SEL_KEYS_PER_WORD: usize = 128;
 
 struct Cfg {
     on: bool,
@@ -316,7 +318,78 @@ fn upload_keys(t: &Tensor, a: usize, len: usize, dst: &Tensor, dst_off: usize, d
 /// (1, kvh, kv_len, 256): the cached keys stream to the device `tile` at a time and each tile's split partials
 /// merge into running f32 (o, max, sum) as they come, so device memory stays one tile plus the chunk.
 pub(crate) fn attend_host_tiles(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams, tile: usize) -> Result<Tensor> {
-    attend_tiles(q, k, v, None, p, tile)
+    attend_tiles(q, k, v, None, p, tile, None)
+}
+
+/// `attend_host_tiles` (or the same tiles copied on the device from an F8E4M3 CUDA cache) attending only the keys
+/// `sel` (s, words) u32 keeps: row i's bitmap row i, bit b of word w = keys 128w + 4b .. +4 (QSA blocks).
+pub(crate) fn attend_tiles_sel(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams, tile: usize, sel: &Tensor) -> Result<Tensor> {
+    attend_tiles(q, k, v, None, p, tile, Some(sel))
+}
+
+/// The bitmap kernel's selection arguments: device pointer and words per row of `sel` (rows, words) u32, checked
+/// to cover `rows` rows over `kv_len` keys.
+fn sel_ptr(sel: &Tensor, rows: usize, kv_len: usize, stream: &std::sync::Arc<candle_core::cuda::cudarc::driver::CudaStream>) -> Result<(u64, i32)> {
+    let (r, ws) = sel.dims2()?;
+    if r != rows || sel.dtype() != DType::U32 || ws * SEL_KEYS_PER_WORD < kv_len || !sel.is_contiguous() {
+        candle_core::bail!("flash-prefill: selection {:?} {:?} for {rows} rows over {kv_len} keys", sel.shape(), sel.dtype());
+    }
+    let (st, l) = sel.storage_and_layout();
+    let Storage::Cuda(c) = &*st else {
+        candle_core::bail!("flash-prefill: selection must live on CUDA");
+    };
+    let (ptr, _g) = c.as_cuda_slice::<u32>()?.device_ptr(stream);
+    Ok((ptr + (l.start_offset() * 4) as u64, ws as i32))
+}
+
+/// Causal attention of the last `s` positions (as `attend`, 8 query heads per KV head) over the keys `sel` (s, words)
+/// u32 keeps (bit b of word w = keys 128w + 4b .. +4), by `flash_prefill_w8_sel`. Returns (1, h, s, 256) bf16.
+pub(crate) fn attend_sel(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams, sel: &Tensor) -> Result<Tensor> {
+    let Device::Cuda(dev) = q.device() else {
+        candle_core::bail!("flash-prefill: CUDA only");
+    };
+    let q = q.contiguous()?;
+    let (_, h, s, _) = q.dims4()?;
+    let (_, kvh, kv_len, _) = k.dims4()?;
+    if !supported(&q, k, v, p) || h / kvh != N_REP {
+        candle_core::bail!("flash-prefill sel: unsupported q {:?} k {:?} v {:?}", q.layout(), k.layout(), v.layout());
+    }
+    let past = kv_len - s;
+    let stream = dev.cuda_stream();
+    let (q_ptr, k_ptr, v_ptr) = (dptr(&q, &stream)?, dptr(k, &stream)?, dptr(v, &stream)?);
+    let (k_hs, v_hs) = (k.stride()[1] as u64, v.stride()[1] as u64);
+    let (sel_p, sel_ws) = sel_ptr(sel, s, kv_len, &stream)?;
+    let nw = 8;
+    let npb = s.div_ceil(2 * nw);
+    let nsplit = cfg().units.div_ceil(npb * kvh).min(kv_len.div_ceil(TILE).div_ceil(MIN_SPLIT_TILES)).clamp(1, MAX_SPLITS);
+    let out = unsafe { dev.alloc::<half::bf16>(h * s * HEAD_DIM)? };
+    let out_ptr = out.device_ptr(&stream).0;
+    let (part, ml) = if nsplit > 1 {
+        (Some(unsafe { dev.alloc::<f32>(nsplit * h * s * HEAD_DIM)? }), Some(unsafe { dev.alloc::<f32>(nsplit * h * s * 2)? }))
+    } else {
+        (None, None)
+    };
+    let ptr_of = |b: &Option<candle_core::cuda::cudarc::driver::CudaSlice<f32>>| b.as_ref().map_or(0, |b| b.device_ptr(&stream).0);
+    let (part_ptr, ml_ptr) = (ptr_of(&part), ptr_of(&ml));
+    let scale_log2 = p.softmax_scale * std::f32::consts::LOG2_E;
+    let (s_i, past_i, kv_i, h_i, ns_i, win_i, k0) = (s as i32, past as i32, kv_len as i32, h as i32, nsplit as i32, 0i32, 0i32);
+    let (q_hs, o_hs) = ((s * HEAD_DIM) as i32, (s * HEAD_DIM) as i32);
+    let main = func_named(dev, "flash_prefill_w8_sel")?;
+    let mut b = stream.launch_builder(&main);
+    b.arg(&q_ptr).arg(&k_ptr).arg(&v_ptr).arg(&out_ptr).arg(&part_ptr).arg(&ml_ptr);
+    b.arg(&scale_log2).arg(&s_i).arg(&past_i).arg(&kv_i).arg(&h_i).arg(&ns_i);
+    b.arg(&q_hs).arg(&o_hs).arg(&k_hs).arg(&v_hs).arg(&win_i).arg(&sel_p).arg(&sel_ws).arg(&k0);
+    let lc = LaunchConfig { grid_dim: (npb as u32, kvh as u32, nsplit as u32), block_dim: ((32 * nw) as u32, 1, 1), shared_mem_bytes: 0 };
+    unsafe { b.launch(lc) }.w()?;
+    if nsplit > 1 {
+        let comb = func(dev, COMBINE)?;
+        let mut b = stream.launch_builder(&comb);
+        b.arg(&part_ptr).arg(&ml_ptr).arg(&out_ptr).arg(&s_i).arg(&h_i).arg(&ns_i).arg(&o_hs);
+        let lc = LaunchConfig { grid_dim: (s as u32, h as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
+        unsafe { b.launch(lc) }.w()?;
+    }
+    drop((part, ml));
+    Ok(Tensor::from((Storage::Cuda(CudaStorage::wrap_cuda_slice(out, dev.clone())), Shape::from((1, h, s, HEAD_DIM)))))
 }
 
 /// `attend_host_tiles` over a split cache (TITAN_KV_SPILL): positions `0..n` in `dev_part` (device F8E4M3), the rest in
@@ -328,10 +401,18 @@ pub(crate) fn attend_split_tiles(
     p: &SdpaParams,
     tile: usize,
 ) -> Result<Tensor> {
-    attend_tiles(q, dev_part.0, dev_part.1, Some(host_part), p, tile)
+    attend_tiles(q, dev_part.0, dev_part.1, Some(host_part), p, tile, None)
 }
 
-fn attend_tiles(q: &Tensor, k: &Tensor, v: &Tensor, host: Option<(&Tensor, &Tensor)>, p: &SdpaParams, tile: usize) -> Result<Tensor> {
+fn attend_tiles(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    host: Option<(&Tensor, &Tensor)>,
+    p: &SdpaParams,
+    tile: usize,
+    sel: Option<&Tensor>,
+) -> Result<Tensor> {
     let Device::Cuda(dev) = q.device() else {
         candle_core::bail!("flash-prefill host tiles: q must live on CUDA");
     };
@@ -360,13 +441,24 @@ fn attend_tiles(q: &Tensor, k: &Tensor, v: &Tensor, host: Option<(&Tensor, &Tens
     // r6: unpadded heads, so the merge's padded-to-real head map is the identity (group N_REP over h0 heads)
     let h = if r6 { h0 } else { kvh * N_REP };
     let past = kv_len - s;
+    if sel.is_some() && (d != HEAD_DIM || n_rep != N_REP || host.is_some()) {
+        candle_core::bail!("flash-prefill tiles: a key selection needs head dim 256, 8 query heads per KV head, one cache part");
+    }
+    // a selection's bitmap words cover 128 keys from key 0: tiles start on word boundaries (a 32-key kernel tile then
+    // never straddles two words), the chunk's range from the word holding its first key
+    let (tile, cut) = match sel {
+        Some(_) => (tile.next_multiple_of(SEL_KEYS_PER_WORD), past / SEL_KEYS_PER_WORD * SEL_KEYS_PER_WORD),
+        None => (tile, past),
+    };
     // cached keys in whole tiles (every row sees all of them), then the chunk's own keys (causal)
-    let mut ranges: Vec<(usize, usize)> = (0..past).step_by(tile.max(TILE)).map(|a| (a, (a + tile.max(TILE)).min(past))).collect();
-    ranges.push((past, kv_len));
+    let mut ranges: Vec<(usize, usize)> = (0..cut).step_by(tile.max(TILE)).map(|a| (a, (a + tile.max(TILE)).min(cut))).collect();
+    ranges.push((cut, kv_len));
 
     let stream = dev.cuda_stream();
     // head dim 128 drives the d128 w8 kernel (same launch signature as the 256 w8 family) and its 128-stride merge
-    let (main, nw, merge) = if d == 128 {
+    let (main, nw, merge) = if sel.is_some() {
+        (func_named(dev, "flash_prefill_w8_sel")?, 8usize, func_named(dev, "flash_prefill_host_merge")?)
+    } else if d == 128 {
         (func_named(dev, "flash_prefill_d128_w8")?, 8usize, func_named(dev, "flash_prefill_host_merge128")?)
     } else if r6 {
         (func_named(dev, "flash_prefill_w8_r6")?, 8usize, func_named(dev, "flash_prefill_host_merge")?)
@@ -379,7 +471,8 @@ fn attend_tiles(q: &Tensor, k: &Tensor, v: &Tensor, host: Option<(&Tensor, &Tens
     let (s_i, h_i, q_hs, o_hs, win_i) = (s as i32, h as i32, (s * d) as i32, (s * d) as i32, 0i32);
     // every buffer of the loop has one size for the whole call: varying tile lengths fragmented the device pool
     // until a 248k-token prompt ran out of memory
-    let cap = tile.max(TILE).max(s);
+    let cap = tile.max(TILE).max(kv_len - cut);
+    let sel_args = sel.map(|t| sel_ptr(t, s, kv_len, &stream)).transpose()?;
     let (kf8, vf8) = (
         Tensor::zeros((1, kvh, cap, d), DType::F8E4M3, q.device())?,
         Tensor::zeros((1, kvh, cap, d), DType::F8E4M3, q.device())?,
@@ -428,6 +521,10 @@ fn attend_tiles(q: &Tensor, k: &Tensor, v: &Tensor, host: Option<(&Tensor, &Tens
         lb.arg(&q_ptr).arg(&k_ptr).arg(&v_ptr).arg(&part_ptr).arg(&part_ptr).arg(&ml_ptr);
         lb.arg(&scale_log2).arg(&s_i).arg(&past_i).arg(&kv_i).arg(&h_i).arg(&ns_i);
         lb.arg(&q_hs).arg(&o_hs).arg(&hs).arg(&hs).arg(&win_i);
+        let k0 = a as i32;
+        if let Some((sp, ws)) = &sel_args {
+            lb.arg(sp).arg(ws).arg(&k0);
+        }
         let lc = LaunchConfig { grid_dim: (npb as u32, kvh as u32, ns as u32), block_dim: ((32 * nw) as u32, 1, 1), shared_mem_bytes: 0 };
         unsafe { lb.launch(lc) }.w()?;
         let (first, last) = ((i == 0) as i32, (i + 1 == n) as i32);

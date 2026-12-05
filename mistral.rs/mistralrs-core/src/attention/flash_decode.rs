@@ -77,7 +77,7 @@ fn cfg() -> &'static Cfg {
 
 type FnCache = Mutex<HashMap<(DeviceId, usize), CudaFunction>>;
 static FNS: OnceLock<FnCache> = OnceLock::new();
-const NAMES: [&str; 7] = [
+const NAMES: [&str; 13] = [
     "flash_decode_split_g8",
     "flash_decode_split_g16",
     "flash_decode_split_g24",
@@ -86,7 +86,16 @@ const NAMES: [&str; 7] = [
     "flash_decode_split_g8_fp8",
     "flash_decode_split_g16_fp8",
     "flash_decode_split_g24_fp8",
+    // a key-block bitmap per row (QSA), bf16 then F8E4M3: an all-ones bitmap gives the plain kernels' bits (gate (5))
+    "flash_decode_split_g8_sel",
+    "flash_decode_split_g16_sel",
+    "flash_decode_split_g24_sel",
+    "flash_decode_split_g8_fp8_sel",
+    "flash_decode_split_g16_fp8_sel",
+    "flash_decode_split_g24_fp8_sel",
 ];
+/// First `NAMES` index of the bitmap kernels.
+const SEL_BASE: usize = 7;
 
 fn func(dev: &CudaDevice, idx: usize) -> Result<CudaFunction> {
     let key = (dev.id(), idx);
@@ -107,7 +116,7 @@ fn func(dev: &CudaDevice, idx: usize) -> Result<CudaFunction> {
 /// Shape, dtype and layout support (the key count aside): CUDA, batch 1, bf16, head_dim 256, GQA
 /// with at most 24 query heads per KV head, K/V rows contiguous and 16-byte aligned, no softcap,
 /// sliding window or sinks.
-fn supported(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams) -> bool {
+pub(crate) fn supported(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams) -> bool {
     let (Ok((b, h, _, d)), Ok((kb, kvh, kl, kd)), Ok((vb, vh, vl, vd))) =
         (q.dims4(), k.dims4(), v.dims4())
     else {
@@ -205,6 +214,19 @@ pub(crate) fn decode_rows(
     past: usize,
     p: &SdpaParams,
 ) -> Result<Tensor> {
+    decode_rows_sel(q, k, v, past, p, None)
+}
+
+/// `decode_rows` attending only the keys `sel` (m, words) u32 keeps: row i's bitmap row i, bit b of word w = keys
+/// 128w + 4b .. +4 (whole tiles no row picks are skipped).
+pub(crate) fn decode_rows_sel(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    past: usize,
+    p: &SdpaParams,
+    sel: Option<&Tensor>,
+) -> Result<Tensor> {
     let Device::Cuda(dev) = q.device() else {
         candle_core::bail!("flash-decode: CUDA only");
     };
@@ -225,6 +247,25 @@ pub(crate) fn decode_rows(
     if (k_ptr | v_ptr) % if fp8 { 8 } else { 16 } != 0 {
         candle_core::bail!("flash-decode: K/V rows misaligned");
     }
+    let sel = match sel {
+        Some(t) => {
+            let (rows, ws) = t.dims2()?;
+            let t = t.contiguous()?;
+            if rows != m || t.dtype() != DType::U32 || ws * TILE < past + m {
+                candle_core::bail!("flash-decode: selection {:?} {:?} for {m} rows over {} keys", t.shape(), t.dtype(), past + m);
+            }
+            let ptr = {
+                let (st, l) = t.storage_and_layout();
+                let Storage::Cuda(c) = &*st else {
+                    candle_core::bail!("flash-decode: selection must live on CUDA");
+                };
+                let (ptr, _g) = c.as_cuda_slice::<u32>()?.device_ptr(&stream);
+                ptr + (l.start_offset() * 4) as u64
+            };
+            Some((t, ptr, ws))
+        }
+        None => None,
+    };
     let mut out = unsafe { dev.alloc::<half::bf16>(m * h * HEAD_DIM)? };
     let out_ptr = {
         let (p, _g) = out.device_ptr(&stream);
@@ -237,15 +278,19 @@ pub(crate) fn decode_rows(
         let l = past + r0 + rows;
         let nchunks = l.div_ceil(chunk);
         let g = n_rep * rows;
+        let gi = if g <= 8 {
+            0
+        } else if g <= 16 {
+            1
+        } else {
+            2
+        };
         let split = func(
             &dev,
-            (if g <= 8 {
-                0
-            } else if g <= 16 {
-                1
-            } else {
-                2
-            }) + if fp8 { 4 } else { 0 },
+            match sel {
+                Some(_) => SEL_BASE + gi + if fp8 { 3 } else { 0 },
+                None => gi + if fp8 { 4 } else { 0 },
+            },
         )?;
         let nq = rows * h;
         let part = unsafe { dev.alloc::<f32>(nq * nchunks * HEAD_DIM)? };
@@ -282,6 +327,10 @@ pub(crate) fn decode_rows(
             .arg(&chunk_i)
             .arg(&nch_i);
         b.arg(&q_hs).arg(&q_rs).arg(&k_hs).arg(&v_hs);
+        let sel_args = sel.as_ref().map(|(_, ptr, ws)| (ptr + (r0 * ws * 4) as u64, *ws as i32));
+        if let Some((ptr, ws)) = &sel_args {
+            b.arg(ptr).arg(ws);
+        }
         let cfg_s = LaunchConfig {
             grid_dim: (nchunks as u32, kvh as u32, 1),
             block_dim: (256, 1, 1),

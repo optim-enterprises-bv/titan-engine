@@ -25,7 +25,7 @@ fn hd_supported(d: usize) -> bool {
 #[cfg(test)]
 const HEAD_DIM: usize = 256;
 /// Query rows (decode, MTP verify) that attend on the CPU; longer prompt chunks go to the GPU.
-const CPU_MAX_ROWS: usize = 8;
+pub(crate) const CPU_MAX_ROWS: usize = 8;
 /// Keys per CPU work unit; fixed so the split (and the rounding) never depends on the call's other rows.
 const KEY_CHUNK: usize = 1024;
 /// Default `TITAN_KV_HOST_TILE`: cached keys per host-to-device tile of a prompt chunk.
@@ -257,6 +257,79 @@ pub(crate) fn attend_many(q: &Tensor, kvs: &[(Tensor, Tensor)], p: &SdpaParams) 
     drop(caches);
     drop(qg);
     Tensor::from_vec(outs.concat(), (b, h, s, d), &Device::Cpu)?.to_device(q.device())?.to_dtype(q.dtype())
+}
+
+/// Keys one u32 of a key-selection bitmap covers, 4 per bit.
+const SEL_KEYS_PER_WORD: usize = 128;
+const SEL_KEYS_PER_BIT: usize = 4;
+
+/// Rows `s <= CPU_MAX_ROWS` of `attend` keeping only the keys `sel[r]` picks for row `r` (bit b of word w = keys
+/// 128w + 4b .. +4, QSA blocks): each row's picked keys are copied into a compact cache, in key order, and the rows
+/// attend over theirs in one parallel pass. A row's result depends on its own bitmap and key count only.
+pub(crate) fn attend_sel(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams, sel: &[Vec<u32>]) -> Result<Tensor> {
+    let (b, h, s, d) = q.dims4()?;
+    let (kb, kvh, kv_len, kd) = k.dims4()?;
+    if b != 1 || kb != 1 || !hd_supported(d) || kd != d || h % kvh != 0 || kv_len < s || s > CPU_MAX_ROWS || sel.len() != s {
+        candle_core::bail!("titan host kv sel: unsupported q {:?} k {:?} for {} bitmaps", q.shape(), k.shape(), sel.len());
+    }
+    let qh = q.to_dtype(DType::F32)?.to_device(&Device::Cpu)?.contiguous()?;
+    let (qg, ql) = qh.storage_and_layout();
+    let Storage::Cpu(qc) = &*qg else {
+        candle_core::bail!("titan host kv: q not on the CPU");
+    };
+    let qd = &qc.as_slice::<f32>()?[ql.start_offset()..];
+    let cache = HostCache::new(k, v)?;
+    let (Storage::Cpu(kc), Storage::Cpu(vc)) = (&*cache.kg, &*cache.vg) else {
+        candle_core::bail!("titan host kv: K / V not on the CPU");
+    };
+    let kall = as_bytes(&kc.as_slice::<float8::F8E4M3>()?[k.layout().start_offset()..]);
+    let vall = as_bytes(&vc.as_slice::<float8::F8E4M3>()?[v.layout().start_offset()..]);
+    let (k_hs, v_hs) = (k.stride()[1], v.stride()[1]);
+    let rows: Vec<(Vec<f32>, Vec<u8>, Vec<u8>, usize)> = (0..s)
+        .into_par_iter()
+        .map(|r| {
+            let own = kv_len - s + r + 1;
+            let keys: Vec<usize> = sel[r]
+                .iter()
+                .enumerate()
+                .flat_map(|(w, &bits)| (0..32).filter(move |b| bits >> b & 1 != 0).map(move |b| w * SEL_KEYS_PER_WORD + b * SEL_KEYS_PER_BIT))
+                .flat_map(|a| a..(a + SEL_KEYS_PER_BIT).min(own))
+                .collect();
+            let n = keys.len();
+            let mut kk = vec![0u8; kvh * n * d];
+            let mut vv = vec![0u8; kvh * n * d];
+            for g in 0..kvh {
+                for (i, &t) in keys.iter().enumerate() {
+                    kk[(g * n + i) * d..][..d].copy_from_slice(&kall[g * k_hs + t * d..][..d]);
+                    vv[(g * n + i) * d..][..d].copy_from_slice(&vall[g * v_hs + t * d..][..d]);
+                }
+            }
+            let qr: Vec<f32> = (0..h).flat_map(|hd| qd[(hd * s + r) * d..][..d].iter().copied()).collect();
+            (qr, kk, vv, n)
+        })
+        .collect();
+    drop(cache);
+    drop(qg);
+    let longest = rows.iter().map(|r| r.3).max().unwrap_or(0);
+    let pool = pool_for(longest);
+    pool.prewarming.store(false, std::sync::atomic::Ordering::Relaxed);
+    let outs = pool.pool.install(|| {
+        let jobs: Vec<Job> = rows
+            .iter()
+            .map(|(qr, kk, vv, n)| {
+                let sh = Shape { h, kvh, s: 1, kv_len: *n, hd: d, k_hs: n * d, v_hs: n * d, scale: p.softmax_scale };
+                Job::new(qr, kk, vv, sh)
+            })
+            .collect();
+        run_jobs(&jobs)
+    });
+    let mut out = vec![0f32; h * s * d];
+    for (r, o) in outs.iter().enumerate() {
+        for hd in 0..h {
+            out[(hd * s + r) * d..][..d].copy_from_slice(&o[hd * d..][..d]);
+        }
+    }
+    Tensor::from_vec(out, (1, h, s, d), &Device::Cpu)?.to_device(q.device())?.to_dtype(q.dtype())
 }
 
 /// `run` of host queries `q` (h, s, 256) over the host F8E4M3 cache `k`, `v` (1, kvh, kv_len, 256).
