@@ -1072,8 +1072,33 @@ impl MoeBlock {
         self.forward_lookahead(xs, &[])
     }
 
+    /// `forward_grouped_stock` over a prompt chunk; a big chunk in `prefill_moe_piece` pieces, which keep the
+    /// (tokens, k, hidden) temporaries at the piece size.
+    #[cfg(feature = "cuda")]
+    fn forward_grouped_pieces(&self, xs: &Tensor) -> Result<Option<Tensor>> {
+        let m = xs.dim(1)?;
+        let piece = prefill_moe_piece();
+        if piece == 0 || m <= piece {
+            return self.forward_grouped_stock(xs);
+        }
+        let mut parts = Vec::with_capacity(m.div_ceil(piece));
+        for r0 in (0..m).step_by(piece) {
+            match self.forward_grouped_stock(&xs.narrow(1, r0, piece.min(m - r0))?)? {
+                Some(p) => parts.push(p),
+                None => return Ok(None),
+            }
+        }
+        Ok(Some(Tensor::cat(&parts, 1)?))
+    }
+
     /// `forward`, passing later layers' predicted routing to the experts (see `Experts::forward_lookahead`).
     fn forward_lookahead(&self, xs: &Tensor, preds: &[(&Experts, usize, Tensor)]) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if preds.is_empty() && xs.dim(0)? == 1 && xs.dim(1)? >= PREFILL_GROUPED_MIN_ROWS && prefill_moe_mmq() {
+            if let Some(y) = self.forward_grouped_pieces(xs)? {
+                return Ok(y);
+            }
+        }
         let (b, s, hidden) = xs.dims3()?;
         let dtype = xs.dtype();
         let flat = xs.reshape(((), hidden))?.to_dtype(DType::F32)?;
@@ -1199,7 +1224,8 @@ impl MoeBlock {
         else {
             return Ok(None);
         };
-        if !xs.device().is_cuda() || ![g, u, d].iter().all(|w| mistralrs_quant::supports_mmq(w.dtype())) {
+        let fits = |w: &QTensor| w.shape().dims3().is_ok_and(|(_, _, k)| mistralrs_quant::supports_mmq_grouped_whole(w.dtype(), k));
+        if !xs.device().is_cuda() || ![g, u, d].iter().all(|w| fits(w)) {
             return Ok(None);
         }
         let (b, s, hidden) = xs.dims3()?;
@@ -1224,7 +1250,7 @@ impl MoeBlock {
         };
         use candle_core::cuda::cudarc::driver::CudaSlice;
         let proj = |w: &QTensor, x: &Tensor, src: &CudaSlice<u32>| {
-            mistralrs_quant::grouped_moe_mmq(w, x, src, &by_task, &bounds, total, tokens, experts, dev)
+            mistralrs_quant::grouped_moe_mmq_whole(w, x, src, &by_task, &bounds, total, tokens, experts, dev)
         };
         let act = crate::ops::mul_and_act(
             &proj(&**g, &flat, &by_token)?,
@@ -1705,6 +1731,17 @@ fn expert_sum(p: &Tensor) -> Result<Tensor> {
 fn prefill_moe_piece() -> usize {
     static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
     *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_PREFILL_MOE_PIECE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512))
+}
+
+/// Rows from which a trunk prompt chunk runs fully resident (stock) experts as grouped MMQ instead of one indexed
+/// matvec per (token, expert): ~45 ms per projection at 512 rows, about half of a qwen4exp prompt chunk.
+const PREFILL_GROUPED_MIN_ROWS: usize = 128;
+
+/// `TITAN_PREFILL_MOE_MMQ` (default on): `PREFILL_GROUPED_MIN_ROWS`; off keeps the indexed matvecs (bit-identical
+/// to decode).
+fn prefill_moe_mmq() -> bool {
+    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
+    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_PREFILL_MOE_MMQ", true))
 }
 
 /// Rows from which an MTP pass (a prompt chunk) runs its experts as grouped MMQ (`forward_grouped_stock`); drafts
@@ -4535,29 +4572,7 @@ impl ModelWeights {
         let h = mtp.post_attention_norm.forward(&x_attn)?;
         #[cfg(feature = "cuda")]
         let grouped = match &mtp.ffn {
-            Ffn::Moe(moe) if m >= MTP_GROUPED_MIN_ROWS => {
-                let piece = prefill_moe_piece();
-                if piece > 0 && m > piece {
-                    // a big prompt chunk: pieces keep the (tokens, k, hidden) temporaries at the piece size
-                    let mut parts = Vec::with_capacity(m.div_ceil(piece));
-                    let mut r0 = 0;
-                    while r0 < m {
-                        let n = piece.min(m - r0);
-                        match moe.forward_grouped_stock(&h.narrow(1, r0, n)?)? {
-                            Some(p) => parts.push(p),
-                            None => break,
-                        }
-                        r0 += n;
-                    }
-                    if r0 == m {
-                        Some(Tensor::cat(&parts, 1)?)
-                    } else {
-                        None
-                    }
-                } else {
-                    moe.forward_grouped_stock(&h)?
-                }
-            }
+            Ffn::Moe(moe) if m >= MTP_GROUPED_MIN_ROWS => moe.forward_grouped_pieces(&h)?,
             _ => None,
         };
         #[cfg(not(feature = "cuda"))]

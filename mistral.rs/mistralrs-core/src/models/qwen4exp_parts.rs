@@ -29,6 +29,26 @@ fn f32_tensor<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, name: &
     ct.tensor(name, device)?.dequantize(device)?.to_dtype(DType::F32)
 }
 
+/// Outputs from which `pow2_sum` adds halves as whole tensors: fast_sum gives every output element its own block of
+/// only the reduced length's threads (a 512-token hc mix over 4 streams, ~3.4 ms).
+const TREE_SUM_MIN_OUT: usize = 1 << 16;
+
+/// `x.sum(dim)` for a power-of-two `dim`, past `TREE_SUM_MIN_OUT` outputs as fast_sum's own pairwise halving
+/// (`shr[t] += shr[t + s]` for s = n/2, ..., 1); the same f32 sums in the same order.
+pub(crate) fn pow2_sum(x: &Tensor, dim: usize) -> Result<Tensor> {
+    let n = x.dim(dim)?;
+    if !n.is_power_of_two() || x.elem_count() / n < TREE_SUM_MIN_OUT {
+        return x.sum(dim);
+    }
+    let mut x = x.clone();
+    let mut w = n;
+    while w > 1 {
+        w /= 2;
+        x = (x.narrow(dim, 0, w)? + x.narrow(dim, w, w)?)?;
+    }
+    x.squeeze(dim)
+}
+
 /// RMS over each of the `hc` groups of the last dim, times `w` (`hc * e`, the converter's folded 1 + w).
 pub(crate) fn grouped_rms(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
     let dims = x.dims().to_vec();
@@ -84,7 +104,7 @@ impl HcMix {
         let li = (self.down.forward(&xn)?.to_dtype(DType::F32)? / self.hc as f64)?;
         let lo = candle_nn::ops::silu(&li.narrow(2, 0, self.low_rank)?.contiguous()?)?;
         let gate = candle_nn::ops::sigmoid(&self.up.forward(&lo)?.to_dtype(DType::F32)?)?;
-        let mixed = (xn * gate)?.reshape((b, t, self.hc, e))?.mean(2)?;
+        let mixed = (pow2_sum(&(xn * gate)?.reshape((b, t, self.hc, e))?, 2)? / self.hc as f64)?;
         let inject = if self.inject {
             let logits = li.narrow(2, self.low_rank, self.hc)?.contiguous()?;
             Some((candle_nn::ops::sigmoid(&logits)? * 2.0)?)
@@ -565,7 +585,8 @@ impl Qsa {
         let nb = if need > self.dense_keys() { nb } else { done };
         if nb > done {
             let n = nb - done;
-            let mean = buf.narrow(0, done * self.ratio, n * self.ratio)?.reshape((n, self.ratio, self.head_dim))?.mean(1)?;
+            let mean = buf.narrow(0, done * self.ratio, n * self.ratio)?.reshape((n, self.ratio, self.head_dim))?;
+            let mean = (pow2_sum(&mean, 1)? / self.ratio as f64)?;
             pooled.slice_set(&self.rope_blocks(&self.rms(&mean, &self.k_norm)?, done)?, 0, done)?;
         }
         let out = pooled.narrow(0, 0, nb)?;
@@ -625,7 +646,7 @@ impl Qsa {
             let r = MASK_ROWS.min(t - r0);
             let qr = q.narrow(0, r0, r)?.reshape((r * self.n_heads, self.head_dim))?;
             let scores = qr.matmul(&pooled.t()?)?.relu()?;
-            let scores = (scores.reshape((r, self.n_heads, nb))?.sum(1)? / (self.head_dim as f64).sqrt())?; // (r, nb)
+            let scores = (pow2_sum(&scores.reshape((r, self.n_heads, nb))?, 1)? / (self.head_dim as f64).sqrt())?; // (r, nb)
             // blocks a row cannot see (beyond its own complete blocks) score -inf
             let nb_row: Vec<f32> = (r0..r0 + r).map(|i| ((pos + i + 1) / self.ratio) as f32).collect();
             let nb_row = Tensor::from_vec(nb_row, (r, 1), dev)?;

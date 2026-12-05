@@ -201,7 +201,7 @@ pub use gguf::cuda::{
 pub use gguf::fast_mmq::grouped_from_glu_sorted_pair as grouped_moe_mmq_from_glu_sorted_pair;
 #[cfg(feature = "cuda")]
 pub use gguf::fast_mmq::{
-    grouped as grouped_moe_mmq, grouped_from_glu_packed as grouped_moe_mmq_from_glu_packed,
+    grouped as grouped_moe_mmq, grouped_whole as grouped_moe_mmq_whole, supports_grouped_whole as supports_mmq_grouped_whole, grouped_from_glu_packed as grouped_moe_mmq_from_glu_packed,
     grouped_llama_from_glu_packed as grouped_moe_llama_mmq_from_glu_packed,
     grouped_from_glu_pair as grouped_moe_mmq_from_glu_pair, grouped_pair as grouped_moe_mmq_pair,
     grouped_pair_packed as grouped_moe_mmq_pair_packed, plain as mmq_plain, plain_shared as mmq_plain_shared,
