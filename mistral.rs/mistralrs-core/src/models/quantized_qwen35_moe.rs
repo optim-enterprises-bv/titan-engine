@@ -2449,6 +2449,21 @@ struct MtpBlock {
     ffn: Ffn,
     head_norm: QRmsNorm,
     n_draft: usize,
+    /// qwen4exp: the block runs on the trunk's hyper-connection streams
+    hc: Option<MtpHc>,
+}
+
+/// qwen4exp MTP (llama.cpp qwen4exp graph_mtp): `[enorm(e) ; hnorm(h)_s] -> eh_proj` per stream, the layer's
+/// attention and FFN between their stream mixers, the head mixer before the LM head; the next draft step reads the
+/// block's streams as its `h`.
+struct MtpHc {
+    /// `(hc * e)` grouped RMS weight over the trunk streams
+    hnorm: Tensor,
+    attn: q4x::HcMix,
+    ffn: q4x::HcMix,
+    head: q4x::HcMix,
+    hc: usize,
+    eps: f64,
 }
 
 /// Speculation state shared with `speculative::unpaged` (the verifier rolls the trunk back through it).
@@ -2807,6 +2822,7 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
     rms_norm_eps: f32,
     top_k: usize,
     dtype: DType,
+    hc: Option<(usize, usize)>,
 ) -> Result<MtpBlock> {
     let norm = |ct: &mut Content<'_, R>, name: &str| -> Result<QRmsNorm> {
         QRmsNorm::new(ct.tensor(&format!("{prefix}.{name}"), device)?, rms_norm_eps)
@@ -2825,7 +2841,29 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
         None
     };
     let attn = load_full_attention(ct, prism, prefix, device, rotary, None, heads, rms_norm_eps, dtype)?;
-    let ffn = if ct.has_tensor(&format!("{prefix}.ffn_gate_exps.weight")) {
+    let mtp_hc = match hc {
+        Some((count, rank)) => {
+            let eps = rms_norm_eps as f64;
+            Some(MtpHc {
+                hnorm: ct.tensor(&format!("{prefix}.nextn.hnorm.weight"), device)?.dequantize(device)?.to_dtype(DType::F32)?.flatten_all()?,
+                attn: q4x::HcMix::load(ct, &format!("{prefix}.hc_attn"), count, rank, eps, device)?,
+                ffn: q4x::HcMix::load(ct, &format!("{prefix}.hc_ffn"), count, rank, eps, device)?,
+                head: q4x::HcMix::load(ct, &format!("{prefix}.nextn.hc_head"), count, rank, eps, device)?,
+                hc: count,
+                eps,
+            })
+        }
+        None => None,
+    };
+    let ffn = if mtp_hc.is_some() {
+        // qwen4exp: tiered like the trunk's (the GPU has no room for 256 stock experts more)
+        Ffn::Moe(MoeBlock {
+            router: QMatMul::from_qtensor(ct.tensor(&format!("{prefix}.ffn_gate_inp.weight"), device)?)?,
+            experts: load_experts(ct, prefix, device)?,
+            shared: load_shared_expert(ct, prefix, device)?,
+            top_k,
+        })
+    } else if ct.has_tensor(&format!("{prefix}.ffn_gate_exps.weight")) {
         // The MTP experts stay stock (fully on the GPU): drafting never waits for a tiered miss.
         let exps = |ct: &mut Content<'_, R>, n: &str| -> Result<QMatMul> {
             QMatMul::from_qtensor(ct.tensor(&format!("{prefix}.{n}.weight"), device)?)
@@ -2844,7 +2882,14 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
     } else {
         Ffn::Dense(DenseFfn::load(ct, prefix, prism, device)?)
     };
-    let head_norm = if ct.has_tensor(&format!("{prefix}.nextn.shared_head_norm.weight")) {
+    // qwen4exp has no norms outside its stream mixers: unit ones keep the fields (unused)
+    let unit = |hidden: usize| -> Result<QRmsNorm> {
+        QRmsNorm::new(QTensor::quantize(&Tensor::ones(hidden, DType::F32, device)?, GgmlDType::F32)?, rms_norm_eps)
+    };
+    let hidden = ct.tensor(&format!("{prefix}.nextn.enorm.weight"), device)?.shape().elem_count();
+    let head_norm = if mtp_hc.is_some() {
+        unit(hidden)?
+    } else if ct.has_tensor(&format!("{prefix}.nextn.shared_head_norm.weight")) {
         norm(ct, "nextn.shared_head_norm.weight")?
     } else {
         QRmsNorm::new(ct.tensor("output_norm.weight", device)?, rms_norm_eps)?
@@ -2853,17 +2898,22 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
         embed,
         eh_proj: prism.load_linear(ct, &format!("{prefix}.nextn.eh_proj.weight"), device)?,
         enorm: norm(ct, "nextn.enorm.weight")?,
-        hnorm: norm(ct, "nextn.hnorm.weight")?,
-        attn_norm: norm(ct, "attn_norm.weight")?,
+        hnorm: if mtp_hc.is_some() { unit(hidden)? } else { norm(ct, "nextn.hnorm.weight")? },
+        attn_norm: if mtp_hc.is_some() { unit(hidden)? } else { norm(ct, "attn_norm.weight")? },
         attn,
-        post_attention_norm: norm(ct, "post_attention_norm.weight")?,
+        post_attention_norm: if mtp_hc.is_some() { unit(hidden)? } else { norm(ct, "post_attention_norm.weight")? },
         ffn,
         head_norm,
         n_draft: mtp_draft_len(),
+        hc: mtp_hc,
     };
     tracing::info!(
         "titan mtp: loaded {prefix} as the MTP draft head ({}{}), {} draft tokens per step",
-        if matches!(block.ffn, Ffn::Moe(_)) { "stock experts on the GPU" } else { "dense FFN" },
+        match (&block.ffn, &block.hc) {
+            (Ffn::Moe(_), Some(_)) => "tiered experts, hyper-connection streams",
+            (Ffn::Moe(_), None) => "stock experts on the GPU",
+            _ => "dense FFN",
+        },
         if block.embed.is_some() { ", own token embedding" } else { "" },
         block.n_draft
     );
@@ -3088,7 +3138,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             });
         }
 
-        let mtp = if nextn > 0 && mtp_draft_len() > 0 && !is_q4x {
+        let mtp = if nextn > 0 && mtp_draft_len() > 0 {
             if nextn > 1 {
                 tracing::warn!("{arch}: {nextn} nextn blocks, using the first only");
             }
@@ -3125,6 +3175,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
                 rms_norm_eps,
                 top_k,
                 dtype,
+                is_q4x.then_some((hc_count, hc_rank)),
             )?)
         } else {
             if nextn > 0 {
@@ -3339,6 +3390,11 @@ impl ModelWeights {
         {
             // a decode step carrying staged speculative tokens
             let mut t = std::time::Instant::now();
+            if self.hc_head.is_some() {
+                let r = self.forward_verify_hc(input_ids, ctx);
+                prof(VERIFY_NAMES[input_ids.dim(1)?.min(8)], &self.device, &mut t);
+                return r;
+            }
             #[cfg(feature = "cuda")]
             // each verify width is its own set of captured graphs, and their outputs (the GDN state snapshots of every
             // row, ~2 MiB x 2 per row and layer) stay allocated for good: lookup drafts reach 10 rows, and the widths
@@ -3595,7 +3651,12 @@ impl ModelWeights {
             }
         }
         drop(hybrid_cache);
-        let (out, _) = head.mix(&x.to_device(&self.device)?)?;
+        let x = x.to_device(&self.device)?;
+        if self.mtp.is_some() {
+            // the MTP head reads the streams before the final mixer
+            self.mtp_after_trunk(input_ids, &x, ctx)?;
+        }
+        let (out, _) = head.mix(&x)?;
         out.to_dtype(out_dtype)
     }
 
@@ -3847,6 +3908,101 @@ impl ModelWeights {
             out.push((&moe.experts, d, moe.route(&flat)?.indices));
         }
         Ok(out)
+    }
+
+    /// qwen4exp `forward_verify`: a decode step plus its drafts `(1, n)` through the hyper-connection trunk. Attention
+    /// rows take the verification path (flash-decode, no QSA mask, as the decode step past the threshold); the QSA
+    /// indexer only appends its keys; PLE and QSA states rewind on their own after a rejection. GDN rows record their
+    /// inputs for `SpecRollback` to replay.
+    fn forward_verify_hc(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        let (head, hc) = self.hc_head.as_ref().expect("checked by the caller");
+        let (b, n) = input_ids.dims2()?;
+        if b != 1 || n > q4x::STATE_REWIND {
+            candle_core::bail!("qwen4exp: verification runs one sequence of at most {} rows, got {b} x {n}", q4x::STATE_REWIND);
+        }
+        let start = ctx.seqlen_offsets().first().copied().ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing seqlen offset"))?;
+        let recurrent_metadata = ctx
+            .recurrent_metadata()
+            .cloned()
+            .ok_or_else(|| candle_core::Error::msg("qwen4exp: hybrid recurrent metadata is required"))?;
+        let slot = recurrent_metadata
+            .state_indices_host()
+            .and_then(|h| h.first().copied())
+            .ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing recurrent slot"))? as usize;
+        let flash_params = ctx.flash_params();
+        let rows_positions = crate::pipeline::text_positions_tensor(&[start], n, &self.device)?;
+        // replay only: state snapshots (gather + copies per row) ran out of memory beside the tiered experts
+        let replay = true;
+        let x0 = self.tok_embeddings.forward(input_ids, &self.device)?;
+        let out_dtype = x0.dtype();
+        let ids_host: Vec<u32> = input_ids.flatten_all()?.to_vec1()?;
+        let mut x = q4x::hc_init(&x0, *hc)?;
+        let mut hybrid_cache = self.cache.hybrid();
+        let mut gdn_states = Vec::new();
+        let mut gdn_replay = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            if let Some(mapper) = &self.mapper {
+                x = mapper.map(x, i)?;
+            }
+            let (hc_attn, hc_ffn) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+            if let Some(ple) = &layer.ple {
+                x = ple.forward(&x, &ids_host, slot, start)?;
+            }
+            let (h, inject) = hc_attn.mix(&x)?;
+            let h = h.to_dtype(out_dtype)?;
+            if let Some(qsa) = &layer.qsa {
+                qsa.append_keys(&h, slot, start)?;
+            }
+            let h = match (&layer.mixer, hybrid_cache.get_mut(i)) {
+                (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
+                    attn.forward_decode_rows(&h, kv_cache, &rows_positions, Some(flash_params))?
+                }
+                (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
+                    let indices = &pool_indices(recurrent_metadata.state_indices(), pool.device())?;
+                    let host = recurrent_metadata.state_indices_host();
+                    let mut gdn_cache = GdnLayerCache {
+                        conv_state: pool.gather_conv_state(indices)?,
+                        recurrent_state: pool.gather_recurrent_state(indices)?,
+                    };
+                    let input = to_dtype_narrowed(&h, self.gdn_dtype)?;
+                    let out = if replay {
+                        let mut rows = Vec::new();
+                        let out = gdn.forward_decode_rows_tail(&input, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
+                            keep_row_zero(pool, indices, host, r, n, c, inputs, &mut rows)
+                        })?;
+                        gdn_replay.push((i, gdn.state_step(self.gdn_dtype), rows));
+                        out
+                    } else {
+                        let mut snaps = Vec::with_capacity(n - 1);
+                        let out = gdn.forward_decode_rows(&input, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, _| {
+                            if r + 1 < n {
+                                snaps.push((c.conv_state.copy()?, c.recurrent_state.copy()?));
+                            }
+                            Ok(())
+                        })?;
+                        pool.scatter_conv_state_with_host_indices(indices, host, &gdn_cache.conv_state)?;
+                        pool.scatter_recurrent_state_with_host_indices(indices, host, &gdn_cache.recurrent_state)?;
+                        gdn_states.push((i, snaps));
+                        out
+                    };
+                    out.to_dtype(DType::F32)?
+                }
+                _ => candle_core::bail!("qwen4exp: layer {i} cache kind does not match its mixer"),
+            };
+            x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
+            let (h, inject) = hc_ffn.mix(&x)?;
+            let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
+            x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
+        }
+        drop(hybrid_cache);
+        let x = x.to_device(&self.device)?;
+        let (out, _) = head.mix(&x)?;
+        let logits = lin_rows(&self.output, &out.to_dtype(out_dtype)?.contiguous()?)?;
+        let mut st = self.spec.lock().expect("spec state poisoned");
+        st.last = Some((start, x.squeeze(0)?));
+        let gdn = if replay { GdnRollback::Replay(gdn_replay) } else { GdnRollback::States(gdn_states) };
+        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn });
+        Ok(logits)
     }
 
     /// Target forward of a decode step plus its staged drafts, `(1, n)` tokens at positions
@@ -4263,6 +4419,9 @@ impl ModelWeights {
         start: usize,
         want_logits: bool,
     ) -> Result<(Option<Tensor>, Tensor)> {
+        if let Some(q) = &mtp.hc {
+            return self.mtp_forward_hc(mtp, q, kv, tokens, h_prev, start, want_logits);
+        }
         let m = tokens.dim(1)?;
         let e = mtp
             .embed
@@ -4338,6 +4497,64 @@ impl ModelWeights {
         let last = mtp.head_norm.forward(&x.narrow(1, m - 1, 1)?)?;
         let logits = if want_logits {
             Some(self.output.forward(&last.contiguous()?)?.flatten_all()?)
+        } else {
+            None
+        };
+        Ok((logits, last.squeeze(0)?))
+    }
+
+    /// The MTP block's attention over `kv` for `h` `(1, m, hidden)` at `start..start + m` (causal; a prompt chunk
+    /// that flash-prefill takes gets the placeholder mask, catch-up rows past the flash-decode threshold the rows path).
+    fn mtp_attend(&self, mtp: &MtpBlock, kv: &mut KvCache, tokens: &Tensor, h: &Tensor, start: usize) -> Result<Tensor> {
+        let m = tokens.dim(1)?;
+        let past = [kv.current_seq_len()];
+        let past: &[usize] = &past;
+        let mask = if m > MTP_CATCHUP_MAX_ROWS && crate::attention::flash_prefill_wanted(m, past[0] + m) {
+            AttentionMask::Custom(Tensor::zeros((1, 1), self.dtype, &self.device)?)
+        } else {
+            CausalMasker.make_causal_mask(tokens, &past as &dyn PastKvLenCache, self.dtype, &CausalMaskConfig::default())?
+        };
+        let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
+        if (2..=MTP_CATCHUP_MAX_ROWS).contains(&m) && crate::attention::flash_decode_min_kv().is_some_and(|t| past[0] + m >= t) {
+            mtp.attn.forward_decode_rows(h, kv, &positions, None)
+        } else {
+            mtp.attn.forward_eager(h, &mask, kv, &positions, None)
+        }
+    }
+
+    /// qwen4exp `mtp_forward`: `h_prev` `(m, hc * hidden)` are trunk (or previous MTP step) streams; returns the last
+    /// row's draft logits (when asked) and its streams `(1, hc * hidden)`. Attention is dense causal, as the trunk's
+    /// decode and verification rows run it (flash-decode past the threshold takes no QSA mask).
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_forward_hc(
+        &self,
+        mtp: &MtpBlock,
+        q: &MtpHc,
+        kv: &mut KvCache,
+        tokens: &Tensor,
+        h_prev: &Tensor,
+        start: usize,
+        want_logits: bool,
+    ) -> Result<(Option<Tensor>, Tensor)> {
+        let m = tokens.dim(1)?;
+        let raw = mtp.embed.as_ref().unwrap_or(&self.tok_embeddings).forward(tokens, &self.device)?;
+        let dt = raw.dtype();
+        let e = mtp.enorm.forward(&raw.to_dtype(DType::F32)?)?;
+        let width = e.dim(D::Minus1)?;
+        let hn = q4x::grouped_rms(&h_prev.unsqueeze(0)?.to_dtype(DType::F32)?, &q.hnorm, q.hc, q.eps)?;
+        let cat = Tensor::cat(&[e.unsqueeze(2)?.repeat((1, 1, q.hc, 1))?, hn.reshape((1, m, q.hc, width))?], D::Minus1)?;
+        let proj = mtp.eh_proj.forward(&cat.reshape((1, m * q.hc, 2 * width))?.contiguous()?)?;
+        let mut x = proj.to_dtype(DType::F32)?.reshape((1, m, q.hc * width))?;
+        let (h, inject) = q.attn.mix(&x)?;
+        let a = self.mtp_attend(mtp, kv, tokens, &h.to_dtype(dt)?, start)?;
+        x = q4x::hc_combine(&x, &a, &inject.expect("hc_attn injects"))?;
+        let (h, inject) = q.ffn.mix(&x)?;
+        let f = mtp.ffn.forward(&h.to_dtype(dt)?)?;
+        x = q4x::hc_combine(&x, &f, &inject.expect("hc_ffn injects"))?;
+        let last = x.narrow(1, m - 1, 1)?;
+        let logits = if want_logits {
+            let (o, _) = q.head.mix(&last)?;
+            Some(self.output.forward(&o.to_dtype(dt)?.contiguous()?)?.flatten_all()?)
         } else {
             None
         };
@@ -5415,7 +5632,8 @@ impl ModelWeights {
             return Ok(drafts);
         }
         let mtp = self.mtp_propose(slot, toks, pos_c)?.unwrap_or_default();
-        if mtp.is_empty() || toks.len() != pos_c + 1 {
+        // qwen4exp: MTP drafts only (its PLE and QSA states rewind at most STATE_REWIND positions)
+        if mtp.is_empty() || toks.len() != pos_c + 1 || self.hc_head.is_some() {
             return Ok(mtp);
         }
         let mut st = self.spec.lock().expect("spec state poisoned");

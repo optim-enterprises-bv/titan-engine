@@ -14,6 +14,8 @@ use crate::gguf::Content;
 pub(crate) const ARCH: &str = "qwen4exp";
 /// Floor of |gate| before the signed square root of the PLE gate.
 const PLE_GATE_FLOOR: f64 = 1e-6;
+/// Positions a PLE or QSA state can step back (a rejected speculative draft): more than the widest verification.
+pub(crate) const STATE_REWIND: usize = 16;
 /// kvalues_iq4nl (ggml-common.h).
 const KVALUES_IQ4NL: [i8; 16] = [-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113];
 const IQ4NL_BLOCK: usize = 32;
@@ -28,7 +30,7 @@ fn f32_tensor<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, name: &
 }
 
 /// RMS over each of the `hc` groups of the last dim, times `w` (`hc * e`, the converter's folded 1 + w).
-fn grouped_rms(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
+pub(crate) fn grouped_rms(x: &Tensor, w: &Tensor, hc: usize, eps: f64) -> Result<Tensor> {
     let dims = x.dims().to_vec();
     let e = dims[dims.len() - 1] / hc;
     let mut g = dims[..dims.len() - 1].to_vec();
@@ -105,7 +107,8 @@ pub(crate) fn hc_init(x: &Tensor, hc: usize) -> Result<Tensor> {
     x.to_dtype(DType::F32)?.repeat((1, 1, hc))
 }
 
-/// Per sequence slot: the last `ngram - 1` tokens and the conv history, both valid for the next position `pos`.
+/// Per sequence slot: the last `ngram - 1 + STATE_REWIND` tokens and `history_len() + STATE_REWIND` conv rows (the
+/// oldest zero until filled), valid for the next position `pos`; a pass up to `STATE_REWIND` positions back trims them.
 struct PleState {
     pos: usize,
     tokens: Vec<u32>,
@@ -277,14 +280,22 @@ impl Ple {
         let n_prev = self.ngram - 1;
         let hist_len = self.history_len();
         let mut states = self.state.lock().expect("ple state poisoned");
-        let prior = states.remove(&slot).filter(|s| s.pos == pos && pos > 0);
+        let keep_rows = hist_len + STATE_REWIND;
+        let prior = states.remove(&slot).filter(|s| pos > 0 && s.pos >= pos && s.pos - pos <= STATE_REWIND);
         if prior.is_none() && pos > 0 {
             tracing::warn!("{ARCH}: PLE has no history for slot {slot} at position {pos}; the n-gram window and conv restart");
         }
-        let (prev_tokens, hist) = match prior {
-            Some(s) => (s.tokens, s.hist),
-            None => (Vec::new(), Tensor::zeros((hist_len, hd), DType::F32, x.device())?),
+        // `kept`: the stored conv rows up to `pos` (oldest first)
+        let (prev_tokens, kept) = match prior {
+            Some(s) => {
+                let back = s.pos - pos;
+                let mut t = s.tokens;
+                t.truncate(t.len().saturating_sub(back));
+                (t, s.hist.narrow(0, 0, keep_rows - back)?)
+            }
+            None => (Vec::new(), Tensor::zeros((keep_rows, hd), DType::F32, x.device())?),
         };
+        let hist = kept.narrow(0, kept.dim(0)? - hist_len, hist_len)?;
         let mut ctx_tokens = prev_tokens;
         ctx_tokens.extend_from_slice(tokens);
         let rows = self.rows(&ctx_tokens, t);
@@ -312,9 +323,10 @@ impl Ple {
         }
         let conv = candle_nn::ops::silu(&conv.expect("kernel > 0"))?.unsqueeze(0)?;
 
-        let keep = ctx_tokens.len().min(n_prev);
+        let keep = ctx_tokens.len().min(n_prev + STATE_REWIND);
         let new_tokens = ctx_tokens[ctx_tokens.len() - keep..].to_vec();
-        let new_hist = padded.narrow(0, padded.dim(0)? - hist_len, hist_len)?.contiguous()?;
+        let all = Tensor::cat(&[&kept, &normed], 0)?;
+        let new_hist = all.narrow(0, all.dim(0)? - keep_rows, keep_rows)?.contiguous()?;
         states.insert(slot, PleState { pos: pos + t, tokens: new_tokens, hist: new_hist });
         (x + gated)? + conv
     }
@@ -424,6 +436,22 @@ impl Qsa {
         Tensor::cat(&[&r, &rest], D::Minus1)
     }
 
+    /// Append the indexer keys of `h` `(1, t, e)` at positions `pos..` to `slot`'s (a longer cache, rows of rejected
+    /// drafts, is cut back to `pos`); the slot's keys `(pos + t, head_dim)`, `None` when it has none up to `pos`.
+    pub(crate) fn append_keys(&self, h: &Tensor, slot: usize, pos: usize) -> Result<Option<Tensor>> {
+        let t = h.dim(1)?;
+        let raw = self.k_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.head_dim))?;
+        let mut cache = self.keys.lock().expect("qsa keys poisoned");
+        let prior = cache.remove(&slot).filter(|c| c.len >= pos);
+        let keys = match prior {
+            Some(c) => Tensor::cat(&[&c.keys.narrow(0, 0, pos)?, &raw], 0)?,
+            None if pos == 0 => raw,
+            None => return Ok(None),
+        };
+        cache.insert(slot, QsaKeys { len: pos + t, keys: keys.clone() });
+        Ok(Some(keys))
+    }
+
     /// Append this pass's indexer keys, and when some query sees more than `budget + ratio - 1` keys return the
     /// additive `(t, pos + t)` mask (causal and the block selection) in `dtype`; `None` means dense causal.
     pub(crate) fn mask(&self, h: &Tensor, slot: usize, pos: usize, dtype: DType) -> Result<Option<Tensor>> {
@@ -431,20 +459,11 @@ impl Qsa {
         if b != 1 {
             candle_core::bail!("{ARCH}: QSA runs one sequence at a time");
         }
-        let raw = self.k_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.head_dim))?;
-        let mut cache = self.keys.lock().expect("qsa keys poisoned");
-        let prior = cache.remove(&slot).filter(|c| c.len == pos);
-        let keys = match prior {
-            Some(c) => Tensor::cat(&[&c.keys, &raw], 0)?,
-            None if pos == 0 => raw,
-            None => {
-                tracing::warn!("{ARCH}: QSA has no indexer keys for slot {slot} at position {pos}; attending densely");
-                return Ok(None);
-            }
+        let Some(keys) = self.append_keys(h, slot, pos)? else {
+            tracing::warn!("{ARCH}: QSA has no indexer keys for slot {slot} at position {pos}; attending densely");
+            return Ok(None);
         };
         let l = pos + t;
-        cache.insert(slot, QsaKeys { len: l, keys: keys.clone() });
-        drop(cache);
         // TITAN_QSA=0: dense causal attention (debug comparison against the selection)
         if l <= self.budget + self.ratio - 1 || !mistralrs_quant::titan_cfg::flag("TITAN_QSA", true) {
             return Ok(None);
