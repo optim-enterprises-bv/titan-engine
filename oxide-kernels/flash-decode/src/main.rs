@@ -53,6 +53,8 @@ pub mod kernels {
     pub const OFF_SUM: u32 = OFF_SC + 24;
     pub const OFF_LEN: u32 = OFF_SUM + 24;
     pub const SMEM_WORDS: usize = 9504;
+    /// V loads in flight per phase B batch.
+    pub const VB: usize = 16;
 
     pub const LOG2E: f32 = f32::from_bits(0x3fb8aa3b);
     /// llama.cpp FATTN_KQ_MAX_OFFSET = 3.0f*0.6931f (f32 product).
@@ -227,6 +229,10 @@ pub mod kernels {
         let half = tid & 1;
         let c = thread::blockIdx_x() as i32;
         let kvh = thread::blockIdx_y() as i32;
+        // blockIdx.z: rows rb..rb + n_rows of a call of gridDim.z * n_rows rows (kv_total: its last row's keys)
+        let zg = thread::blockIdx_z() as i32;
+        let rb = zg * n_rows;
+        let kv_total = kv_total - (thread::gridDim_z() as i32 - 1 - zg) * n_rows;
         let gact = n_rep * n_rows;
         let c0 = c * chunk;
         let c1 = imin(c0 + chunk, kv_total);
@@ -242,7 +248,7 @@ pub mod kernels {
             if ji < gact {
                 let r = ji / n_rep;
                 let hd = kvh * n_rep + ji % n_rep;
-                let off = (hd as i64 * q_hs as i64 + r as i64 * q_rs as i64 + tid as i64) as usize;
+                let off = (hd as i64 * q_hs as i64 + (rb + r) as i64 * q_rs as i64 + tid as i64) as usize;
                 val = mul(f32::from_bits((*q.add(off) as u32) << 16), scale);
             }
             sts(sb + w(OFF_Q + (jj as u32) * 256 + tid as u32), val);
@@ -266,7 +272,7 @@ pub mod kernels {
                 let mut any = 0u32;
                 let mut r = 0;
                 while r < n_rows {
-                    any |= ldg_u32(sel.add(r as usize * sel_ws as usize + wi));
+                    any |= ldg_u32(sel.add((rb + r) as usize * sel_ws as usize + wi));
                     r += 1;
                 }
                 if any == 0 {
@@ -322,7 +328,7 @@ pub mod kernels {
                 let len = lds(sb + w(OFF_LEN + j as u32)).to_bits() as i32;
                 let mut seen = key < len;
                 if SEL && seen {
-                    let wd = ldg_u32(sel.add((j as i32 / n_rep) as usize * sel_ws as usize + wi));
+                    let wd = ldg_u32(sel.add((rb + j as i32 / n_rep) as usize * sel_ws as usize + wi));
                     seen = (wd >> ((key & 127) >> 2)) & 1 != 0;
                 }
                 s[j] = if seen { tot } else { NEG_INF };
@@ -420,15 +426,18 @@ pub mod kernels {
                 }
             };
             let mut kk = 0;
-            while kk + 4 <= nfull {
-                let v0 = ldv(kk);
-                let v1 = ldv(kk + 1);
-                let v2 = ldv(kk + 2);
-                let v3 = ldv(kk + 3);
-                let vs = [v0, v1, v2, v3];
+            // VB loads in flight per batch; the fma order over keys is unchanged
+            while kk + VB as i32 <= nfull {
+                let mut vs = [0f32; VB];
                 let mut u = 0;
                 #[unroll]
-                while u < 4 {
+                while u < VB {
+                    vs[u] = ldv(kk + u as i32);
+                    u += 1;
+                }
+                let mut u = 0;
+                #[unroll]
+                while u < VB {
                     let pa = sb + w(OFF_P + ((kk + u as i32) as u32) * (G as u32));
                     let mut j = 0;
                     #[unroll]
@@ -442,7 +451,7 @@ pub mod kernels {
                     }
                     u += 1;
                 }
-                kk += 4;
+                kk += VB as i32;
             }
             while kk < nfull {
                 let vv = ldv(kk);
@@ -488,7 +497,7 @@ pub mod kernels {
             if ji < gact {
                 let r = ji / n_rep;
                 let hd = kvh * n_rep + ji % n_rep;
-                let qi = (r * n_heads + hd) as u64;
+                let qi = ((rb + r) * n_heads + hd) as u64;
                 *part.add(((qi * nchunks as u64 + c as u64) * 256 + tid as u64) as usize) = acc[j];
             }
             j += 1;
@@ -496,7 +505,7 @@ pub mod kernels {
         if tid < gact {
             let r = tid / n_rep;
             let hd = kvh * n_rep + tid % n_rep;
-            let qi = (r * n_heads + hd) as u64;
+            let qi = ((rb + r) * n_heads + hd) as u64;
             let mo = meta.add(((qi * nchunks as u64 + c as u64) * 2) as usize);
             *mo = lds(sb + w(OFF_M + tid as u32));
             *mo.add(1) = lds(sb + w(OFF_SUM + tid as u32));

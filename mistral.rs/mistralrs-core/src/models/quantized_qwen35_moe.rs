@@ -5163,12 +5163,12 @@ impl ModelWeights {
             let tokens = Tensor::new(&toks[st.mtp_len..=pos_c], &self.device)?.unsqueeze(0)?;
             let (logits, mut h) =
                 self.mtp_forward(mtp, &mut kv, &tokens, &Tensor::cat(&h_rows, 0)?, st.mtp_len, true)?;
-            let mut draft = logits.expect("logits").argmax(D::Minus1)?.to_scalar::<u32>()?;
+            let mut draft = draft_top1(&logits.expect("logits"))?;
             let mut drafts = vec![draft];
             for i in 1..mtp.n_draft {
                 let tok = Tensor::new(&[draft], &self.device)?.unsqueeze(0)?;
                 let (logits, h_next) = self.mtp_forward(mtp, &mut kv, &tok, &h, pos_c + i, true)?;
-                draft = logits.expect("logits").argmax(D::Minus1)?.to_scalar::<u32>()?;
+                draft = draft_top1(&logits.expect("logits"))?;
                 drafts.push(draft);
                 h = h_next;
             }
@@ -6044,4 +6044,14 @@ mod tests {
             assert_eq!(data, grouped, "n_k={n_k} n_v={n_v}");
         }
     }
+}
+
+/// The greedy draft token of one logits row (two-stage top-1 on CUDA, lowest index on ties).
+fn draft_top1(logits: &Tensor) -> Result<u32> {
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() {
+        let l = logits.flatten_all()?.to_dtype(DType::F32)?;
+        return Ok(crate::ops::cuda_top1_logits_f32_cached(&l, &mut None)?[1] as u32);
+    }
+    logits.flatten_all()?.argmax(D::Minus1)?.to_scalar::<u32>()
 }

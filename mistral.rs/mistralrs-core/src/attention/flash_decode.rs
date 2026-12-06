@@ -26,7 +26,7 @@ use std::sync::{Mutex, OnceLock};
 
 use candle_core::{
     cuda::{
-        cudarc::driver::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg},
+        cudarc::driver::{sys, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg},
         CudaDevice, DeviceId, WrapErr,
     },
     CudaStorage, DType, Device, Result, Shape, Storage, Tensor,
@@ -68,6 +68,15 @@ const NAMES: [&str; 13] = [
 ];
 /// First `NAMES` index of the bitmap kernels.
 const SEL_BASE: usize = 7;
+
+/// Streaming multiprocessors (a call's rows go to separate blocks while its grid fits one wave).
+fn sm_count(dev: &CudaDevice) -> usize {
+    static SMS: OnceLock<usize> = OnceLock::new();
+    *SMS.get_or_init(|| {
+        let a = sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
+        dev.cuda_stream().context().attribute(a).map_or(0, |n| n as usize)
+    })
+}
 
 fn func(dev: &CudaDevice, idx: usize) -> Result<CudaFunction> {
     let key = (dev.id(), idx);
@@ -246,7 +255,10 @@ pub(crate) fn decode_rows_sel(
         let rows = rows_per.min(m - r0);
         let l = past + r0 + rows;
         let nchunks = l.div_ceil(chunk);
-        let g = n_rep * rows;
+        // rows over grid z (bit-identical per row) while one block per row still fits one wave
+        let z = if nchunks * kvh * rows <= sm_count(&dev) { rows } else { 1 };
+        let rpb = rows / z;
+        let g = n_rep * rpb;
         let gi = if g <= 8 {
             0
         } else if g <= 16 {
@@ -279,6 +291,7 @@ pub(crate) fn decode_rows_sel(
             chunk as i32,
             nchunks as i32,
         );
+        let rpb_i = rpb as i32;
         let (q_hs, q_rs) = ((m * HEAD_DIM) as i32, HEAD_DIM as i32);
         let (out_rs, out_hs) = ((h * HEAD_DIM) as i32, HEAD_DIM as i32);
         let scale = p.softmax_scale;
@@ -292,7 +305,7 @@ pub(crate) fn decode_rows_sel(
         b.arg(&n_rep_i)
             .arg(&h_i)
             .arg(&l_i)
-            .arg(&rows_i)
+            .arg(&rpb_i)
             .arg(&chunk_i)
             .arg(&nch_i);
         b.arg(&q_hs).arg(&q_rs).arg(&k_hs).arg(&v_hs);
@@ -301,7 +314,7 @@ pub(crate) fn decode_rows_sel(
             b.arg(ptr).arg(ws);
         }
         let cfg_s = LaunchConfig {
-            grid_dim: (nchunks as u32, kvh as u32, 1),
+            grid_dim: (nchunks as u32, kvh as u32, z as u32),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };

@@ -94,8 +94,17 @@ fn call(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &DeviceBu
 #[allow(clippy::too_many_arguments)]
 fn call_k(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &DeviceBuffer<u8>, dv: &DeviceBuffer<u8>,
        r0: usize, rows: usize, l: usize, chunk: usize, reps: usize, fp8: bool, sel: Option<(u64, usize)>) -> (Vec<u16>, f64) {
+    call_kz(st, f, c, dq, dk, dv, r0, rows, l, chunk, reps, fp8, sel, 1)
+}
+
+/// `call_k` with the rows split over `z` blocks along grid z (rows / z rows each).
+#[allow(clippy::too_many_arguments)]
+fn call_kz(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &DeviceBuffer<u8>, dv: &DeviceBuffer<u8>,
+       r0: usize, rows: usize, l: usize, chunk: usize, reps: usize, fp8: bool, sel: Option<(u64, usize)>, z: usize) -> (Vec<u16>, f64) {
     let n_rep = c.n_heads / c.n_kv;
-    let g = n_rep * rows;
+    assert!(rows % z == 0);
+    let rpb = rows / z;
+    let g = n_rep * rpb;
     let gi = if g <= 8 { 0 } else if g <= 16 { 1 } else { 2 };
     let func = if sel.is_some() { &f.sel[gi + if fp8 { 3 } else { 0 }] } else { match (fp8, g <= 8, g <= 16) {
         (false, true, _) => &f.g8,
@@ -116,7 +125,7 @@ fn call_k(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &Device
     let launch = || {
         let mut a: Vec<[u8; 8]> = vec![
             b8(qp), b8(dk.cu_deviceptr()), b8(dv.cu_deviceptr()), b8(part.cu_deviceptr()), b8(meta.cu_deviceptr()),
-            b8(scale.to_bits() as u64), b8(n_rep as u64), b8(c.n_heads as u64), b8(l as u64), b8(rows as u64),
+            b8(scale.to_bits() as u64), b8(n_rep as u64), b8(c.n_heads as u64), b8(l as u64), b8(rpb as u64),
             b8(chunk as u64), b8(nchunks as u64), b8((c.rows * D) as u64), b8(D as u64),
             b8((c.cap * D) as u64), b8((c.cap * D) as u64),
         ];
@@ -125,7 +134,7 @@ fn call_k(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &Device
             a.push(b8(ws as u64));
         }
         let mut p: Vec<*mut std::ffi::c_void> = a.iter_mut().map(|v| v.as_mut_ptr() as *mut std::ffi::c_void).collect();
-        unsafe { kdiff::cuda_core::simt::launch_kernel_on_stream(func, (nchunks as u32, c.n_kv as u32, 1), (256, 1, 1), 0, st, &mut p).unwrap() };
+        unsafe { kdiff::cuda_core::simt::launch_kernel_on_stream(func, (nchunks as u32, c.n_kv as u32, z as u32), (256, 1, 1), 0, st, &mut p).unwrap() };
         let mut b: Vec<[u8; 8]> = vec![
             b8(part.cu_deviceptr()), b8(meta.cu_deviceptr()), b8(out.cu_deviceptr()), b8(c.n_heads as u64), b8(rows as u64),
             b8(l as u64), b8(chunk as u64), b8(nchunks as u64), b8((c.n_heads * D) as u64), b8(D as u64),
@@ -265,7 +274,12 @@ pub fn run() -> bool {
                     for &chunk in &[128usize, 256] {
                         let (a, _) = call_k(&st, &f, &c, &dq, &dkb, &dvb, 0, rows, l, chunk, 0, false, None);
                         let (b, _) = call_k(&st, &f, &c, &dq, &dk8, &dv8, 0, rows, l, chunk, 0, true, None);
+                        let (bz, _) = call_kz(&st, &f, &c, &dq, &dk8, &dv8, 0, rows, l, chunk, 0, true, None, rows);
                         n8 += 1;
+                        if b != bz {
+                            bad8 += 1;
+                            println!("FP8 Z-SPLIT MISMATCH heads {n_heads}/{n_kv} l {l} rows {rows} chunk {chunk}");
+                        }
                         if a != b {
                             bad8 += 1;
                             let diff = a.iter().zip(&b).filter(|(x, y)| x != y).count();
@@ -347,6 +361,16 @@ pub fn run() -> bool {
                             }
                         }
                     }
+                    // (2b) rows split over grid z: bit-identical to the one-block launch
+                    if rows > 1 {
+                        let (oz, _) = call_kz(&st, &f, &c, &dq, &dk, &dv, 0, rows, l, chunk, 0, false, None, rows);
+                        n_exact += 1;
+                        if oz != o {
+                            n_exact_fail += 1;
+                            ok = false;
+                            println!("Z-SPLIT FAIL heads {n_heads}/{n_kv} L {l} rows {rows} chunk {chunk}");
+                        }
+                    }
                     outs.push(o);
                 }
                 if rows == 1 && n_heads == 16 && l > 256 {
@@ -364,6 +388,17 @@ pub fn run() -> bool {
         ok = false;
     }
     if std::env::var("FD_TIME").is_ok_and(|v| v == "1") {
+        for &l in &[300usize, 600, 1200, 2400, 5000] {
+            let c = Case { n_heads: 16, n_kv: 2, l, rows: 2, cap: l + 64, qmul: 1.0 };
+            let dt = make(&mut rng, &c);
+            let dq = DeviceBuffer::from_host(&st, &kdiff::as_bytes(&dt.q)).unwrap();
+            let k8: Vec<u8> = (0..c.n_kv * c.cap * D).map(|i| (i * 37 % 120) as u8).collect();
+            let (dk, dv) = (DeviceBuffer::from_host(&st, &k8).unwrap(), DeviceBuffer::from_host(&st, &k8).unwrap());
+            for z in [1usize, 2] {
+                let (_, us) = call_kz(&st, &f, &c, &dq, &dk, &dv, 0, 2, l, 256, 200, true, None, z);
+                println!("  time fp8 L {l} rows 2 z {z}: {us:.1} us");
+            }
+        }
         for &l in &[2100usize, 4096, 13000, 28000, 60000] {
             let c = Case { n_heads: 16, n_kv: 2, l, rows: 3, cap: l + 64, qmul: 1.0 };
             let dt = make(&mut rng, &c);
