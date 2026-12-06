@@ -31,6 +31,8 @@ pub static IQ3XXS_GRID: [u32; 256] = include!("iq3xxs_grid.rs");
 pub static IQ2XS_GRID: [u32; 1024] = include!("iq2xs_grid.rs");
 /// iq2xxs_grid in global memory: entry i is words 2i (low 4 bytes) and 2i + 1 (high 4 bytes).
 pub static IQ2XXS_GRID: [u32; 512] = include!("iq2xxs_grid.rs");
+/// iq3s_grid in global memory (9-bit index).
+pub static IQ3S_GRID: [u32; 512] = include!("iq3s_grid.rs");
 
 #[cuda_module]
 mod kernels {
@@ -107,6 +109,13 @@ mod kernels {
     /// GGML IQ2_XXS (type 16): half d, 32 u16 (66 bytes, 2-byte aligned); same thread layout as IQ2_XS.
     const FMT_IQ2_XXS: u32 = 12;
     const IQ2_XXS_BYTES: usize = 66;
+    /// GGML IQ3_S (type 21): half d, qs 64, qh 8, signs 32, scales 4, 110 bytes (2-byte aligned); IQK thread layout.
+    const FMT_IQ3_S: u32 = 13;
+    const IQ3_S_BYTES: usize = 110;
+    const IQ3_S_QS: usize = 2;
+    const IQ3_S_QH: usize = 66;
+    const IQ3_S_SIGNS: usize = 74;
+    const IQ3_S_SCALES: usize = 106;
     /// Shared by IQ3_XXS, IQ4_XS, Q3_K, Q2_K, IQ2_XS and IQ2_XXS.
     const IQK_THREADS_PER_BLOCK: usize = 8;
     const IQK_BLOCKS_PER_ITER: usize = 16;
@@ -469,6 +478,41 @@ mod kernels {
         fma::<FTZ>(d, sumi as f32, tmp)
     }
 
+    #[inline(always)]
+    fn iq3s_grid(i: u32) -> u32 {
+        unsafe { *(&raw const super::IQ3S_GRID as *const u32).add((i & 511) as usize) }
+    }
+
+    /// `tmp += vec_dot_iq3_s_q8_1(...)`: 9-bit grid index (qs byte | qh bit << 8), signs from the sign bytes via
+    /// `__vcmpne4` / `__vsub4`, dp4a, `sumi *= 1 + 2 * scale4`, then `fma.ftz(mul.ftz(d, d8), (float)sumi, tmp)`.
+    /// SAFETY: `b` starts an IQ3_S block, `xb` its 8 Q8_1 blocks; `iqs` even, < 16.
+    #[inline(always)]
+    unsafe fn acc_iq3_s<const FTZ: bool>(tmp: f32, b: *const u8, x: &[u32], xb: usize, iqs: usize) -> f32 {
+        let q0 = ld32(b, IQ3_S_QS + 4 * iqs);
+        let q1 = ld32(b, IQ3_S_QS + 4 * (iqs + 1));
+        let qh = *b.add(IQ3_S_QH + iqs / 2) as u32;
+        let sp = ld32(b, IQ3_S_SIGNS + 4 * (iqs / 2));
+        let bq8 = xb + (iqs / 2) * Q8_WORDS;
+        let mut sumi = 0i32;
+        let mut l0 = 0u32;
+        while l0 < 8 {
+            let q = if l0 < 4 { q0 } else { q1 };
+            let s = 8 * (l0 % 4);
+            let g0 = iq3s_grid(((q >> s) & 0xFF) | ((qh << (8 - l0)) & 0x100));
+            let g1 = iq3s_grid(((q >> (s + 8)) & 0xFF) | ((qh << (7 - l0)) & 0x100));
+            let s8 = (sp >> (4 * l0)) & 0xFF;
+            let s0 = vcmpne4_zero(((s8 & 0x03) << 7) | ((s8 & 0x0C) << 21));
+            let s1 = vcmpne4_zero(((s8 & 0x30) << 3) | ((s8 & 0xC0) << 17));
+            sumi = dotprod::dp4a_s32(vsub4(g0 ^ s0, s0), *x.get_unchecked(bq8 + 1 + l0 as usize), sumi);
+            sumi = dotprod::dp4a_s32(vsub4(g1 ^ s1, s1), *x.get_unchecked(bq8 + 2 + l0 as usize), sumi);
+            l0 += 2;
+        }
+        let sc = (*b.add(IQ3_S_SCALES + iqs / 4) as u32 >> ((iqs as u32) << 1 & 0x04)) & 0x0F;
+        let sumi = sumi.wrapping_mul(1 + 2 * sc as i32);
+        let d = mul::<FTZ>(half_lo(ld16(b, 0)), half_lo(*x.get_unchecked(bq8)));
+        fma::<FTZ>(d, sumi as f32, tmp)
+    }
+
     /// `tmp += vec_dot_iq4_xs_q8_1(...)`: four nibble words -> kvalues_iq4nl bytes, eight dp4a,
     /// times the 6-bit sub-block scale - 32, then `fma.ftz(mul.ftz(d, d8), (float)sumi, tmp)`.
     /// SAFETY: `b` starts an IQ4_XS block (4-byte aligned), `xb` its 8 Q8_1 blocks; `iqs` in 0, 4, .., 28.
@@ -751,13 +795,15 @@ mod kernels {
             };
         let x_base = input_row * (k_padded as usize / 32) * Q8_WORDS;
         let mut tmp = 0f32;
-        if FMT == FMT_IQ3_XXS || FMT == FMT_IQ4_XS || FMT == FMT_Q3K || FMT == FMT_Q2K || FMT == FMT_IQ2_XS || FMT == FMT_IQ2_XXS {
+        if FMT == FMT_IQ3_XXS || FMT == FMT_IQ4_XS || FMT == FMT_Q3K || FMT == FMT_Q2K || FMT == FMT_IQ2_XS || FMT == FMT_IQ2_XXS || FMT == FMT_IQ3_S {
             let bb = if FMT == FMT_IQ2_XS {
                 IQ2_XS_BYTES
             } else if FMT == FMT_IQ2_XXS {
                 IQ2_XXS_BYTES
             } else if FMT == FMT_IQ3_XXS {
                 IQ3_XXS_BYTES
+            } else if FMT == FMT_IQ3_S {
+                IQ3_S_BYTES
             } else if FMT == FMT_IQ4_XS {
                 IQ4_XS_BYTES
             } else if FMT == FMT_Q2K {
@@ -775,6 +821,8 @@ mod kernels {
                 let xb = x_base + kbx * Q8_PER_KBLOCK * Q8_WORDS;
                 tmp = if FMT == FMT_IQ3_XXS {
                     acc_iq3_xxs::<FTZ>(tmp, b, x, xb, kqs)
+                } else if FMT == FMT_IQ3_S {
+                    acc_iq3_s::<FTZ>(tmp, b, x, xb, kqs)
                 } else if FMT == FMT_IQ4_XS {
                     acc_iq4_xs::<FTZ>(tmp, b, x, xb, kqs)
                 } else if FMT == FMT_Q2K {
@@ -1002,6 +1050,13 @@ mod kernels {
                                         n: u32, k: u32, k_padded: u32, topk: u32, input_dim1: u32) {
         moe_gemv::<true, FMT_IQ3_XXS>(w, x, ids, slot_map, out, n, k, k_padded, topk, input_dim1)
     }
+    /// IQ3_S: llama.cpp's `mul_mat_vec_q<GGML_TYPE_IQ3_S, 1, false>` float program (fast-math).
+    #[kernel]
+    #[launch_bounds(128)]
+    pub unsafe fn iq3_s_q8_1_moe_gemv(w: &[u32], x: &[u32], ids: &[u32], slot_map: &[u32], out: *mut f32,
+                                      n: u32, k: u32, k_padded: u32, topk: u32, input_dim1: u32) {
+        moe_gemv::<true, FMT_IQ3_S>(w, x, ids, slot_map, out, n, k, k_padded, topk, input_dim1)
+    }
     /// IQ4_XS: llama.cpp's `mul_mat_vec_q<GGML_TYPE_IQ4_XS, 1, false>` float program (fast-math).
     #[kernel]
     #[launch_bounds(128)]
@@ -1113,7 +1168,7 @@ fn ref_kernel(fmt: cpu::Format) -> &'static str {
         cpu::Format::Q6K => "indexed_moe_forward_q6k_q8_1",
         // llama.cpp mul_mat_vec_q<type, 1> (different ABI: launched by llama_gate, never by the main loop)
         cpu::Format::Q1_0 | cpu::Format::IQ4NL | cpu::Format::MXFP4 | cpu::Format::NVFP4 | cpu::Format::IQ3XXS
-        | cpu::Format::IQ4XS | cpu::Format::Q3K | cpu::Format::Q2K | cpu::Format::IQ2XS | cpu::Format::IQ2XXS => "mul_mat_vec_q",
+        | cpu::Format::IQ4XS | cpu::Format::Q3K | cpu::Format::Q2K | cpu::Format::IQ2XS | cpu::Format::IQ2XXS | cpu::Format::IQ3S => "mul_mat_vec_q",
     }
 }
 
@@ -1132,6 +1187,7 @@ fn ox_kernel(fmt: cpu::Format) -> &'static str {
         cpu::Format::Q2K => "q2k_q8_1_moe_gemv",
         cpu::Format::IQ2XS => "iq2_xs_q8_1_moe_gemv",
         cpu::Format::IQ2XXS => "iq2_xxs_q8_1_moe_gemv",
+        cpu::Format::IQ3S => "iq3_s_q8_1_moe_gemv",
     }
 }
 
@@ -1157,7 +1213,7 @@ fn adversarial_weights(fmt: cpu::Format, blocks: usize, seed: u64) -> Vec<u8> {
     let mut b: Vec<u8> = (0..blocks * bb).map(|_| r.next() as u8).collect();
     let halves: &[usize] = match fmt {
         cpu::Format::Q6K => &[208],
-        cpu::Format::Q1_0 | cpu::Format::IQ4NL | cpu::Format::IQ3XXS | cpu::Format::IQ4XS | cpu::Format::IQ2XS | cpu::Format::IQ2XXS => &[0],
+        cpu::Format::Q1_0 | cpu::Format::IQ4NL | cpu::Format::IQ3XXS | cpu::Format::IQ4XS | cpu::Format::IQ2XS | cpu::Format::IQ2XXS | cpu::Format::IQ3S => &[0],
         cpu::Format::Q3K => &[108],
         cpu::Format::Q2K => &[80, 82],
         // the e byte is drawn above
@@ -1544,7 +1600,7 @@ fn main() {
     println!(
         "{}",
         if all_ok && skipped.is_empty() {
-            "KERNEL GATE: PASS (bit-identical, Q4_K + Q5_K + Q6_K + Q1_0 + IQ4_NL + MXFP4 + NVFP4 + IQ3_XXS + IQ4_XS + Q3_K + Q2_K + IQ2_XS + IQ2_XXS, permuted slots)"
+            "KERNEL GATE: PASS (bit-identical, Q4_K + Q5_K + Q6_K + Q1_0 + IQ4_NL + MXFP4 + NVFP4 + IQ3_XXS + IQ4_XS + Q3_K + Q2_K + IQ2_XS + IQ2_XXS + IQ3_S, permuted slots)"
         } else if all_ok {
             "KERNEL GATE: PASS for what ran (skipped sections listed above)"
         } else {
@@ -1686,6 +1742,9 @@ fn llama_specs() -> Vec<LlamaSpec> {
         // 256-value blocks, 16 per iteration: 4096 = one iteration, 512 = 2 blocks (Qwen3.6 down), 12288 = 3,
         // 4352 = a ragged 2nd iteration. Real tensors: Qwen3.6-35B-A3B UD-Q3_K_M (extract_qwen36.py).
         LlamaSpec { fmt: cpu::Format::IQ3XXS, name: "iq3_xxs", ggml_type: 18, env: "IQ3_XXS_EXPERTS", files: QWEN36_GATE_UP,
+                    adversarial: &[(4096, 64), (512, 64), (12288, 40), (4352, 33)], ref_rows: 1 },
+        // Qwen4-35B-A3B UD-Q3_K_XL gate/up experts (layers 0-23)
+        LlamaSpec { fmt: cpu::Format::IQ3S, name: "iq3_s", ggml_type: 21, env: "IQ3_S_EXPERTS", files: &[],
                     adversarial: &[(4096, 64), (512, 64), (12288, 40), (4352, 33)], ref_rows: 1 },
         LlamaSpec { fmt: cpu::Format::IQ4XS, name: "iq4_xs", ggml_type: 23, env: "IQ4_XS_EXPERTS", files: QWEN36_DOWN,
                     adversarial: &[(4096, 64), (512, 64), (12288, 40), (4352, 33)], ref_rows: 1 },

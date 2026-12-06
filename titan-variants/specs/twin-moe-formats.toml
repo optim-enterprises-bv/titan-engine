@@ -117,3 +117,11 @@ doc = "GGML type 16: half d, 8 x (4 iq2xxs_grid index bytes + u32 of 4 x 7 sign 
 id = 12
 prefix = "iq2_xxs"
 ftz = true
+
+# GGML type 21: half d, 64 grid-index bytes, 8 high-bit bytes, 32 sign bytes, 4 scale bytes (110 bytes).
+[[twin.variant]]
+name = "IQ3S"
+doc = "GGML type 21: half d, 64 low grid-index bytes + 8 qh bytes into iq3s_grid, 32 sign bytes, 4-bit scales (110 bytes)."
+id = 13
+prefix = "iq3_s"
+ftz = true

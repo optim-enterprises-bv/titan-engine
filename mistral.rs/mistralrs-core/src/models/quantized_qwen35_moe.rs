@@ -3797,10 +3797,15 @@ impl ModelWeights {
                 let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
                 q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))
             };
+            // a tiered MoE that reads routing ids on the host (tracing, fully resident) runs outside the graph
+            let ffn_in_graph = match &layer.ffn {
+                Ffn::Moe(m) => m.experts.graph_capturable(),
+                _ => true,
+            };
             match (&layer.mixer, hybrid_cache.get_mut(i)) {
                 (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
                     let key = SegKey {
-                        tag: "q4v.gdn",
+                        tag: if ffn_in_graph { "q4v.gdn" } else { "q4v.gdn.mix" },
                         layer: i,
                         extra: vec![n as u64, slot as u64, dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?],
                     };
@@ -3819,14 +3824,20 @@ impl ModelWeights {
                             }
                             Ok(())
                         })?;
-                        let mut o = vec![ffn_tail(&ins[0], &out.to_dtype(DType::F32)?, &inject.expect("layer mixers inject"))?];
+                        let inject = inject.expect("layer mixers inject");
+                        let mut o = if ffn_in_graph {
+                            vec![ffn_tail(&ins[0], &out.to_dtype(DType::F32)?, &inject)?]
+                        } else {
+                            vec![out.to_dtype(DType::F32)?, inject]
+                        };
                         for r in rows {
                             o.extend([r.mixed_qkv, r.b, r.a]);
                         }
                         Ok(o)
                     })?;
-                    x = outs[0].clone();
-                    let rows = outs[1..].chunks(3).map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() }).collect();
+                    let lead = if ffn_in_graph { 1 } else { 2 };
+                    x = if ffn_in_graph { outs[0].clone() } else { ffn_tail(&x, &outs[0], &outs[1])? };
+                    let rows = outs[lead..].chunks(3).map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() }).collect();
                     gdn_replay.push((i, gdn.state_step(self.gdn_dtype), rows));
                 }
                 (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
@@ -3839,10 +3850,14 @@ impl ModelWeights {
                         None => None,
                     };
                     let h = attn.forward_decode_rows_sel(&pre[0], kv_cache, &rows_positions, Some(flash_params), sel.as_ref())?.contiguous()?;
-                    x = g.run(SegKey { tag: "q4v.attn.post", layer: i, extra: vec![n as u64] }, &[&x, &h, &pre[1]], |ins| {
-                        Ok(vec![ffn_tail(&ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
-                    })?
-                    .remove(0);
+                    x = if ffn_in_graph {
+                        g.run(SegKey { tag: "q4v.attn.post", layer: i, extra: vec![n as u64] }, &[&x, &h, &pre[1]], |ins| {
+                            Ok(vec![ffn_tail(&ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
+                        })?
+                        .remove(0)
+                    } else {
+                        ffn_tail(&x, &h.to_dtype(DType::F32)?, &pre[1])?
+                    };
                 }
                 _ => candle_core::bail!("qwen4exp: layer {i} cache kind does not match its mixer"),
             }
