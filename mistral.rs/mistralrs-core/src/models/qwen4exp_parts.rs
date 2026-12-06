@@ -176,6 +176,10 @@ mod fused {
             return Ok(None);
         }
         let x = x.contiguous()?;
+        // the kernel reads x 16 bytes at a time
+        if addr(&x)? % 16 != 0 {
+            return Ok(None);
+        }
         let d = dev(&x)?;
         let tpr = (k / MATVEC_VEC / MATVEC_MIN_STEPS).next_power_of_two().clamp(32, MATVEC_BLOCK as usize) as u32;
         let name = match rows {

@@ -479,6 +479,14 @@ pub mod kernels {
         *y.add(i) = float::add_rn_f32(*x.add(i), float::mul_rn_f32(ov, *w.add(r * hc + g)));
     }
 
+    /// Four f32 at a 16-byte aligned `p` in one read-only load.
+    #[inline(always)]
+    unsafe fn ld_f32x4(p: *const f32) -> [f32; 4] {
+        let (a, b, c, d): (f32, f32, f32, f32);
+        ptx_asm!("ld.global.nc.v4.f32 {%0, %1, %2, %3}, [%4];", out("=f") a, out("=f") b, out("=f") c, out("=f") d, in("l") p as u64);
+        [a, b, c, d]
+    }
+
     const Q8_0_BYTES: usize = 34;
     const Q8_0_BLOCK: usize = 32;
     /// Values a thread takes per step (two u16 loads; a block's quants are only 2-byte aligned).
@@ -513,13 +521,25 @@ pub mod kernels {
                 let qp = blk.add(2 + e % Q8_0_BLOCK) as *const u16;
                 let (lo, hi) = (*qp, *qp.add(1));
                 let q = [(lo & 0xff) as u8 as i8, (lo >> 8) as u8 as i8, (hi & 0xff) as u8 as i8, (hi >> 8) as u8 as i8];
+                // a row's MV_VEC values as one 16-byte load (x is 16-byte aligned, e a multiple of 4)
+                let mut xv = [[0f32; MV_VEC]; R];
+                let mut r = 0usize;
+                while r < R {
+                    thread::__unroll_config(0);
+                    if r < rows {
+                        xv[r] = ld_f32x4(x.add(r * k + e));
+                    }
+                    r += 1;
+                }
                 let mut v = 0usize;
                 while v < MV_VEC {
+                    thread::__unroll_config(0);
                     let wv = float::mul_rn_f32(d, q[v] as f32);
                     let mut r = 0usize;
                     while r < R {
+                        thread::__unroll_config(0);
                         if r < rows {
-                            acc[r] = float::fma_rn_f32(wv, *x.add(r * k + e + v), acc[r]);
+                            acc[r] = float::fma_rn_f32(wv, xv[r][v], acc[r]);
                         }
                         r += 1;
                     }
