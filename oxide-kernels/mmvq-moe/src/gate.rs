@@ -434,7 +434,14 @@ struct Shape {
 fn shapes() -> Vec<Shape> {
     let data = concat!(env!("CARGO_MANIFEST_DIR"), "/data");
     let mut v = Vec::new();
-    let mut add = |fmt, k, n, experts, file: Option<String>, mode| v.push(Shape { fmt, k, n, experts, file, mode });
+    let mut add = |fmt, k, n, experts, file: Option<String>, mode| {
+        // a tensor case runs only where extract_q35.py has written its file
+        if let Some(f) = file.as_deref().filter(|f| !std::path::Path::new(f).exists()) {
+            println!("skip {f}: not extracted (extract_q35.py)");
+            return;
+        }
+        v.push(Shape { fmt, k, n, experts, file, mode })
+    };
     // the 35B service tensors (first 32 experts of layer 0 / 1)
     add(Fmt::Q4K, 2048, 512, 32, Some(format!("{data}/q35.blk0.ffn_gate_exps.q4k.k2048n512")), Mode::Normal);
     add(Fmt::Q5K, 512, 2048, 32, Some(format!("{data}/q35.blk0.ffn_down_exps.q5k.k512n2048")), Mode::Normal);
