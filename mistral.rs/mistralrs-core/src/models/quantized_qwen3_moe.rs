@@ -75,7 +75,8 @@ impl Experts {
     pub(crate) fn graph_capturable(&self) -> bool {
         match self {
             Experts::Tiered { gate, up, down } => mistralrs_quant::TieredExperts::doorbell_capturable(gate, up, down),
-            Experts::Stock { .. } | Experts::Nq { .. } => false,
+            Experts::Stock { .. } => true,
+            Experts::Nq { .. } => false,
         }
     }
 

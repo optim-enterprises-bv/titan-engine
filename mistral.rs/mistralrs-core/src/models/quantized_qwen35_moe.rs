@@ -3178,8 +3178,11 @@ impl ModelWeights {
         {
             // a decode step carrying staged speculative tokens
             if self.hc_head.is_some() {
-                let r = self.forward_verify_hc(input_ids, ctx);
-                return r;
+                #[cfg(feature = "cuda")]
+                if self.device.is_cuda() && self.mapper.as_ref().is_none_or(|m| m.get_unique_devices().len() == 1) && !ctx.is_paged() {
+                    return self.forward_verify_hc_graphed(input_ids, ctx);
+                }
+                return self.forward_verify_hc(input_ids, ctx);
             }
             #[cfg(feature = "cuda")]
             // each verify width is its own set of captured graphs, and their outputs (the GDN state snapshots of every
@@ -3754,6 +3757,102 @@ impl ModelWeights {
         st.last = Some((start, x.squeeze(0)?));
         let gdn = if replay { GdnRollback::Replay(gdn_replay) } else { GdnRollback::States(gdn_states) };
         st.verify = Some(VerifyRecord { start, rows: n, slot, gdn });
+        Ok(logits)
+    }
+
+    /// `forward_verify_hc` as piecewise CUDA graphs: a GDN layer (hyper-connection mixes, mixer, MoE with its
+    /// doorbell experts) is one segment; the PLE gather and an attention layer's QSA selection and attention run
+    /// eagerly between segments. Keyed by the row count and recurrent slot.
+    #[cfg(feature = "cuda")]
+    fn forward_verify_hc_graphed(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        use super::titan_graph::{dptr, SegKey};
+        let g = &self.graphs;
+        let (head, hc) = self.hc_head.as_ref().expect("checked by the caller");
+        let n = input_ids.dim(1)?;
+        let start = ctx.seqlen_offsets().first().copied().ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing seqlen offset"))?;
+        let recurrent_metadata = ctx
+            .recurrent_metadata()
+            .cloned()
+            .ok_or_else(|| candle_core::Error::msg("qwen4exp: hybrid recurrent metadata is required"))?;
+        let host = recurrent_metadata.state_indices_host();
+        let slot = host.and_then(|h| h.first().copied()).ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing recurrent slot"))? as usize;
+        let indices = recurrent_metadata.state_indices().clone();
+        let flash_params = ctx.flash_params();
+        let rows_positions = crate::pipeline::text_positions_tensor(&[start], n, &self.device)?;
+        let ids_host: Vec<u32> = if self.layers.iter().any(|l| l.ple.is_some()) { input_ids.flatten_all()?.to_vec1()? } else { Vec::new() };
+        let x0 = self.tok_embeddings.forward(input_ids, &self.device)?;
+        let out_dtype = x0.dtype();
+        let mut x = q4x::hc_init(&x0, *hc)?;
+        let mut hybrid_cache = self.cache.hybrid();
+        let mut gdn_replay = Vec::new();
+        for (i, layer) in self.layers.iter().enumerate() {
+            let (hc_attn, hc_ffn) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+            if let Some(ple) = &layer.ple {
+                x = ple.forward(&x, &ids_host, slot, start)?.contiguous()?;
+            }
+            let ffn_tail = |x: &Tensor, h: &Tensor, inject: &Tensor| -> Result<Tensor> {
+                let x = q4x::hc_combine(x, h, inject)?;
+                let (h, inject) = hc_ffn.mix(&x)?;
+                let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
+                q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))
+            };
+            match (&layer.mixer, hybrid_cache.get_mut(i)) {
+                (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
+                    let key = SegKey {
+                        tag: "q4v.gdn",
+                        layer: i,
+                        extra: vec![n as u64, slot as u64, dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?],
+                    };
+                    let outs = g.run(key, &[&x, &indices], |ins| {
+                        let (h, inject) = hc_attn.mix(&ins[0])?;
+                        let h = h.to_dtype(out_dtype)?;
+                        let mut gdn_cache = GdnLayerCache {
+                            conv_state: pool.gather_conv_state(&ins[1])?,
+                            recurrent_state: pool.gather_recurrent_state(&ins[1])?,
+                        };
+                        let mut rows = Vec::new();
+                        let out = gdn.forward_decode_rows_tail(&to_dtype_narrowed(&h, self.gdn_dtype)?, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
+                            keep_row_zero(pool, &ins[1], host, r, n, c, inputs, &mut rows)
+                        })?;
+                        let mut o = vec![ffn_tail(&ins[0], &out.to_dtype(DType::F32)?, &inject.expect("layer mixers inject"))?];
+                        for r in rows {
+                            o.extend([r.mixed_qkv, r.b, r.a]);
+                        }
+                        Ok(o)
+                    })?;
+                    x = outs[0].clone();
+                    let rows = outs[1..].chunks(3).map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() }).collect();
+                    gdn_replay.push((i, gdn.state_step(self.gdn_dtype), rows));
+                }
+                (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
+                    let pre = g.run(SegKey { tag: "q4v.attn.pre", layer: i, extra: vec![n as u64] }, &[&x], |ins| {
+                        let (h, inject) = hc_attn.mix(&ins[0])?;
+                        Ok(vec![h.to_dtype(out_dtype)?, inject.expect("layer mixers inject")])
+                    })?;
+                    let sel = match &layer.qsa {
+                        Some(qsa) => qsa.select(&pre[0], slot, start)?,
+                        None => None,
+                    };
+                    let h = attn.forward_decode_rows_sel(&pre[0], kv_cache, &rows_positions, Some(flash_params), sel.as_ref())?.contiguous()?;
+                    x = g.run(SegKey { tag: "q4v.attn.post", layer: i, extra: vec![n as u64] }, &[&x, &h, &pre[1]], |ins| {
+                        Ok(vec![ffn_tail(&ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
+                    })?
+                    .remove(0);
+                }
+                _ => candle_core::bail!("qwen4exp: layer {i} cache kind does not match its mixer"),
+            }
+        }
+        drop(hybrid_cache);
+        static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        if STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 256 == 2 {
+            tracing::info!("titan graphs: {}", g.report(&self.device));
+        }
+        let (out, _) = head.mix(&x)?;
+        let logits = lin_rows(&self.output, &out.to_dtype(out_dtype)?.contiguous()?)?;
+        let mut st = self.spec.lock().expect("spec state poisoned");
+        // detach from the graph's output buffer: the MTP head reads it next step
+        st.last = Some((start, x.squeeze(0)?.copy()?));
+        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn: GdnRollback::Replay(gdn_replay) });
         Ok(logits)
     }
 
