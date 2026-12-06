@@ -247,13 +247,28 @@ impl GatedDeltaNet {
         mm: &super::projection::DecodeMatmuls,
         on_row: &mut dyn FnMut(usize, &mut GdnLayerCache, DecodeRowInputs) -> Result<()>,
     ) -> Result<Tensor> {
-        self.decode_rows(x, cache, mm, on_row)
+        self.decode_rows(x, cache, None, mm, on_row)
+    }
+
+    /// `forward_decode_rows` keeping the state after row 0 in `cache` and the later rows' in `spare`: row 1 reads
+    /// `cache` and writes `spare` (out of place), the rows after it update `spare` in place. A verification keeps
+    /// its always-accepted row 0 in the pool and its drafts in a spare, with no state copy.
+    pub fn forward_decode_rows_split(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        spare: &mut GdnLayerCache,
+        mm: &super::projection::DecodeMatmuls,
+        on_row: &mut dyn FnMut(usize, &mut GdnLayerCache, DecodeRowInputs) -> Result<()>,
+    ) -> Result<Tensor> {
+        self.decode_rows(x, cache, Some(spare), mm, on_row)
     }
 
     fn decode_rows(
         &self,
         x: &Tensor,
         cache: &mut GdnLayerCache,
+        mut spare: Option<&mut GdnLayerCache>,
         mm: &super::projection::DecodeMatmuls,
         on_row: &mut dyn FnMut(usize, &mut GdnLayerCache, DecodeRowInputs) -> Result<()>,
     ) -> Result<Tensor> {
@@ -297,8 +312,35 @@ impl GatedDeltaNet {
             }
         };
         let mut ys = Vec::with_capacity(seq_len);
+        let mut cache = cache;
         for r in 0..seq_len {
             let row = DecodeRowInputs { mixed_qkv: mixed_qkv.narrow(1, r, 1)?, b: ba[r].0.clone(), a: ba[r].1.clone() };
+            if r == 1 {
+                if let Some(dst) = spare.take() {
+                    #[cfg(feature = "cuda")]
+                    if backend::decode_row_oop_ok(&self.dims, cache, dst) {
+                        ys.push(backend::decode_row_oop(
+                            &row.mixed_qkv,
+                            &self.conv1d_weight,
+                            &ba[r].0,
+                            &ba[r].1,
+                            &self.a_log,
+                            &self.dt_bias,
+                            &self.dims,
+                            cache,
+                            dst,
+                            dtype,
+                        )?);
+                        cache = dst;
+                        on_row(r, cache, row)?;
+                        continue;
+                    }
+                    // no out-of-place kernel for these shapes: continue on a copy in the spare
+                    dst.conv_state.slice_set(&cache.conv_state.contiguous()?, 0, 0)?;
+                    dst.recurrent_state.slice_set(&cache.recurrent_state.contiguous()?, 0, 0)?;
+                    cache = dst;
+                }
+            }
             let mixed = backend::causal_conv1d(
                 &row.mixed_qkv,
                 &self.conv1d_weight,

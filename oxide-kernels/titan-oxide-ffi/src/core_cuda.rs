@@ -325,6 +325,44 @@ pub unsafe extern "C" fn causal_conv1d_update(
     };
 }
 
+/// `causal_conv1d_update` reading `state_in` and writing the shifted state to `conv_state` (out of place).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn causal_conv1d_update_oop(
+    x: *const c_void, weight: *const c_void, state_in: *mut c_void, conv_state: *mut c_void, output: *mut c_void, batch_size: i32,
+    conv_dim: i32, kernel_size: i32, dtype: i32, stream: i64,
+) {
+    let s = cu_stream(stream);
+    let (mut x, mut weight, mut state_in, mut conv_state, mut output, mut batch_size, mut conv_dim, mut kernel_size) =
+        (x, weight, state_in, conv_state, output, batch_size, conv_dim, kernel_size);
+    let name = if dtype == 0 { "causal_conv1d_update_oop_f16" } else { "causal_conv1d_update_oop_bf16" };
+    unsafe {
+        launch(name, (cdiv_u(conv_dim, 256), batch_size as u32, 1), (256, 1, 1), 0, s,
+               &mut args!(x, weight, state_in, conv_state, output, batch_size, conv_dim, kernel_size))
+    };
+}
+
+/// `gdn_decode_recurrence` reading `state_in` and writing the updated state to `state` (out of place); head_k_dim
+/// 64 or 128 only.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gdn_decode_recurrence_oop(
+    mixed_qkv: *const c_void, b: *const c_void, a: *const c_void, a_log: *const f32, dt_bias: *const f32, state_in: *mut f32,
+    state: *mut f32, output: *mut f32, batch_size: i32, num_k_heads: i32, num_v_heads: i32, head_k_dim: i32, head_v_dim: i32,
+    dtype: i32, stream: i64,
+) {
+    let s = cu_stream(stream);
+    let grid = (cdiv_u(head_v_dim, 64), batch_size.wrapping_mul(num_v_heads) as u32, 1);
+    let (mut m, mut b, mut a, mut al, mut db, mut si, mut st, mut out) = (mixed_qkv, b, a, a_log, dt_bias, state_in, state, output);
+    let (mut bs, mut nk, mut nv, mut hv) = (batch_size, num_k_heads, num_v_heads, head_v_dim);
+    let name = match (head_k_dim, dtype == 0) {
+        (128, true) => "gdn_decode_recurrence_oop_f16_128",
+        (128, false) => "gdn_decode_recurrence_oop_bf16_128",
+        (64, true) => "gdn_decode_recurrence_oop_f16_64",
+        (64, false) => "gdn_decode_recurrence_oop_bf16_64",
+        _ => panic!("gdn_decode_recurrence_oop: head_k_dim {head_k_dim} (64 or 128 only)"),
+    };
+    unsafe { launch(name, grid, (64, 1, 1), 0, s, &mut args!(m, b, a, al, db, si, st, out, bs, nk, nv, hv)) };
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn causal_conv1d_full(
     x: *const c_void, weight: *const c_void, conv_state_out: *mut c_void, output: *mut c_void, batch_size: i32, conv_dim: i32,

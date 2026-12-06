@@ -2966,7 +2966,8 @@ impl CustomOp2 for FusedGlu {
 
         match dtype {
             DType::F16 => {
-                let mut output = device.alloc_zeros::<f16>(n_elements)?;
+                // the kernel writes every element: no zero fill (a memset node per call in the decode graphs)
+                let mut output = unsafe { device.alloc::<f16>(n_elements)? };
                 let a_slice = s1.as_cuda_slice::<f16>()?;
                 let b_slice = s2.as_cuda_slice::<f16>()?;
 
@@ -2993,7 +2994,7 @@ impl CustomOp2 for FusedGlu {
                 Ok((out_storage, out_shape))
             }
             DType::BF16 => {
-                let mut output = device.alloc_zeros::<bf16>(n_elements)?;
+                let mut output = unsafe { device.alloc::<bf16>(n_elements)? };
                 let a_slice = s1.as_cuda_slice::<bf16>()?;
                 let b_slice = s2.as_cuda_slice::<bf16>()?;
 
@@ -3020,7 +3021,7 @@ impl CustomOp2 for FusedGlu {
                 Ok((out_storage, out_shape))
             }
             DType::F32 => {
-                let mut output = device.alloc_zeros::<f32>(n_elements)?;
+                let mut output = unsafe { device.alloc::<f32>(n_elements)? };
                 let a_slice = s1.as_cuda_slice::<f32>()?;
                 let b_slice = s2.as_cuda_slice::<f32>()?;
 

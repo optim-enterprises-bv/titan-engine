@@ -705,17 +705,23 @@ mod kernels {
     }
 
     #[inline(always)]
-    unsafe fn conv_update<T: Half>(x: *const T, weight: *const T, conv_state: *mut T, output: *mut T, batch_size: i32, conv_dim: i32, kernel_size: i32) {
+    unsafe fn conv_update<T: Half>(
+        x: *const T, weight: *const T, state_in: *mut T, conv_state: *mut T, output: *mut T, batch_size: i32, conv_dim: i32,
+        kernel_size: i32,
+    ) {
         let ch = bid_x().wrapping_mul(bdim_x()).wrapping_add(tid_x());
         let b = bid_y();
         if ch >= conv_dim || b >= batch_size {
             return;
         }
-        let cs = offm(conv_state, b.wrapping_mul(conv_dim).wrapping_add(ch).wrapping_mul(kernel_size));
+        let at = b.wrapping_mul(conv_dim).wrapping_add(ch).wrapping_mul(kernel_size);
+        // state_in may be conv_state (in place): ascending i reads i + 1 before anything writes it
+        let cs_in = offm(state_in, at);
+        let cs = offm(conv_state, at);
         let w = off(weight, ch.wrapping_mul(kernel_size));
         let mut i = 0;
         while i < kernel_size - 1 {
-            *offm(cs, i) = *offm(cs, i + 1);
+            *offm(cs, i) = *offm(cs_in, i + 1);
             i += 1;
         }
         *offm(cs, kernel_size - 1) = *off(x, b.wrapping_mul(conv_dim).wrapping_add(ch));
@@ -731,13 +737,28 @@ mod kernels {
     pub unsafe fn _Z27causal_conv1d_update_kernelI13__nv_bfloat16EvPKT_S3_PS1_S4_iii(
         x: *const B, weight: *const B, conv_state: *mut B, output: *mut B, batch_size: i32, conv_dim: i32, kernel_size: i32,
     ) {
-        conv_update::<B>(x, weight, conv_state, output, batch_size, conv_dim, kernel_size)
+        conv_update::<B>(x, weight, conv_state, conv_state, output, batch_size, conv_dim, kernel_size)
     }
     #[kernel]
     pub unsafe fn _Z27causal_conv1d_update_kernelI6__halfEvPKT_S3_PS1_S4_iii(
         x: *const H, weight: *const H, conv_state: *mut H, output: *mut H, batch_size: i32, conv_dim: i32, kernel_size: i32,
     ) {
-        conv_update::<H>(x, weight, conv_state, output, batch_size, conv_dim, kernel_size)
+        conv_update::<H>(x, weight, conv_state, conv_state, output, batch_size, conv_dim, kernel_size)
+    }
+    /// causal_conv1d_update reading `state_in` and writing the shifted state to `conv_state`.
+    #[kernel]
+    pub unsafe fn causal_conv1d_update_oop_bf16(
+        x: *const B, weight: *const B, state_in: *mut B, conv_state: *mut B, output: *mut B, batch_size: i32, conv_dim: i32,
+        kernel_size: i32,
+    ) {
+        conv_update::<B>(x, weight, state_in, conv_state, output, batch_size, conv_dim, kernel_size)
+    }
+    #[kernel]
+    pub unsafe fn causal_conv1d_update_oop_f16(
+        x: *const H, weight: *const H, state_in: *mut H, conv_state: *mut H, output: *mut H, batch_size: i32, conv_dim: i32,
+        kernel_size: i32,
+    ) {
+        conv_update::<H>(x, weight, state_in, conv_state, output, batch_size, conv_dim, kernel_size)
     }
 
     #[inline(always)]
@@ -913,8 +934,8 @@ mod kernels {
     /// gdn_decode_recurrence_kernel<T, BK, 64> (KD = BK) and _fallback<T, 64, 256> (KD = 0).
     #[inline(always)]
     unsafe fn gdn_decode<T: Half, const KD: usize>(
-        mixed_qkv: *const T, b: *const T, a: *const T, a_log: *const f32, dt_bias: *const f32, state: *mut f32, output: *mut f32,
-        batch_size: i32, num_k_heads: i32, num_v_heads: i32, head_k_dim_rt: i32, head_v_dim: i32,
+        mixed_qkv: *const T, b: *const T, a: *const T, a_log: *const f32, dt_bias: *const f32, state_in: *mut f32, state: *mut f32,
+        output: *mut f32, batch_size: i32, num_k_heads: i32, num_v_heads: i32, head_k_dim_rt: i32, head_v_dim: i32,
     ) {
         const BV: i32 = 64;
         static mut RQ: SharedArray<f32, 64> = SharedArray::UNINIT;
@@ -954,6 +975,8 @@ mod kernels {
         let row = off(mixed_qkv, bidx.wrapping_mul(conv_dim));
         let b_row = off(b, bidx.wrapping_mul(num_v_heads));
         let a_row = off(a, bidx.wrapping_mul(num_v_heads));
+        // each thread reads and writes only its own state column: state_in may be state (in place)
+        let in_bh = offm(state_in, bh.wrapping_mul(kd).wrapping_mul(head_v_dim));
         let state_bh = offm(state, bh.wrapping_mul(kd).wrapping_mul(head_v_dim));
         let out_bh = offm(output, bh.wrapping_mul(head_v_dim));
 
@@ -1010,7 +1033,7 @@ mod kernels {
             let mut j = 0usize;
             while j < KD {
                 cuda_device::thread::__unroll_config(0);
-                s[j] = mulf(*offm(state_bh, (j as i32).wrapping_mul(head_v_dim).wrapping_add(v_idx)), decay_t);
+                s[j] = mulf(*offm(in_bh, (j as i32).wrapping_mul(head_v_dim).wrapping_add(v_idx)), decay_t);
                 j += 1;
             }
             let v_t = (*off(row, key_dim.wrapping_mul(2).wrapping_add(hv.wrapping_mul(head_v_dim)).wrapping_add(v_idx))).f();
@@ -1043,7 +1066,7 @@ mod kernels {
         let mut s = [0f32; 256];
         let mut j = 0;
         while j < n {
-            s[j as usize] = mulf(*offm(state_bh, j.wrapping_mul(head_v_dim).wrapping_add(v_idx)), decay_t);
+            s[j as usize] = mulf(*offm(in_bh, j.wrapping_mul(head_v_dim).wrapping_add(v_idx)), decay_t);
             j += 1;
         }
         let v_t = (*off(row, key_dim.wrapping_mul(2).wrapping_add(hv.wrapping_mul(head_v_dim)).wrapping_add(v_idx))).f();
@@ -1074,42 +1097,74 @@ mod kernels {
         m: *const B, b: *const B, a: *const B, a_log: *const f32, dt_bias: *const f32, state: *mut f32, output: *mut f32,
         batch_size: i32, nk: i32, nv: i32, hvd: i32,
     ) {
-        gdn_decode::<B, 64>(m, b, a, a_log, dt_bias, state, output, batch_size, nk, nv, 64, hvd)
+        gdn_decode::<B, 64>(m, b, a, a_log, dt_bias, state, state, output, batch_size, nk, nv, 64, hvd)
     }
     #[kernel]
     pub unsafe fn _Z28gdn_decode_recurrence_kernelI6__halfLi64ELi64EEvPKT_S3_S3_PKfS5_PfS6_iiii(
         m: *const H, b: *const H, a: *const H, a_log: *const f32, dt_bias: *const f32, state: *mut f32, output: *mut f32,
         batch_size: i32, nk: i32, nv: i32, hvd: i32,
     ) {
-        gdn_decode::<H, 64>(m, b, a, a_log, dt_bias, state, output, batch_size, nk, nv, 64, hvd)
+        gdn_decode::<H, 64>(m, b, a, a_log, dt_bias, state, state, output, batch_size, nk, nv, 64, hvd)
     }
     #[kernel]
     pub unsafe fn _Z28gdn_decode_recurrence_kernelI13__nv_bfloat16Li128ELi64EEvPKT_S3_S3_PKfS5_PfS6_iiii(
         m: *const B, b: *const B, a: *const B, a_log: *const f32, dt_bias: *const f32, state: *mut f32, output: *mut f32,
         batch_size: i32, nk: i32, nv: i32, hvd: i32,
     ) {
-        gdn_decode::<B, 128>(m, b, a, a_log, dt_bias, state, output, batch_size, nk, nv, 128, hvd)
+        gdn_decode::<B, 128>(m, b, a, a_log, dt_bias, state, state, output, batch_size, nk, nv, 128, hvd)
     }
     #[kernel]
     pub unsafe fn _Z28gdn_decode_recurrence_kernelI6__halfLi128ELi64EEvPKT_S3_S3_PKfS5_PfS6_iiii(
         m: *const H, b: *const H, a: *const H, a_log: *const f32, dt_bias: *const f32, state: *mut f32, output: *mut f32,
         batch_size: i32, nk: i32, nv: i32, hvd: i32,
     ) {
-        gdn_decode::<H, 128>(m, b, a, a_log, dt_bias, state, output, batch_size, nk, nv, 128, hvd)
+        gdn_decode::<H, 128>(m, b, a, a_log, dt_bias, state, state, output, batch_size, nk, nv, 128, hvd)
+    }
+    /// gdn_decode_recurrence reading `state_in` and writing the updated state to `state`.
+    #[kernel]
+    pub unsafe fn gdn_decode_recurrence_oop_bf16_64(
+        m: *const B, b: *const B, a: *const B, a_log: *const f32, dt_bias: *const f32, state_in: *mut f32, state: *mut f32,
+        output: *mut f32, batch_size: i32, nk: i32, nv: i32, hvd: i32,
+    ) {
+        gdn_decode::<B, 64>(m, b, a, a_log, dt_bias, state_in, state, output, batch_size, nk, nv, 64, hvd)
+    }
+    /// gdn_decode_recurrence reading `state_in` and writing the updated state to `state`.
+    #[kernel]
+    pub unsafe fn gdn_decode_recurrence_oop_bf16_128(
+        m: *const B, b: *const B, a: *const B, a_log: *const f32, dt_bias: *const f32, state_in: *mut f32, state: *mut f32,
+        output: *mut f32, batch_size: i32, nk: i32, nv: i32, hvd: i32,
+    ) {
+        gdn_decode::<B, 128>(m, b, a, a_log, dt_bias, state_in, state, output, batch_size, nk, nv, 128, hvd)
+    }
+    /// gdn_decode_recurrence reading `state_in` and writing the updated state to `state`.
+    #[kernel]
+    pub unsafe fn gdn_decode_recurrence_oop_f16_64(
+        m: *const H, b: *const H, a: *const H, a_log: *const f32, dt_bias: *const f32, state_in: *mut f32, state: *mut f32,
+        output: *mut f32, batch_size: i32, nk: i32, nv: i32, hvd: i32,
+    ) {
+        gdn_decode::<H, 64>(m, b, a, a_log, dt_bias, state_in, state, output, batch_size, nk, nv, 64, hvd)
+    }
+    /// gdn_decode_recurrence reading `state_in` and writing the updated state to `state`.
+    #[kernel]
+    pub unsafe fn gdn_decode_recurrence_oop_f16_128(
+        m: *const H, b: *const H, a: *const H, a_log: *const f32, dt_bias: *const f32, state_in: *mut f32, state: *mut f32,
+        output: *mut f32, batch_size: i32, nk: i32, nv: i32, hvd: i32,
+    ) {
+        gdn_decode::<H, 128>(m, b, a, a_log, dt_bias, state_in, state, output, batch_size, nk, nv, 128, hvd)
     }
     #[kernel]
     pub unsafe fn _Z37gdn_decode_recurrence_kernel_fallbackI13__nv_bfloat16Li64ELi256EEvPKT_S3_S3_PKfS5_PfS6_iiiii(
         m: *const B, b: *const B, a: *const B, a_log: *const f32, dt_bias: *const f32, state: *mut f32, output: *mut f32,
         batch_size: i32, nk: i32, nv: i32, hkd: i32, hvd: i32,
     ) {
-        gdn_decode::<B, 0>(m, b, a, a_log, dt_bias, state, output, batch_size, nk, nv, hkd, hvd)
+        gdn_decode::<B, 0>(m, b, a, a_log, dt_bias, state, state, output, batch_size, nk, nv, hkd, hvd)
     }
     #[kernel]
     pub unsafe fn _Z37gdn_decode_recurrence_kernel_fallbackI6__halfLi64ELi256EEvPKT_S3_S3_PKfS5_PfS6_iiiii(
         m: *const H, b: *const H, a: *const H, a_log: *const f32, dt_bias: *const f32, state: *mut f32, output: *mut f32,
         batch_size: i32, nk: i32, nv: i32, hkd: i32, hvd: i32,
     ) {
-        gdn_decode::<H, 0>(m, b, a, a_log, dt_bias, state, output, batch_size, nk, nv, hkd, hvd)
+        gdn_decode::<H, 0>(m, b, a, a_log, dt_bias, state, state, output, batch_size, nk, nv, hkd, hvd)
     }
 
     /// gdn_silu (NaN passthrough, +-inf -> max(0, x), else the two-sided form).

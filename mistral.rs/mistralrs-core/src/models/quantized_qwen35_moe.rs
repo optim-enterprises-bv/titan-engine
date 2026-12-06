@@ -1496,6 +1496,8 @@ pub struct ModelWeights {
     /// The captured decode segments (see `forward_trunk_graphed`).
     #[cfg(feature = "cuda")]
     graphs: super::titan_graph::SegmentGraphs,
+    /// Per GDN layer: (conv, recurrent) state after a verification's last row (`forward_decode_rows_split`)
+    gdn_spares: GdnSpares,
     /// qwen4exp: the final hyper-connection mixer (it is the output norm) and the stream count
     hc_head: Option<(HcMix, usize)>,
     ub_probe: Option<super::ubtree_probe::UbProbe>,
@@ -2389,6 +2391,9 @@ enum GdnRollback {
     /// The pool holds the state after row 0. Per GDN layer: (layer, its state update, the inputs of rows 1..):
     /// the kept ones are replayed onto it, so no copy of the states (~150 MiB per sequence) is ever made.
     Replay(Vec<(usize, GdnStateStep, Vec<DecodeRowInputs>)>),
+    /// `Replay`, and the layer's `gdn_spare` holds the state after the last row: a fully accepted verification
+    /// copies it into the pool instead of replaying.
+    Spare(Vec<(usize, GdnStateStep, Vec<DecodeRowInputs>)>),
 }
 
 #[derive(Default)]
@@ -3082,6 +3087,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             prefix_points: Mutex::new(HashMap::new()),
             #[cfg(feature = "cuda")]
             graphs: Default::default(),
+            gdn_spares: Default::default(),
             hc_head,
             ub_probe: None,
             dflash: None,
@@ -3763,26 +3769,31 @@ impl ModelWeights {
             };
             match (&layer.mixer, hybrid_cache.get_mut(i)) {
                 (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
+                    // allocated here, never inside a capture: the graph addresses it
+                    let (spare_conv, spare_rec) = self.gdn_spare(i, &pool.conv_state_row(slot)?, &pool.recurrent_state_row(slot)?)?;
                     let key = SegKey {
                         tag: if ffn_in_graph { "q4v.gdn" } else { "q4v.gdn.mix" },
                         layer: i,
-                        extra: vec![n as u64, slot as u64, dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?],
+                        extra: vec![n as u64, slot as u64, dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?, dptr(&spare_rec)?],
                     };
                     let outs = g.run(key, &[&x], |ins| {
                         let (h, inject) = hc_attn.mix(&ins[0])?;
-                        let h = h.to_dtype(out_dtype)?;
-                        // row 0 updates the slot's pool rows in place (it is always kept); the drafts continue on copies
+                        let h = to_dtype_narrowed(&h.to_dtype(out_dtype)?, self.gdn_dtype)?;
+                        // row 0 updates the slot's pool rows in place (it is always kept); the drafts go to the spare
                         let mut gdn_cache = GdnLayerCache { conv_state: pool.conv_state_row(slot)?, recurrent_state: pool.recurrent_state_row(slot)? };
                         let mut rows = Vec::new();
-                        let out = gdn.forward_decode_rows(&to_dtype_narrowed(&h, self.gdn_dtype)?, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
-                            if r == 0 && n > 1 {
-                                c.conv_state = c.conv_state.copy()?;
-                                c.recurrent_state = c.recurrent_state.copy()?;
-                            } else if r > 0 {
+                        let mut keep = |r: usize, _: &mut GdnLayerCache, inputs: DecodeRowInputs| -> Result<()> {
+                            if r > 0 {
                                 rows.push(inputs);
                             }
                             Ok(())
-                        })?;
+                        };
+                        let out = if n > 1 {
+                            let mut spare = GdnLayerCache { conv_state: spare_conv.clone(), recurrent_state: spare_rec.clone() };
+                            gdn.forward_decode_rows_split(&h, &mut gdn_cache, &mut spare, &VERIFY_MATMULS, &mut keep)?
+                        } else {
+                            gdn.forward_decode_rows(&h, &mut gdn_cache, &VERIFY_MATMULS, &mut keep)?
+                        };
                         let inject = inject.expect("layer mixers inject");
                         let mut o = if ffn_in_graph {
                             vec![ffn_tail(&ins[0], &out.to_dtype(DType::F32)?, &inject)?]
@@ -3831,7 +3842,7 @@ impl ModelWeights {
         let mut st = self.spec.lock().expect("spec state poisoned");
         // detach from the graph's output buffer: the MTP head reads it next step
         st.last = Some((start, x.squeeze(0)?.copy()?));
-        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn: GdnRollback::Replay(gdn_replay) });
+        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn: GdnRollback::Spare(gdn_replay) });
         Ok(logits)
     }
 
@@ -4280,6 +4291,20 @@ impl ModelWeights {
             None
         };
         Ok((logits, last.squeeze(0)?))
+    }
+
+    /// Layer `layer`'s GDN spare, shaped like the pool rows `conv` / `recurrent`; allocated on first use and kept
+    /// (captured graphs write it).
+    fn gdn_spare(&self, layer: usize, conv: &Tensor, recurrent: &Tensor) -> Result<(Tensor, Tensor)> {
+        let mut spares = self.gdn_spares.lock().expect("gdn spares poisoned");
+        if let Some((c, r)) = spares.get(&layer) {
+            if c.shape() == conv.shape() && r.shape() == recurrent.shape() && c.dtype() == conv.dtype() && r.dtype() == recurrent.dtype() {
+                return Ok((c.clone(), r.clone()));
+            }
+        }
+        let made = (conv.zeros_like()?, recurrent.zeros_like()?);
+        spares.insert(layer, made.clone());
+        Ok(made)
     }
 
     /// `mtp_forward_hc` of a drafting pass as two captured segments around the eager attention (its KV append and
@@ -5196,6 +5221,7 @@ impl ModelWeights {
             spec: self.spec.clone(),
             hybrid: hybrid.clone(),
             dflash_pending: self.dflash.as_ref().map(|d| d.pending.clone()),
+            gdn_spares: self.gdn_spares.clone(),
         })
     }
 }
@@ -5794,7 +5820,11 @@ struct SpecRollback {
     spec: Arc<Mutex<SpecState>>,
     hybrid: Arc<Mutex<HybridCache>>,
     dflash_pending: Option<super::qwen35_dflash::PendingTaps>,
+    gdn_spares: GdnSpares,
 }
+
+/// Per GDN layer: (conv, recurrent) state after a verification's last row, shared with the rollback.
+type GdnSpares = Arc<Mutex<std::collections::HashMap<usize, (Tensor, Tensor)>>>;
 
 impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
     /// Keep the first `keep_len` positions of `seq_id`: the verification's rows up to and including the last
@@ -5840,7 +5870,20 @@ impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
                     pool.scatter_recurrent_state_for_indices(&slot, recurrent)?;
                 }
             }
-            GdnRollback::Replay(layers) if kept > 1 => {
+            GdnRollback::Spare(layers) if kept == rec.rows && kept > 1 => {
+                let spares = self.gdn_spares.lock().expect("gdn spares poisoned");
+                for (layer, _, _) in layers {
+                    let Some(HybridLayerCache::Recurrent(pool)) = hybrid.get_mut(*layer) else {
+                        candle_core::bail!("qwen35 rollback: layer {layer} is not recurrent");
+                    };
+                    let Some((conv, recurrent)) = spares.get(layer) else {
+                        candle_core::bail!("qwen35 rollback: layer {layer} has no GDN spare");
+                    };
+                    pool.conv_state_row(rec.slot)?.slice_set(conv, 0, 0)?;
+                    pool.recurrent_state_row(rec.slot)?.slice_set(recurrent, 0, 0)?;
+                }
+            }
+            GdnRollback::Replay(layers) | GdnRollback::Spare(layers) if kept > 1 => {
                 for (layer, step, rows) in layers {
                     let Some(HybridLayerCache::Recurrent(pool)) = hybrid.get_mut(*layer) else {
                         candle_core::bail!("qwen35 rollback: layer {layer} is not recurrent");
