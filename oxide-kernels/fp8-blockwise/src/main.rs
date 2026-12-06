@@ -747,7 +747,7 @@ mod kernels {
 // ---------------------------------------------------------------------------
 // Host side: numerical self-test against a CPU f32 reference.
 // ---------------------------------------------------------------------------
-use cuda_core::{simt::launch_kernel_on_stream, CudaContext, DeviceBuffer};
+use cuda_core::{launch_kernel_on_stream, CudaContext, DeviceBuffer};
 use std::ffi::c_void;
 
 fn bf16_to_f32(b: u16) -> f32 {

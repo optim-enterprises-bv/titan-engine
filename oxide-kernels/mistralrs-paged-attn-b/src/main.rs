@@ -247,7 +247,7 @@ mod kernels {
     pub unsafe fn pred_load<const ZFILL: bool>(sa: u32, g: *const u8, pred: bool, bytes: u32) {
         let mut c: u32 = 0;
         while c < 4 {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             if c * 16 < bytes {
                 if ZFILL {
                     cp16_zfill(sa + c * 16, g.wrapping_add((c * 16) as usize), pred);
@@ -356,7 +356,7 @@ mod kernels {
         if bytes >= 16 {
             let mut c: usize = 0;
             while c < 4 {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 if (c as u32) * 16 < bytes {
                     let (x, y, z, u) = lds_v4(a + (c as u32) * 16);
                     w[c * 4] = x;
@@ -381,7 +381,7 @@ mod kernels {
         if bytes >= 16 {
             let mut c: usize = 0;
             while c < 4 {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 if (c as u32) * 16 < bytes {
                     sts_v4(a + (c as u32) * 16, w[c * 4], w[c * 4 + 1], w[c * 4 + 2], w[c * 4 + 3]);
                 }
@@ -400,7 +400,7 @@ mod kernels {
         let q = p as *const u32;
         let mut i: usize = 0;
         while i < 16 {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             if (i as u32) * 4 < bytes {
                 w[i] = *q.add(i);
             }
@@ -413,7 +413,7 @@ mod kernels {
         let q = p as *mut u32;
         let mut i: usize = 0;
         while i < 16 {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             if (i as u32) * 4 < bytes {
                 *q.add(i) = w[i];
             }
@@ -427,7 +427,7 @@ mod kernels {
         let epw = (4 / T::SZ) as usize;
         let mut i: usize = 0;
         while i < Cv::<V>::U {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             if true {
                 f[i] = T::w2f(w[i / epw], (i % epw) as u32);
             }
@@ -442,7 +442,7 @@ mod kernels {
         let epw = (4 / T::SZ) as usize;
         let mut i: usize = 0;
         while i < Cv::<V>::U {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             if true && i % epw == 0 {
                 w[i / epw] = T::f2w(f[i], if epw == 2 { f[i + 1] } else { 0.0 });
             }
@@ -589,7 +589,7 @@ mod kernels {
         let fill_offsets = |base: u32| {
             let mut j: u32 = 0;
             while j < TILE {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let e = ((j * BDZ + tz) * BDY + ty) * BDX + tx;
                 let (pq, pr) = divmod(base.wrapping_add(e), fd_d, fd_m, fd_s, fd_a);
                 let off = prot_off(pq, last_indptr, indices, stride_page, head_off.wrapping_add((pr as u64).wrapping_mul(stride_n as u64)));
@@ -604,17 +604,17 @@ mod kernels {
         let mut stage_idx: u32 = 0;
         let mut it: u32 = 0;
         while it < STAGES {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let mut kv_offset = [0u64; 4];
             let mut j: u32 = 0;
             while j < TILE {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 kv_offset[j as usize] = lds64(off_smem + (((it * BDZ + tz) * BDY + ty) * TILE + j) * 8).wrapping_add((tx * VEC) as u64);
                 j += 1;
             }
             let mut j: u32 = 0;
             while j < TILE {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let sa = k_smem + (((stage_idx * BDZ + tz) * BDY + ty) * TILE + j) * row_bytes + tx * vbytes;
                 let g = (k_data as *const u8).wrapping_add((kv_offset[j as usize].wrapping_mul(sz as u64)) as usize);
                 pred_load::<false>(sa, g, ((it * BDZ + tz) * BDY + ty) * TILE + j < chunk_size, vbytes);
@@ -623,7 +623,7 @@ mod kernels {
             commit_group();
             let mut j: u32 = 0;
             while j < TILE {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let sa = v_smem + (((stage_idx * BDZ + tz) * BDY + ty) * TILE + j) * row_bytes + tx * vbytes;
                 let g = (v_data as *const u8).wrapping_add((kv_offset[j as usize].wrapping_mul(sz as u64)) as usize);
                 pred_load::<true>(sa, g, ((it * BDZ + tz) * BDY + ty) * TILE + j < chunk_size, vbytes);
@@ -654,13 +654,13 @@ mod kernels {
             let m_prev = st_m;
             let mut j: usize = 0;
             while j < Dc::<VEC, BDX, BDY, BDZ, TILE>::TS {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 if true {
                     let k_vec = lds_vec::<KV, VEC>(kst + (j as u32 * BDX + tx) * vbytes);
                     let mut acc = ffma(q_vec[0], k_vec[0], 0.0);
                     let mut i: usize = 1;
                     while i < Cv::<VEC>::U {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         if true {
                             acc = ffma(q_vec[i], k_vec[i], acc);
                         }
@@ -668,7 +668,7 @@ mod kernels {
                     }
                     let mut k: u32 = 0;
                     while k < 5 {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         let off = 16u32 >> k;
                         if off < BDX {
                             acc = fadd(acc, shfl_xor(acc, off));
@@ -690,7 +690,7 @@ mod kernels {
             let o_scale = ex2(fsub(m_prev, st_m));
             let mut j: usize = 0;
             while j < Dc::<VEC, BDX, BDY, BDZ, TILE>::TS {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 if true {
                     s[j] = ex2(fsub(s[j], st_m));
                     st_d = if j == 0 { ffma(o_scale, st_d, s[0]) } else { fadd(s[j], st_d) };
@@ -703,13 +703,13 @@ mod kernels {
             let slot = (iter + STAGES) % BDX;
             let mut j: u32 = 0;
             while j < TILE {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 kv_offset[j as usize] = lds64(off_smem + (((slot * BDZ + tz) * BDY + ty) * TILE + j) * 8).wrapping_add((tx * VEC) as u64);
                 j += 1;
             }
             let mut j: u32 = 0;
             while j < TILE {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let sa = k_smem + (((stage_idx * BDZ + tz) * BDY + ty) * TILE + j) * row_bytes + tx * vbytes;
                 let g = (k_data as *const u8).wrapping_add((kv_offset[j as usize].wrapping_mul(sz as u64)) as usize);
                 pred_load::<false>(sa, g, ((iter.wrapping_add(STAGES).wrapping_mul(BDZ) + tz) * BDY + ty).wrapping_mul(TILE) + j < chunk_size, vbytes);
@@ -723,12 +723,12 @@ mod kernels {
             let vst = v_smem + (stage_idx * BDZ + tz) * BDY * TILE * row_bytes;
             let mut j: usize = 0;
             while j < Dc::<VEC, BDX, BDY, BDZ, TILE>::TS {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 if true {
                     let v_vec = lds_vec::<KV, VEC>(vst + (j as u32 * BDX + tx) * vbytes);
                     let mut i: usize = 0;
                     while i < Cv::<VEC>::U {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         if true {
                             st_o[i] = if j == 0 { ffma(o_scale, st_o[i], fmul(s[0], v_vec[i])) } else { ffma(s[j], v_vec[i], st_o[i]) };
                         }
@@ -741,7 +741,7 @@ mod kernels {
 
             let mut j: u32 = 0;
             while j < TILE {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let sa = v_smem + (((stage_idx * BDZ + tz) * BDY + ty) * TILE + j) * row_bytes + tx * vbytes;
                 let g = (v_data as *const u8).wrapping_add((kv_offset[j as usize].wrapping_mul(sz as u64)) as usize);
                 pred_load::<true>(sa, g, ((iter.wrapping_add(STAGES).wrapping_mul(BDZ) + tz) * BDY + ty).wrapping_mul(TILE) + j < chunk_size, vbytes);
@@ -763,7 +763,7 @@ mod kernels {
             sync();
             let mut jz: u32 = 0;
             while jz < BDZ {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let (mzb, dzb) = lds_v2(off_smem + (jz * BDY + ty) * 8);
                 let (mz, dz) = (f32::from_bits(mzb), f32::from_bits(dzb));
                 let oz = lds_vec::<f32, VEC>(sbase + ((jz * BDY + ty) * hd + tx * VEC) * 4);
@@ -774,7 +774,7 @@ mod kernels {
                     st_d = ffma(dz, e2, e1);
                     let mut i: usize = 0;
                     while i < Cv::<VEC>::U {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         if true {
                             st_o[i] = ffma(e1, 0.0, fmul(oz[i], e2));
                         }
@@ -788,7 +788,7 @@ mod kernels {
                     st_d = ffma(st_d, e1, fmul(dz, e2));
                     let mut i: usize = 0;
                     while i < Cv::<VEC>::U {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         if true {
                             st_o[i] = ffma(st_o[i], e1, fmul(oz[i], e2));
                         }
@@ -802,7 +802,7 @@ mod kernels {
         // OutputTransform
         let mut i: usize = 0;
         while i < Cv::<VEC>::U {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             if true {
                 let d_rcp = if !eq_ftz(st_m, NEG_INF) { rcp(st_d) } else { 0.0 };
                 // v0.9.4: OutputTransform's `output * d_rcp * v_scale` (BatchDecodeParams::v_scale)
@@ -872,7 +872,7 @@ mod kernels {
         let mut qo_head_idx = [0u32; TILE_QO];
         let mut i: usize = 0;
         while i < TILE_QO {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             qo_head_idx[i] = (thread::blockIdx_y() * BDY + ty) * TILE_QO as u32 + i as u32;
             if qo_head_idx[i] < num_qo_heads {
                 let row = mapped.wrapping_mul(num_qo_heads).wrapping_add(qo_head_idx[i]);
@@ -895,7 +895,7 @@ mod kernels {
         let mut stage_idx: u32 = 0;
         let mut it: u32 = 0;
         while it < STAGES {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let valid = it * KV_ITER + (tz * BDY + ty) < cur_chunk_len;
             let slot = (it + tz) * BDY + ty;
             let off = lds64(ckv_off_smem + slot * 8).wrapping_add((tx * VC) as u64);
@@ -930,19 +930,19 @@ mod kernels {
             let iter_base = iter.wrapping_mul(KV_ITER);
             let mut h: usize = 0;
             while h < TILE_QO {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let mut s = [0f32; 8];
                 let m_prev = st_m[h];
                 let mut m = m_prev;
                 let mut j: usize = 0;
                 while j < 8 {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     let c = lds_vec::<T, 16>(cst + (j as u32 * HDC + tx * VC) * sz);
                     let kp = lds_vec::<T, 2>(kst + (j as u32 * HDK + tx * VK) * sz);
                     let mut acc = ffma(q_nope_vec[h][0], c[0], 0.0);
                     let mut i: usize = 1;
                     while i < 16 {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         acc = ffma(q_nope_vec[h][i], c[i], acc);
                         i += 1;
                     }
@@ -951,7 +951,7 @@ mod kernels {
                     acc = fmul(sm_scale, acc);
                     let mut k: u32 = 0;
                     while k < 5 {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         acc = fadd(acc, shfl_xor(acc, 16u32 >> k));
                         k += 1;
                     }
@@ -964,18 +964,18 @@ mod kernels {
                 let mut d = st_d[h];
                 let mut j: usize = 0;
                 while j < 8 {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     s[j] = ex2(fsub(s[j], m));
                     d = if j == 0 { ffma(o_scale, d, s[0]) } else { fadd(s[j], d) };
                     j += 1;
                 }
                 let mut j: usize = 0;
                 while j < 8 {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     let v = lds_vec::<T, 16>(cst + (j as u32 * HDC + tx * VC) * sz);
                     let mut i: usize = 0;
                     while i < 16 {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         st_o[h][i] = if j == 0 { ffma(o_scale, st_o[h][i], fmul(s[0], v[i])) } else { ffma(s[j], v[i], st_o[h][i]) };
                         i += 1;
                     }
@@ -1015,11 +1015,11 @@ mod kernels {
         if tz == 0 {
             let mut h: usize = 0;
             while h < TILE_QO {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 if qo_head_idx[h] < num_qo_heads {
                     let mut i: usize = 0;
                     while i < 16 {
-                        cuda_device::thread::__unroll_config::<0>();
+                        cuda_device::thread::__unroll_config(0);
                         let d_rcp = if !eq_ftz(st_m[h], NEG_INF) { rcp(st_d[h]) } else { 0.0 };
                         st_o[h][i] = fmul(st_o[h][i], d_rcp);
                         i += 1;
@@ -1083,7 +1083,7 @@ mod kernels {
                 };
                 let mut it: u32 = 0;
                 while it < STAGES {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     pred_load::<false>(v_smem + ((it * BDY + ty) * hd + tx * VEC) * sz, src(it * BDY + ty), it * BDY + ty < n, vbytes);
                     commit_group();
                     it += 1;
@@ -1115,7 +1115,7 @@ mod kernels {
                         st_d = ffma(st_d, e1, e2);
                         let mut k: usize = 0;
                         while k < Cv::<VEC>::U {
-                            cuda_device::thread::__unroll_config::<0>();
+                            cuda_device::thread::__unroll_config(0);
                             if true {
                                 st_o[k] = ffma(st_o[k], e1, fmul(vv[k], e2));
                             }
@@ -1133,7 +1133,7 @@ mod kernels {
                 sync();
                 let mut k: usize = 0;
                 while k < Cv::<VEC>::U {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     if true {
                         st_o[k] = fdiv(st_o[k], st_d);
                     }
@@ -1145,7 +1145,7 @@ mod kernels {
                 sync();
                 let mut jy: u32 = 0;
                 while jy < BDY {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     let sv = f32::from_bits(lds32(s_smem + jy * 4));
                     let vv = lds_vec::<T, VEC>(v_smem + (jy * hd + tx * VEC) * sz);
                     if jy == 0 {
@@ -1155,7 +1155,7 @@ mod kernels {
                         st_d = fadd(e1, e2);
                         let mut k: usize = 0;
                         while k < Cv::<VEC>::U {
-                            cuda_device::thread::__unroll_config::<0>();
+                            cuda_device::thread::__unroll_config(0);
                             if true {
                                 st_o[k] = ffma(e1, 0.0, fmul(vv[k], e2));
                             }
@@ -1169,7 +1169,7 @@ mod kernels {
                         st_d = ffma(st_d, e1, e2);
                         let mut k: usize = 0;
                         while k < Cv::<VEC>::U {
-                            cuda_device::thread::__unroll_config::<0>();
+                            cuda_device::thread::__unroll_config(0);
                             if true {
                                 st_o[k] = ffma(st_o[k], e1, fmul(vv[k], e2));
                             }
@@ -1181,7 +1181,7 @@ mod kernels {
                 }
                 let mut k: usize = 0;
                 while k < Cv::<VEC>::U {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     if true {
                         st_o[k] = fdiv(st_o[k], st_d);
                     }

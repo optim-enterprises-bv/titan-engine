@@ -59,6 +59,11 @@ pub fn load(path: &str) -> cu::CUmodule {
     m
 }
 
+/// A reference that may be absent (the int8 MXFP4/NVFP4 cubins have no recorded build recipe): null skips its slot.
+fn load_opt(path: &str) -> cu::CUmodule {
+    if std::path::Path::new(path).exists() { load(path) } else { std::ptr::null_mut() }
+}
+
 pub fn func(m: cu::CUmodule, name: &str) -> cu::CUfunction {
     let mut f: cu::CUfunction = std::ptr::null_mut();
     let c = std::ffi::CString::new(name).unwrap();
@@ -826,8 +831,8 @@ fn modules() -> M {
             load(&format!("{dir}/ref/mmq_mxfp4.cubin")),
             load(&format!("{dir}/ref/mmq_nvfp4.cubin")),
             load(&format!("{dir}/ref/mmq_iq4_xs.cubin")),
-            load(&format!("{dir}/ref/mmq_mxfp4_q8.cubin")),
-            load(&format!("{dir}/ref/mmq_nvfp4_q8.cubin")),
+            load_opt(&format!("{dir}/ref/mmq_mxfp4_q8.cubin")),
+            load_opt(&format!("{dir}/ref/mmq_nvfp4_q8.cubin")),
             load(&format!("{dir}/ref/mmq_iq2_xxs.cubin")),
             load(&format!("{dir}/ref/mmq_iq2_xs.cubin")),
             load(&format!("{dir}/ref/mmq_iq2_s.cubin")),
@@ -939,6 +944,10 @@ pub fn run_gate(quick: bool, only: Option<usize>) -> bool {
         let bs = f == 1 || f == 2; // mxfp4, nvfp4
         if bs && !allow_bs {
             println!("  skip fmt {} ({}): block-scaled slots disabled by FMT_MMQ_NO_BLOCKSCALED", FMT[f], FMT[f]);
+        }
+        if m.mmq[f].is_null() {
+            println!("  skip fmt {}: no reference cubin", FMT[f]);
+            return false;
         }
         !bs || allow_bs
     })

@@ -381,10 +381,12 @@ mod kernels {
             let kby = kbx.wrapping_mul(qk / 32);
             let kqs = (vdr * (tid % (qi / vdr))) as usize;
             let mut j = 0;
+            #[unroll]
             while j < NC {
                 let yb = vy.offset((j as i32).wrapping_mul(stride_col_y).wrapping_add(kby) as isize * 36);
                 let mut i = 0;
-                while i < rpb as usize {
+                #[unroll]
+                while i < const { if NC == 1 { 1usize } else { 2 } } {
                     let wk = (row0 + i as i32).wrapping_mul(bpr).wrapping_add(kbx);
                     let xb = vx.offset(wk as isize * bs as isize);
                     tmp[j][i] = vdot::<FMT>(tmp[j][i], xb, yb, kqs);
@@ -398,9 +400,11 @@ mod kernels {
         let idx = |l: i32, j: usize, i: usize| ((l as usize * NC + j) * rpb as usize + i) * 32 + tx as usize;
         if ty > 0 {
             let mut j = 0;
+            #[unroll]
             while j < NC {
                 let mut i = 0;
-                while i < rpb as usize {
+                #[unroll]
+                while i < const { if NC == 1 { 1usize } else { 2 } } {
                     *sh.add(idx(ty - 1, j, i)) = tmp[j][i];
                     i += 1;
                 }
@@ -412,9 +416,11 @@ mod kernels {
             return;
         }
         let mut j = 0;
+        #[unroll]
         while j < NC {
             let mut i = 0;
-            while i < rpb as usize {
+            #[unroll]
+            while i < const { if NC == 1 { 1usize } else { 2 } } {
                 let mut l = 0;
                 while l < nwarps - 1 {
                     tmp[j][i] = add(tmp[j][i], *sh.add(idx(l, j, i)));

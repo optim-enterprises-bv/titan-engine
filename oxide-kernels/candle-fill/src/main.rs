@@ -166,7 +166,7 @@ fn span(dims: &[usize], strides: &[usize]) -> usize {
 }
 
 fn main() {
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let ref_ptx = format!("{root}/reference/candle/fill.ptx");
     let h = Harness::new(&ref_ptx, &format!("{root}/candle-fill/candle_fill.ptx"));
     let names: Vec<String> = std::fs::read_to_string(&ref_ptx)

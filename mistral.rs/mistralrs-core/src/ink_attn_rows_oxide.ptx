@@ -7,9 +7,9 @@
 .address_size 64
 
 	// .globl	ink_attn_rows_g3        // -- Begin function ink_attn_rows_g3
-.visible .shared .align 4 .b8 __shared_mem_2[24576];
-.visible .shared .align 4 .b8 __shared_mem_1[192];
-.visible .shared .align 4 .b8 __shared_mem_0[192];
+.visible .shared .align 4 .b8 __shared_mem_f0676c56dc48c076_5558e727d0ad3da1[24576];
+.visible .shared .align 4 .b8 __shared_mem_f0676c56dc48c076_5558d527d0ad1f0b[192];
+.visible .shared .align 4 .b8 __shared_mem_f0676c56dc48c076_5558e327d0ad36d5[192];
                                         // @ink_attn_rows_g3
 .visible .entry ink_attn_rows_g3(
 	.param .u64 .ptr .align 1 ink_attn_rows_g3_param_0,
@@ -61,7 +61,7 @@ $L__BB0_1:                              // %bb1
 	setp.eq.b32 	%p6, %r91, -1;
 	setp.eq.b32 	%p7, %r7, -2147483648;
 	and.pred 	%p8, %p6, %p7;
-	@%p8 bra 	$L__BB0_213;
+	@%p8 bra 	$L__BB0_212;
 	bra.uni 	$L__BB0_2;
 $L__BB0_2:                              // %bb2
 	ld.param.b32 	%r85, [ink_attn_rows_g3_param_13];
@@ -137,7 +137,7 @@ $L__BB0_5:                              // %bb1.i
 	setp.ne.b32 	%p39, %r16, 0;
 	@%p39 bra 	$L__BB0_7;
 	bra.uni 	$L__BB0_6;
-$L__BB0_6:                              // %bb1.i373
+$L__BB0_6:                              // %bb1.i286
                                         //   in Loop: Header=BB0_3 Depth=1
 	// begin inline asm
 	cvt.rn.f32.u32 %r106, %r17;
@@ -148,14 +148,14 @@ $L__BB0_6:                              // %bb1.i373
 	// end inline asm
 	or.b32 	%r988, %r15, %r105;
 	bra.uni 	$L__BB0_8;
-$L__BB0_7:                              // %bb2.i367
+$L__BB0_7:                              // %bb2.i280
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r101, %r16, 23;
 	shl.b32 	%r102, %r17, 20;
 	or.b32 	%r103, %r101, %r102;
 	add.s32 	%r104, %r103, %r15;
 	add.s32 	%r988, %r104, 1006632960;
-$L__BB0_8:                              // %ink_attn_rows__kernels__e4m3f.exit378
+$L__BB0_8:                              // %ink_attn_rows__kernels__e4m3f.exit291
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r108, %r14, 16;
 	and.b32 	%r18, %r108, -2147483648;
@@ -164,7 +164,7 @@ $L__BB0_8:                              // %ink_attn_rows__kernels__e4m3f.exit37
 	setp.ne.b32 	%p40, %r19, 0;
 	@%p40 bra 	$L__BB0_10;
 	bra.uni 	$L__BB0_9;
-$L__BB0_9:                              // %bb1.i356
+$L__BB0_9:                              // %bb1.i269
                                         //   in Loop: Header=BB0_3 Depth=1
 	// begin inline asm
 	cvt.rn.f32.u32 %r114, %r20;
@@ -175,14 +175,14 @@ $L__BB0_9:                              // %bb1.i356
 	// end inline asm
 	or.b32 	%r987, %r18, %r113;
 	bra.uni 	$L__BB0_11;
-$L__BB0_10:                             // %bb2.i349
+$L__BB0_10:                             // %bb2.i262
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r109, %r19, 23;
 	shl.b32 	%r110, %r20, 20;
 	or.b32 	%r111, %r109, %r110;
 	add.s32 	%r112, %r111, %r18;
 	add.s32 	%r987, %r112, 1006632960;
-$L__BB0_11:                             // %ink_attn_rows__kernels__e4m3f.exit360
+$L__BB0_11:                             // %ink_attn_rows__kernels__e4m3f.exit273
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r116, %r14, 8;
 	and.b32 	%r21, %r116, -2147483648;
@@ -191,7 +191,7 @@ $L__BB0_11:                             // %ink_attn_rows__kernels__e4m3f.exit36
 	setp.ne.b32 	%p41, %r22, 0;
 	@%p41 bra 	$L__BB0_13;
 	bra.uni 	$L__BB0_12;
-$L__BB0_12:                             // %bb1.i337
+$L__BB0_12:                             // %bb1.i250
                                         //   in Loop: Header=BB0_3 Depth=1
 	// begin inline asm
 	cvt.rn.f32.u32 %r122, %r23;
@@ -202,14 +202,14 @@ $L__BB0_12:                             // %bb1.i337
 	// end inline asm
 	or.b32 	%r986, %r21, %r121;
 	bra.uni 	$L__BB0_14;
-$L__BB0_13:                             // %bb2.i330
+$L__BB0_13:                             // %bb2.i243
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r117, %r22, 23;
 	shl.b32 	%r118, %r23, 20;
 	or.b32 	%r119, %r117, %r118;
 	add.s32 	%r120, %r119, %r21;
 	add.s32 	%r986, %r120, 1006632960;
-$L__BB0_14:                             // %ink_attn_rows__kernels__e4m3f.exit342
+$L__BB0_14:                             // %ink_attn_rows__kernels__e4m3f.exit255
                                         //   in Loop: Header=BB0_3 Depth=1
 	and.b32 	%r24, %r14, -2147483648;
 	bfe.u32 	%r25, %r14, 27, 4;
@@ -217,7 +217,7 @@ $L__BB0_14:                             // %ink_attn_rows__kernels__e4m3f.exit34
 	setp.ne.b32 	%p42, %r25, 0;
 	@%p42 bra 	$L__BB0_16;
 	bra.uni 	$L__BB0_15;
-$L__BB0_15:                             // %bb1.i318
+$L__BB0_15:                             // %bb1.i231
                                         //   in Loop: Header=BB0_3 Depth=1
 	// begin inline asm
 	cvt.rn.f32.u32 %r129, %r26;
@@ -228,7 +228,7 @@ $L__BB0_15:                             // %bb1.i318
 	// end inline asm
 	or.b32 	%r985, %r24, %r128;
 	bra.uni 	$L__BB0_18;
-$L__BB0_16:                             // %bb2.i311
+$L__BB0_16:                             // %bb2.i224
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r124, %r25, 23;
 	shl.b32 	%r125, %r26, 20;
@@ -236,7 +236,7 @@ $L__BB0_16:                             // %bb2.i311
 	add.s32 	%r127, %r126, %r24;
 	add.s32 	%r985, %r127, 1006632960;
 	bra.uni 	$L__BB0_18;
-$L__BB0_17:                             // %bb6.i
+$L__BB0_17:                             // %bb2.i
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b64 	%rd150, %rd7, 1;
 	add.s64 	%rd151, %rd1, %rd150;
@@ -253,7 +253,7 @@ $L__BB0_18:                             // %ink_attn_rows__kernels__kv4.exit
 	mad.lo.s64 	%rd8, %rd39, %rd6, %rd15;
 	@%p38 bra 	$L__BB0_31;
 	bra.uni 	$L__BB0_19;
-$L__BB0_19:                             // %bb1.i226
+$L__BB0_19:                             // %bb1.i138
                                         //   in Loop: Header=BB0_3 Depth=1
 	add.s64 	%rd152, %rd2, %rd8;
 	ld.global.b32 	%r27, [%rd152];
@@ -264,7 +264,7 @@ $L__BB0_19:                             // %bb1.i226
 	setp.ne.b32 	%p43, %r29, 0;
 	@%p43 bra 	$L__BB0_21;
 	bra.uni 	$L__BB0_20;
-$L__BB0_20:                             // %bb1.i299
+$L__BB0_20:                             // %bb1.i212
                                         //   in Loop: Header=BB0_3 Depth=1
 	// begin inline asm
 	cvt.rn.f32.u32 %r141, %r30;
@@ -275,14 +275,14 @@ $L__BB0_20:                             // %bb1.i299
 	// end inline asm
 	or.b32 	%r992, %r28, %r140;
 	bra.uni 	$L__BB0_22;
-$L__BB0_21:                             // %bb2.i292
+$L__BB0_21:                             // %bb2.i205
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r136, %r29, 23;
 	shl.b32 	%r137, %r30, 20;
 	or.b32 	%r138, %r136, %r137;
 	add.s32 	%r139, %r138, %r28;
 	add.s32 	%r992, %r139, 1006632960;
-$L__BB0_22:                             // %ink_attn_rows__kernels__e4m3f.exit304
+$L__BB0_22:                             // %ink_attn_rows__kernels__e4m3f.exit217
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r143, %r27, 16;
 	and.b32 	%r31, %r143, -2147483648;
@@ -291,7 +291,7 @@ $L__BB0_22:                             // %ink_attn_rows__kernels__e4m3f.exit30
 	setp.ne.b32 	%p44, %r32, 0;
 	@%p44 bra 	$L__BB0_24;
 	bra.uni 	$L__BB0_23;
-$L__BB0_23:                             // %bb1.i280
+$L__BB0_23:                             // %bb1.i193
                                         //   in Loop: Header=BB0_3 Depth=1
 	// begin inline asm
 	cvt.rn.f32.u32 %r149, %r33;
@@ -302,14 +302,14 @@ $L__BB0_23:                             // %bb1.i280
 	// end inline asm
 	or.b32 	%r991, %r31, %r148;
 	bra.uni 	$L__BB0_25;
-$L__BB0_24:                             // %bb2.i273
+$L__BB0_24:                             // %bb2.i186
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r144, %r32, 23;
 	shl.b32 	%r145, %r33, 20;
 	or.b32 	%r146, %r144, %r145;
 	add.s32 	%r147, %r146, %r31;
 	add.s32 	%r991, %r147, 1006632960;
-$L__BB0_25:                             // %ink_attn_rows__kernels__e4m3f.exit285
+$L__BB0_25:                             // %ink_attn_rows__kernels__e4m3f.exit198
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r151, %r27, 8;
 	and.b32 	%r34, %r151, -2147483648;
@@ -318,7 +318,7 @@ $L__BB0_25:                             // %ink_attn_rows__kernels__e4m3f.exit28
 	setp.ne.b32 	%p45, %r35, 0;
 	@%p45 bra 	$L__BB0_27;
 	bra.uni 	$L__BB0_26;
-$L__BB0_26:                             // %bb1.i261
+$L__BB0_26:                             // %bb1.i174
                                         //   in Loop: Header=BB0_3 Depth=1
 	// begin inline asm
 	cvt.rn.f32.u32 %r157, %r36;
@@ -329,14 +329,14 @@ $L__BB0_26:                             // %bb1.i261
 	// end inline asm
 	or.b32 	%r990, %r34, %r156;
 	bra.uni 	$L__BB0_28;
-$L__BB0_27:                             // %bb2.i254
+$L__BB0_27:                             // %bb2.i167
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r152, %r35, 23;
 	shl.b32 	%r153, %r36, 20;
 	or.b32 	%r154, %r152, %r153;
 	add.s32 	%r155, %r154, %r34;
 	add.s32 	%r990, %r155, 1006632960;
-$L__BB0_28:                             // %ink_attn_rows__kernels__e4m3f.exit266
+$L__BB0_28:                             // %ink_attn_rows__kernels__e4m3f.exit179
                                         //   in Loop: Header=BB0_3 Depth=1
 	and.b32 	%r37, %r27, -2147483648;
 	bfe.u32 	%r38, %r27, 27, 4;
@@ -344,7 +344,7 @@ $L__BB0_28:                             // %ink_attn_rows__kernels__e4m3f.exit26
 	setp.ne.b32 	%p46, %r38, 0;
 	@%p46 bra 	$L__BB0_30;
 	bra.uni 	$L__BB0_29;
-$L__BB0_29:                             // %bb1.i244
+$L__BB0_29:                             // %bb1.i157
                                         //   in Loop: Header=BB0_3 Depth=1
 	// begin inline asm
 	cvt.rn.f32.u32 %r164, %r39;
@@ -355,7 +355,7 @@ $L__BB0_29:                             // %bb1.i244
 	// end inline asm
 	or.b32 	%r989, %r37, %r163;
 	bra.uni 	$L__BB0_32;
-$L__BB0_30:                             // %bb2.i
+$L__BB0_30:                             // %bb2.i153
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b32 	%r159, %r38, 23;
 	shl.b32 	%r160, %r39, 20;
@@ -363,7 +363,7 @@ $L__BB0_30:                             // %bb2.i
 	add.s32 	%r162, %r161, %r37;
 	add.s32 	%r989, %r162, 1006632960;
 	bra.uni 	$L__BB0_32;
-$L__BB0_31:                             // %bb6.i197
+$L__BB0_31:                             // %bb2.i109
                                         //   in Loop: Header=BB0_3 Depth=1
 	shl.b64 	%rd153, %rd8, 1;
 	add.s64 	%rd154, %rd2, %rd153;
@@ -375,7 +375,7 @@ $L__BB0_31:                             // %bb6.i197
 	shl.b32 	%r990, %r168, 16;
 	ld.global.b16 	%r169, [%rd154+6];
 	shl.b32 	%r989, %r169, 16;
-$L__BB0_32:                             // %ink_attn_rows__kernels__kv4.exit239
+$L__BB0_32:                             // %ink_attn_rows__kernels__kv4.exit151
                                         //   in Loop: Header=BB0_3 Depth=1
 	@%p1 bra 	$L__BB0_77;
 	bra.uni 	$L__BB0_78;
@@ -391,15 +391,15 @@ $L__BB0_34:                             // %bb16
 	mul.lo.s32 	%r502, %r6, 12;
 	cvt.u64.u32 	%rd9, %r502;
 	mul.wide.u32 	%rd171, %r502, 4;
-	mov.b64 	%rd172, __shared_mem_1;
+	mov.b64 	%rd172, __shared_mem_f0676c56dc48c076_5558d527d0ad1f0b;
 	add.s64 	%rd10, %rd172, %rd171;
-	mov.b64 	%rd173, __shared_mem_0;
+	mov.b64 	%rd173, __shared_mem_f0676c56dc48c076_5558e327d0ad36d5;
 	add.s64 	%rd11, %rd173, %rd171;
 	@%p51 bra 	$L__BB0_36;
 	bra.uni 	$L__BB0_35;
 $L__BB0_35:                             // %bb17
 	shl.b64 	%rd174, %rd9, 9;
-	mov.b64 	%rd175, __shared_mem_2;
+	mov.b64 	%rd175, __shared_mem_f0676c56dc48c076_5558e727d0ad3da1;
 	add.s64 	%rd176, %rd175, %rd174;
 	mul.wide.u32 	%rd177, %r982, 4;
 	add.s64 	%rd12, %rd176, %rd177;
@@ -798,10 +798,10 @@ $L__BB0_74:                             // %bb259
 	add.s64 	%rd142, %rd3, %rd141;
 	mul.wide.u32 	%rd143, %r982, 4;
 	add.s64 	%rd144, %rd142, %rd143;
-	ld.global.b32 	%r1109, [%rd144];
-	ld.global.b32 	%r1110, [%rd144+4];
-	ld.global.b32 	%r1111, [%rd144+8];
-	ld.global.b32 	%r1112, [%rd144+12];
+	ld.global.b32 	%r1112, [%rd144];
+	ld.global.b32 	%r1111, [%rd144+4];
+	ld.global.b32 	%r1110, [%rd144+8];
+	ld.global.b32 	%r1109, [%rd144+12];
 	mad.lo.s64 	%rd145, %rd140, %rd234, %rd140;
 	shl.b64 	%rd146, %rd145, 2;
 	add.s64 	%rd246, %rd4, %rd146;
@@ -1963,16 +1963,16 @@ $L__BB0_83:                             // %bb483
 	fma.rn.f32 %r1021, %r469, %r989, %r473;
 	// end inline asm
 	// begin inline asm
-	mul.f32 %r474, %r1110, %r987;
+	mul.f32 %r474, %r1111, %r987;
 	// end inline asm
 	// begin inline asm
-	fma.rn.f32 %r475, %r1109, %r988, %r474;
+	fma.rn.f32 %r475, %r1112, %r988, %r474;
 	// end inline asm
 	// begin inline asm
-	fma.rn.f32 %r476, %r1111, %r986, %r475;
+	fma.rn.f32 %r476, %r1110, %r986, %r475;
 	// end inline asm
 	// begin inline asm
-	fma.rn.f32 %r477, %r1112, %r985, %r476;
+	fma.rn.f32 %r477, %r1109, %r985, %r476;
 	// end inline asm
 	shfl.sync.bfly.b32 	%r478, %r477, 16, 31, -1;
 	// begin inline asm
@@ -2050,20 +2050,20 @@ $L__BB0_83:                             // %bb483
 	// end inline asm
 	bra.uni 	$L__BB0_33;
 $L__BB0_84:                             // %bb552
-	ld.shared.b32 	%r509, [__shared_mem_0];
+	ld.shared.b32 	%r509, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5];
 	mov.b32 	%r504, -8388609;
 	// begin inline asm
 	max.f32 %r503, %r509, %r504;
 	// end inline asm
-	ld.shared.b32 	%r519, [__shared_mem_0+48];
+	ld.shared.b32 	%r519, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+48];
 	// begin inline asm
 	max.f32 %r505, %r503, %r519;
 	// end inline asm
-	ld.shared.b32 	%r528, [__shared_mem_0+96];
+	ld.shared.b32 	%r528, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+96];
 	// begin inline asm
 	max.f32 %r506, %r505, %r528;
 	// end inline asm
-	ld.shared.b32 	%r537, [__shared_mem_0+144];
+	ld.shared.b32 	%r537, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+144];
 	// begin inline asm
 	max.f32 %r507, %r506, %r537;
 	// end inline asm
@@ -2087,7 +2087,7 @@ $L__BB0_85:                             // %bb553
 	ex2.approx.f32 %r1113, %r512;
 	// end inline asm
 $L__BB0_86:                             // %bb554
-	ld.shared.b32 	%r514, [__shared_mem_1];
+	ld.shared.b32 	%r514, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b];
 	mov.b32 	%r515, 0;
 	// begin inline asm
 	fma.rn.f32 %r513, %r1113, %r514, %r515;
@@ -2115,7 +2115,7 @@ $L__BB0_87:                             // %bb555
 	ex2.approx.f32 %r1114, %r522;
 	// end inline asm
 $L__BB0_88:                             // %bb556
-	ld.shared.b32 	%r524, [__shared_mem_1+48];
+	ld.shared.b32 	%r524, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+48];
 	// begin inline asm
 	fma.rn.f32 %r523, %r1114, %r524, %r513;
 	// end inline asm
@@ -2143,7 +2143,7 @@ $L__BB0_89:                             // %bb557
 	ex2.approx.f32 %r1115, %r531;
 	// end inline asm
 $L__BB0_90:                             // %bb558
-	ld.shared.b32 	%r533, [__shared_mem_1+96];
+	ld.shared.b32 	%r533, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+96];
 	// begin inline asm
 	fma.rn.f32 %r532, %r1115, %r533, %r523;
 	// end inline asm
@@ -2169,7 +2169,7 @@ $L__BB0_91:                             // %bb559
 	ex2.approx.f32 %r1116, %r540;
 	// end inline asm
 $L__BB0_92:                             // %bb560
-	ld.shared.b32 	%r542, [__shared_mem_1+144];
+	ld.shared.b32 	%r542, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+144];
 	// begin inline asm
 	fma.rn.f32 %r541, %r1116, %r542, %r532;
 	// end inline asm
@@ -2187,20 +2187,20 @@ $L__BB0_92:                             // %bb560
 $L__BB0_93:                             // %bb561
 	add.s64 	%rd181, %rd18, %rd226;
 	st.global.b32 	[%rd181+8], %r543;
-	ld.shared.b32 	%r46, [__shared_mem_0+4];
+	ld.shared.b32 	%r46, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+4];
 	mov.b32 	%r546, -8388609;
 	// begin inline asm
 	max.f32 %r545, %r46, %r546;
 	// end inline asm
-	ld.shared.b32 	%r47, [__shared_mem_0+52];
+	ld.shared.b32 	%r47, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+52];
 	// begin inline asm
 	max.f32 %r547, %r545, %r47;
 	// end inline asm
-	ld.shared.b32 	%r48, [__shared_mem_0+100];
+	ld.shared.b32 	%r48, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+100];
 	// begin inline asm
 	max.f32 %r548, %r547, %r48;
 	// end inline asm
-	ld.shared.b32 	%r49, [__shared_mem_0+148];
+	ld.shared.b32 	%r49, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+148];
 	// begin inline asm
 	max.f32 %r549, %r548, %r49;
 	// end inline asm
@@ -2228,7 +2228,7 @@ $L__BB0_95:                             // %bb570
 	ex2.approx.f32 %r1117, %r553;
 	// end inline asm
 $L__BB0_96:                             // %bb571
-	ld.shared.b32 	%r555, [__shared_mem_1+4];
+	ld.shared.b32 	%r555, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+4];
 	mov.b32 	%r556, 0;
 	// begin inline asm
 	fma.rn.f32 %r554, %r1117, %r555, %r556;
@@ -2255,7 +2255,7 @@ $L__BB0_97:                             // %bb572
 	ex2.approx.f32 %r1118, %r562;
 	// end inline asm
 $L__BB0_98:                             // %bb573
-	ld.shared.b32 	%r564, [__shared_mem_1+52];
+	ld.shared.b32 	%r564, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+52];
 	// begin inline asm
 	fma.rn.f32 %r563, %r1118, %r564, %r554;
 	// end inline asm
@@ -2283,7 +2283,7 @@ $L__BB0_99:                             // %bb574
 	ex2.approx.f32 %r1119, %r570;
 	// end inline asm
 $L__BB0_100:                            // %bb575
-	ld.shared.b32 	%r572, [__shared_mem_1+100];
+	ld.shared.b32 	%r572, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+100];
 	// begin inline asm
 	fma.rn.f32 %r571, %r1119, %r572, %r563;
 	// end inline asm
@@ -2309,7 +2309,7 @@ $L__BB0_101:                            // %bb576
 	ex2.approx.f32 %r1120, %r578;
 	// end inline asm
 $L__BB0_102:                            // %bb577
-	ld.shared.b32 	%r580, [__shared_mem_1+148];
+	ld.shared.b32 	%r580, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+148];
 	// begin inline asm
 	fma.rn.f32 %r579, %r1120, %r580, %r571;
 	// end inline asm
@@ -2327,20 +2327,20 @@ $L__BB0_102:                            // %bb577
 $L__BB0_103:                            // %bb578
 	add.s64 	%rd185, %rd19, %rd226;
 	st.global.b32 	[%rd185+8], %r581;
-	ld.shared.b32 	%r51, [__shared_mem_0+8];
+	ld.shared.b32 	%r51, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+8];
 	mov.b32 	%r584, -8388609;
 	// begin inline asm
 	max.f32 %r583, %r51, %r584;
 	// end inline asm
-	ld.shared.b32 	%r52, [__shared_mem_0+56];
+	ld.shared.b32 	%r52, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+56];
 	// begin inline asm
 	max.f32 %r585, %r583, %r52;
 	// end inline asm
-	ld.shared.b32 	%r53, [__shared_mem_0+104];
+	ld.shared.b32 	%r53, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+104];
 	// begin inline asm
 	max.f32 %r586, %r585, %r53;
 	// end inline asm
-	ld.shared.b32 	%r54, [__shared_mem_0+152];
+	ld.shared.b32 	%r54, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+152];
 	// begin inline asm
 	max.f32 %r587, %r586, %r54;
 	// end inline asm
@@ -2368,7 +2368,7 @@ $L__BB0_105:                            // %bb587
 	ex2.approx.f32 %r1121, %r591;
 	// end inline asm
 $L__BB0_106:                            // %bb588
-	ld.shared.b32 	%r593, [__shared_mem_1+8];
+	ld.shared.b32 	%r593, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+8];
 	mov.b32 	%r594, 0;
 	// begin inline asm
 	fma.rn.f32 %r592, %r1121, %r593, %r594;
@@ -2395,7 +2395,7 @@ $L__BB0_107:                            // %bb589
 	ex2.approx.f32 %r1122, %r600;
 	// end inline asm
 $L__BB0_108:                            // %bb590
-	ld.shared.b32 	%r602, [__shared_mem_1+56];
+	ld.shared.b32 	%r602, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+56];
 	// begin inline asm
 	fma.rn.f32 %r601, %r1122, %r602, %r592;
 	// end inline asm
@@ -2423,7 +2423,7 @@ $L__BB0_109:                            // %bb591
 	ex2.approx.f32 %r1123, %r608;
 	// end inline asm
 $L__BB0_110:                            // %bb592
-	ld.shared.b32 	%r610, [__shared_mem_1+104];
+	ld.shared.b32 	%r610, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+104];
 	// begin inline asm
 	fma.rn.f32 %r609, %r1123, %r610, %r601;
 	// end inline asm
@@ -2449,7 +2449,7 @@ $L__BB0_111:                            // %bb593
 	ex2.approx.f32 %r1124, %r616;
 	// end inline asm
 $L__BB0_112:                            // %bb594
-	ld.shared.b32 	%r618, [__shared_mem_1+152];
+	ld.shared.b32 	%r618, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+152];
 	// begin inline asm
 	fma.rn.f32 %r617, %r1124, %r618, %r609;
 	// end inline asm
@@ -2475,20 +2475,20 @@ $L__BB0_115:                            // %bb598
 	st.global.b32 	[%rd20+4], %r617;
 	bra.uni 	$L__BB0_113;
 $L__BB0_116:                            // %bb603
-	ld.shared.b32 	%r628, [__shared_mem_0+12];
+	ld.shared.b32 	%r628, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+12];
 	mov.b32 	%r623, -8388609;
 	// begin inline asm
 	max.f32 %r622, %r628, %r623;
 	// end inline asm
-	ld.shared.b32 	%r638, [__shared_mem_0+60];
+	ld.shared.b32 	%r638, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+60];
 	// begin inline asm
 	max.f32 %r624, %r622, %r638;
 	// end inline asm
-	ld.shared.b32 	%r647, [__shared_mem_0+108];
+	ld.shared.b32 	%r647, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+108];
 	// begin inline asm
 	max.f32 %r625, %r624, %r647;
 	// end inline asm
-	ld.shared.b32 	%r656, [__shared_mem_0+156];
+	ld.shared.b32 	%r656, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+156];
 	// begin inline asm
 	max.f32 %r626, %r625, %r656;
 	// end inline asm
@@ -2512,7 +2512,7 @@ $L__BB0_117:                            // %bb604
 	ex2.approx.f32 %r1125, %r631;
 	// end inline asm
 $L__BB0_118:                            // %bb605
-	ld.shared.b32 	%r633, [__shared_mem_1+12];
+	ld.shared.b32 	%r633, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+12];
 	mov.b32 	%r634, 0;
 	// begin inline asm
 	fma.rn.f32 %r632, %r1125, %r633, %r634;
@@ -2540,7 +2540,7 @@ $L__BB0_119:                            // %bb606
 	ex2.approx.f32 %r1126, %r641;
 	// end inline asm
 $L__BB0_120:                            // %bb607
-	ld.shared.b32 	%r643, [__shared_mem_1+60];
+	ld.shared.b32 	%r643, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+60];
 	// begin inline asm
 	fma.rn.f32 %r642, %r1126, %r643, %r632;
 	// end inline asm
@@ -2568,7 +2568,7 @@ $L__BB0_121:                            // %bb608
 	ex2.approx.f32 %r1127, %r650;
 	// end inline asm
 $L__BB0_122:                            // %bb609
-	ld.shared.b32 	%r652, [__shared_mem_1+108];
+	ld.shared.b32 	%r652, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+108];
 	// begin inline asm
 	fma.rn.f32 %r651, %r1127, %r652, %r642;
 	// end inline asm
@@ -2594,7 +2594,7 @@ $L__BB0_123:                            // %bb610
 	ex2.approx.f32 %r1128, %r659;
 	// end inline asm
 $L__BB0_124:                            // %bb611
-	ld.shared.b32 	%r661, [__shared_mem_1+156];
+	ld.shared.b32 	%r661, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+156];
 	// begin inline asm
 	fma.rn.f32 %r660, %r1128, %r661, %r651;
 	// end inline asm
@@ -2612,20 +2612,20 @@ $L__BB0_124:                            // %bb611
 $L__BB0_125:                            // %bb612
 	add.s64 	%rd193, %rd23, %rd226;
 	st.global.b32 	[%rd193+8], %r662;
-	ld.shared.b32 	%r55, [__shared_mem_0+16];
+	ld.shared.b32 	%r55, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+16];
 	mov.b32 	%r665, -8388609;
 	// begin inline asm
 	max.f32 %r664, %r55, %r665;
 	// end inline asm
-	ld.shared.b32 	%r56, [__shared_mem_0+64];
+	ld.shared.b32 	%r56, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+64];
 	// begin inline asm
 	max.f32 %r666, %r664, %r56;
 	// end inline asm
-	ld.shared.b32 	%r57, [__shared_mem_0+112];
+	ld.shared.b32 	%r57, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+112];
 	// begin inline asm
 	max.f32 %r667, %r666, %r57;
 	// end inline asm
-	ld.shared.b32 	%r58, [__shared_mem_0+160];
+	ld.shared.b32 	%r58, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+160];
 	// begin inline asm
 	max.f32 %r668, %r667, %r58;
 	// end inline asm
@@ -2653,7 +2653,7 @@ $L__BB0_127:                            // %bb621
 	ex2.approx.f32 %r1129, %r672;
 	// end inline asm
 $L__BB0_128:                            // %bb622
-	ld.shared.b32 	%r674, [__shared_mem_1+16];
+	ld.shared.b32 	%r674, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+16];
 	mov.b32 	%r675, 0;
 	// begin inline asm
 	fma.rn.f32 %r673, %r1129, %r674, %r675;
@@ -2680,7 +2680,7 @@ $L__BB0_129:                            // %bb623
 	ex2.approx.f32 %r1130, %r681;
 	// end inline asm
 $L__BB0_130:                            // %bb624
-	ld.shared.b32 	%r683, [__shared_mem_1+64];
+	ld.shared.b32 	%r683, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+64];
 	// begin inline asm
 	fma.rn.f32 %r682, %r1130, %r683, %r673;
 	// end inline asm
@@ -2708,7 +2708,7 @@ $L__BB0_131:                            // %bb625
 	ex2.approx.f32 %r1131, %r689;
 	// end inline asm
 $L__BB0_132:                            // %bb626
-	ld.shared.b32 	%r691, [__shared_mem_1+112];
+	ld.shared.b32 	%r691, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+112];
 	// begin inline asm
 	fma.rn.f32 %r690, %r1131, %r691, %r682;
 	// end inline asm
@@ -2734,7 +2734,7 @@ $L__BB0_133:                            // %bb627
 	ex2.approx.f32 %r1132, %r697;
 	// end inline asm
 $L__BB0_134:                            // %bb628
-	ld.shared.b32 	%r699, [__shared_mem_1+160];
+	ld.shared.b32 	%r699, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+160];
 	// begin inline asm
 	fma.rn.f32 %r698, %r1132, %r699, %r690;
 	// end inline asm
@@ -2752,20 +2752,20 @@ $L__BB0_134:                            // %bb628
 $L__BB0_135:                            // %bb629
 	add.s64 	%rd197, %rd24, %rd226;
 	st.global.b32 	[%rd197+8], %r700;
-	ld.shared.b32 	%r60, [__shared_mem_0+20];
+	ld.shared.b32 	%r60, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+20];
 	mov.b32 	%r703, -8388609;
 	// begin inline asm
 	max.f32 %r702, %r60, %r703;
 	// end inline asm
-	ld.shared.b32 	%r61, [__shared_mem_0+68];
+	ld.shared.b32 	%r61, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+68];
 	// begin inline asm
 	max.f32 %r704, %r702, %r61;
 	// end inline asm
-	ld.shared.b32 	%r62, [__shared_mem_0+116];
+	ld.shared.b32 	%r62, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+116];
 	// begin inline asm
 	max.f32 %r705, %r704, %r62;
 	// end inline asm
-	ld.shared.b32 	%r63, [__shared_mem_0+164];
+	ld.shared.b32 	%r63, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+164];
 	// begin inline asm
 	max.f32 %r706, %r705, %r63;
 	// end inline asm
@@ -2793,7 +2793,7 @@ $L__BB0_137:                            // %bb638
 	ex2.approx.f32 %r1133, %r710;
 	// end inline asm
 $L__BB0_138:                            // %bb639
-	ld.shared.b32 	%r712, [__shared_mem_1+20];
+	ld.shared.b32 	%r712, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+20];
 	mov.b32 	%r713, 0;
 	// begin inline asm
 	fma.rn.f32 %r711, %r1133, %r712, %r713;
@@ -2820,7 +2820,7 @@ $L__BB0_139:                            // %bb640
 	ex2.approx.f32 %r1134, %r719;
 	// end inline asm
 $L__BB0_140:                            // %bb641
-	ld.shared.b32 	%r721, [__shared_mem_1+68];
+	ld.shared.b32 	%r721, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+68];
 	// begin inline asm
 	fma.rn.f32 %r720, %r1134, %r721, %r711;
 	// end inline asm
@@ -2848,7 +2848,7 @@ $L__BB0_141:                            // %bb642
 	ex2.approx.f32 %r1135, %r727;
 	// end inline asm
 $L__BB0_142:                            // %bb643
-	ld.shared.b32 	%r729, [__shared_mem_1+116];
+	ld.shared.b32 	%r729, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+116];
 	// begin inline asm
 	fma.rn.f32 %r728, %r1135, %r729, %r720;
 	// end inline asm
@@ -2874,7 +2874,7 @@ $L__BB0_143:                            // %bb644
 	ex2.approx.f32 %r1136, %r735;
 	// end inline asm
 $L__BB0_144:                            // %bb645
-	ld.shared.b32 	%r737, [__shared_mem_1+164];
+	ld.shared.b32 	%r737, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+164];
 	// begin inline asm
 	fma.rn.f32 %r736, %r1136, %r737, %r728;
 	// end inline asm
@@ -2900,20 +2900,20 @@ $L__BB0_147:                            // %bb649
 	st.global.b32 	[%rd25+4], %r736;
 	bra.uni 	$L__BB0_145;
 $L__BB0_148:                            // %bb654
-	ld.shared.b32 	%r747, [__shared_mem_0+24];
+	ld.shared.b32 	%r747, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+24];
 	mov.b32 	%r742, -8388609;
 	// begin inline asm
 	max.f32 %r741, %r747, %r742;
 	// end inline asm
-	ld.shared.b32 	%r757, [__shared_mem_0+72];
+	ld.shared.b32 	%r757, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+72];
 	// begin inline asm
 	max.f32 %r743, %r741, %r757;
 	// end inline asm
-	ld.shared.b32 	%r766, [__shared_mem_0+120];
+	ld.shared.b32 	%r766, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+120];
 	// begin inline asm
 	max.f32 %r744, %r743, %r766;
 	// end inline asm
-	ld.shared.b32 	%r775, [__shared_mem_0+168];
+	ld.shared.b32 	%r775, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+168];
 	// begin inline asm
 	max.f32 %r745, %r744, %r775;
 	// end inline asm
@@ -2937,7 +2937,7 @@ $L__BB0_149:                            // %bb655
 	ex2.approx.f32 %r1137, %r750;
 	// end inline asm
 $L__BB0_150:                            // %bb656
-	ld.shared.b32 	%r752, [__shared_mem_1+24];
+	ld.shared.b32 	%r752, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+24];
 	mov.b32 	%r753, 0;
 	// begin inline asm
 	fma.rn.f32 %r751, %r1137, %r752, %r753;
@@ -2965,7 +2965,7 @@ $L__BB0_151:                            // %bb657
 	ex2.approx.f32 %r1138, %r760;
 	// end inline asm
 $L__BB0_152:                            // %bb658
-	ld.shared.b32 	%r762, [__shared_mem_1+72];
+	ld.shared.b32 	%r762, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+72];
 	// begin inline asm
 	fma.rn.f32 %r761, %r1138, %r762, %r751;
 	// end inline asm
@@ -2993,7 +2993,7 @@ $L__BB0_153:                            // %bb659
 	ex2.approx.f32 %r1139, %r769;
 	// end inline asm
 $L__BB0_154:                            // %bb660
-	ld.shared.b32 	%r771, [__shared_mem_1+120];
+	ld.shared.b32 	%r771, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+120];
 	// begin inline asm
 	fma.rn.f32 %r770, %r1139, %r771, %r761;
 	// end inline asm
@@ -3019,7 +3019,7 @@ $L__BB0_155:                            // %bb661
 	ex2.approx.f32 %r1140, %r778;
 	// end inline asm
 $L__BB0_156:                            // %bb662
-	ld.shared.b32 	%r780, [__shared_mem_1+168];
+	ld.shared.b32 	%r780, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+168];
 	// begin inline asm
 	fma.rn.f32 %r779, %r1140, %r780, %r770;
 	// end inline asm
@@ -3037,20 +3037,20 @@ $L__BB0_156:                            // %bb662
 $L__BB0_157:                            // %bb663
 	add.s64 	%rd205, %rd28, %rd226;
 	st.global.b32 	[%rd205+8], %r781;
-	ld.shared.b32 	%r64, [__shared_mem_0+28];
+	ld.shared.b32 	%r64, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+28];
 	mov.b32 	%r784, -8388609;
 	// begin inline asm
 	max.f32 %r783, %r64, %r784;
 	// end inline asm
-	ld.shared.b32 	%r65, [__shared_mem_0+76];
+	ld.shared.b32 	%r65, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+76];
 	// begin inline asm
 	max.f32 %r785, %r783, %r65;
 	// end inline asm
-	ld.shared.b32 	%r66, [__shared_mem_0+124];
+	ld.shared.b32 	%r66, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+124];
 	// begin inline asm
 	max.f32 %r786, %r785, %r66;
 	// end inline asm
-	ld.shared.b32 	%r67, [__shared_mem_0+172];
+	ld.shared.b32 	%r67, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+172];
 	// begin inline asm
 	max.f32 %r787, %r786, %r67;
 	// end inline asm
@@ -3078,7 +3078,7 @@ $L__BB0_159:                            // %bb672
 	ex2.approx.f32 %r1141, %r791;
 	// end inline asm
 $L__BB0_160:                            // %bb673
-	ld.shared.b32 	%r793, [__shared_mem_1+28];
+	ld.shared.b32 	%r793, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+28];
 	mov.b32 	%r794, 0;
 	// begin inline asm
 	fma.rn.f32 %r792, %r1141, %r793, %r794;
@@ -3105,7 +3105,7 @@ $L__BB0_161:                            // %bb674
 	ex2.approx.f32 %r1142, %r800;
 	// end inline asm
 $L__BB0_162:                            // %bb675
-	ld.shared.b32 	%r802, [__shared_mem_1+76];
+	ld.shared.b32 	%r802, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+76];
 	// begin inline asm
 	fma.rn.f32 %r801, %r1142, %r802, %r792;
 	// end inline asm
@@ -3133,7 +3133,7 @@ $L__BB0_163:                            // %bb676
 	ex2.approx.f32 %r1143, %r808;
 	// end inline asm
 $L__BB0_164:                            // %bb677
-	ld.shared.b32 	%r810, [__shared_mem_1+124];
+	ld.shared.b32 	%r810, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+124];
 	// begin inline asm
 	fma.rn.f32 %r809, %r1143, %r810, %r801;
 	// end inline asm
@@ -3159,7 +3159,7 @@ $L__BB0_165:                            // %bb678
 	ex2.approx.f32 %r1144, %r816;
 	// end inline asm
 $L__BB0_166:                            // %bb679
-	ld.shared.b32 	%r818, [__shared_mem_1+172];
+	ld.shared.b32 	%r818, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+172];
 	// begin inline asm
 	fma.rn.f32 %r817, %r1144, %r818, %r809;
 	// end inline asm
@@ -3177,20 +3177,20 @@ $L__BB0_166:                            // %bb679
 $L__BB0_167:                            // %bb680
 	add.s64 	%rd209, %rd29, %rd226;
 	st.global.b32 	[%rd209+8], %r819;
-	ld.shared.b32 	%r69, [__shared_mem_0+32];
+	ld.shared.b32 	%r69, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+32];
 	mov.b32 	%r822, -8388609;
 	// begin inline asm
 	max.f32 %r821, %r69, %r822;
 	// end inline asm
-	ld.shared.b32 	%r70, [__shared_mem_0+80];
+	ld.shared.b32 	%r70, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+80];
 	// begin inline asm
 	max.f32 %r823, %r821, %r70;
 	// end inline asm
-	ld.shared.b32 	%r71, [__shared_mem_0+128];
+	ld.shared.b32 	%r71, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+128];
 	// begin inline asm
 	max.f32 %r824, %r823, %r71;
 	// end inline asm
-	ld.shared.b32 	%r72, [__shared_mem_0+176];
+	ld.shared.b32 	%r72, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+176];
 	// begin inline asm
 	max.f32 %r825, %r824, %r72;
 	// end inline asm
@@ -3218,7 +3218,7 @@ $L__BB0_169:                            // %bb689
 	ex2.approx.f32 %r1145, %r829;
 	// end inline asm
 $L__BB0_170:                            // %bb690
-	ld.shared.b32 	%r831, [__shared_mem_1+32];
+	ld.shared.b32 	%r831, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+32];
 	mov.b32 	%r832, 0;
 	// begin inline asm
 	fma.rn.f32 %r830, %r1145, %r831, %r832;
@@ -3245,7 +3245,7 @@ $L__BB0_171:                            // %bb691
 	ex2.approx.f32 %r1146, %r838;
 	// end inline asm
 $L__BB0_172:                            // %bb692
-	ld.shared.b32 	%r840, [__shared_mem_1+80];
+	ld.shared.b32 	%r840, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+80];
 	// begin inline asm
 	fma.rn.f32 %r839, %r1146, %r840, %r830;
 	// end inline asm
@@ -3273,7 +3273,7 @@ $L__BB0_173:                            // %bb693
 	ex2.approx.f32 %r1147, %r846;
 	// end inline asm
 $L__BB0_174:                            // %bb694
-	ld.shared.b32 	%r848, [__shared_mem_1+128];
+	ld.shared.b32 	%r848, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+128];
 	// begin inline asm
 	fma.rn.f32 %r847, %r1147, %r848, %r839;
 	// end inline asm
@@ -3299,7 +3299,7 @@ $L__BB0_175:                            // %bb695
 	ex2.approx.f32 %r1148, %r854;
 	// end inline asm
 $L__BB0_176:                            // %bb696
-	ld.shared.b32 	%r856, [__shared_mem_1+176];
+	ld.shared.b32 	%r856, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+176];
 	// begin inline asm
 	fma.rn.f32 %r855, %r1148, %r856, %r847;
 	// end inline asm
@@ -3325,20 +3325,20 @@ $L__BB0_179:                            // %bb700
 	st.global.b32 	[%rd30+4], %r855;
 	bra.uni 	$L__BB0_177;
 $L__BB0_180:                            // %bb705
-	ld.shared.b32 	%r866, [__shared_mem_0+36];
+	ld.shared.b32 	%r866, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+36];
 	mov.b32 	%r861, -8388609;
 	// begin inline asm
 	max.f32 %r860, %r866, %r861;
 	// end inline asm
-	ld.shared.b32 	%r876, [__shared_mem_0+84];
+	ld.shared.b32 	%r876, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+84];
 	// begin inline asm
 	max.f32 %r862, %r860, %r876;
 	// end inline asm
-	ld.shared.b32 	%r885, [__shared_mem_0+132];
+	ld.shared.b32 	%r885, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+132];
 	// begin inline asm
 	max.f32 %r863, %r862, %r885;
 	// end inline asm
-	ld.shared.b32 	%r894, [__shared_mem_0+180];
+	ld.shared.b32 	%r894, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+180];
 	// begin inline asm
 	max.f32 %r864, %r863, %r894;
 	// end inline asm
@@ -3362,7 +3362,7 @@ $L__BB0_181:                            // %bb706
 	ex2.approx.f32 %r1149, %r869;
 	// end inline asm
 $L__BB0_182:                            // %bb707
-	ld.shared.b32 	%r871, [__shared_mem_1+36];
+	ld.shared.b32 	%r871, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+36];
 	mov.b32 	%r872, 0;
 	// begin inline asm
 	fma.rn.f32 %r870, %r1149, %r871, %r872;
@@ -3390,7 +3390,7 @@ $L__BB0_183:                            // %bb708
 	ex2.approx.f32 %r1150, %r879;
 	// end inline asm
 $L__BB0_184:                            // %bb709
-	ld.shared.b32 	%r881, [__shared_mem_1+84];
+	ld.shared.b32 	%r881, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+84];
 	// begin inline asm
 	fma.rn.f32 %r880, %r1150, %r881, %r870;
 	// end inline asm
@@ -3418,7 +3418,7 @@ $L__BB0_185:                            // %bb710
 	ex2.approx.f32 %r1151, %r888;
 	// end inline asm
 $L__BB0_186:                            // %bb711
-	ld.shared.b32 	%r890, [__shared_mem_1+132];
+	ld.shared.b32 	%r890, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+132];
 	// begin inline asm
 	fma.rn.f32 %r889, %r1151, %r890, %r880;
 	// end inline asm
@@ -3444,7 +3444,7 @@ $L__BB0_187:                            // %bb712
 	ex2.approx.f32 %r1152, %r897;
 	// end inline asm
 $L__BB0_188:                            // %bb713
-	ld.shared.b32 	%r899, [__shared_mem_1+180];
+	ld.shared.b32 	%r899, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+180];
 	// begin inline asm
 	fma.rn.f32 %r898, %r1152, %r899, %r889;
 	// end inline asm
@@ -3462,20 +3462,20 @@ $L__BB0_188:                            // %bb713
 $L__BB0_189:                            // %bb714
 	add.s64 	%rd217, %rd33, %rd226;
 	st.global.b32 	[%rd217+8], %r900;
-	ld.shared.b32 	%r73, [__shared_mem_0+40];
+	ld.shared.b32 	%r73, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+40];
 	mov.b32 	%r903, -8388609;
 	// begin inline asm
 	max.f32 %r902, %r73, %r903;
 	// end inline asm
-	ld.shared.b32 	%r74, [__shared_mem_0+88];
+	ld.shared.b32 	%r74, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+88];
 	// begin inline asm
 	max.f32 %r904, %r902, %r74;
 	// end inline asm
-	ld.shared.b32 	%r75, [__shared_mem_0+136];
+	ld.shared.b32 	%r75, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+136];
 	// begin inline asm
 	max.f32 %r905, %r904, %r75;
 	// end inline asm
-	ld.shared.b32 	%r76, [__shared_mem_0+184];
+	ld.shared.b32 	%r76, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+184];
 	// begin inline asm
 	max.f32 %r906, %r905, %r76;
 	// end inline asm
@@ -3503,7 +3503,7 @@ $L__BB0_191:                            // %bb723
 	ex2.approx.f32 %r1153, %r910;
 	// end inline asm
 $L__BB0_192:                            // %bb724
-	ld.shared.b32 	%r912, [__shared_mem_1+40];
+	ld.shared.b32 	%r912, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+40];
 	mov.b32 	%r913, 0;
 	// begin inline asm
 	fma.rn.f32 %r911, %r1153, %r912, %r913;
@@ -3530,7 +3530,7 @@ $L__BB0_193:                            // %bb725
 	ex2.approx.f32 %r1154, %r919;
 	// end inline asm
 $L__BB0_194:                            // %bb726
-	ld.shared.b32 	%r921, [__shared_mem_1+88];
+	ld.shared.b32 	%r921, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+88];
 	// begin inline asm
 	fma.rn.f32 %r920, %r1154, %r921, %r911;
 	// end inline asm
@@ -3558,7 +3558,7 @@ $L__BB0_195:                            // %bb727
 	ex2.approx.f32 %r1155, %r927;
 	// end inline asm
 $L__BB0_196:                            // %bb728
-	ld.shared.b32 	%r929, [__shared_mem_1+136];
+	ld.shared.b32 	%r929, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+136];
 	// begin inline asm
 	fma.rn.f32 %r928, %r1155, %r929, %r920;
 	// end inline asm
@@ -3584,7 +3584,7 @@ $L__BB0_197:                            // %bb729
 	ex2.approx.f32 %r1156, %r935;
 	// end inline asm
 $L__BB0_198:                            // %bb730
-	ld.shared.b32 	%r937, [__shared_mem_1+184];
+	ld.shared.b32 	%r937, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+184];
 	// begin inline asm
 	fma.rn.f32 %r936, %r1156, %r937, %r928;
 	// end inline asm
@@ -3602,20 +3602,20 @@ $L__BB0_198:                            // %bb730
 $L__BB0_199:                            // %bb731
 	add.s64 	%rd221, %rd34, %rd226;
 	st.global.b32 	[%rd221+8], %r938;
-	ld.shared.b32 	%r78, [__shared_mem_0+44];
+	ld.shared.b32 	%r78, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+44];
 	mov.b32 	%r941, -8388609;
 	// begin inline asm
 	max.f32 %r940, %r78, %r941;
 	// end inline asm
-	ld.shared.b32 	%r79, [__shared_mem_0+92];
+	ld.shared.b32 	%r79, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+92];
 	// begin inline asm
 	max.f32 %r942, %r940, %r79;
 	// end inline asm
-	ld.shared.b32 	%r80, [__shared_mem_0+140];
+	ld.shared.b32 	%r80, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+140];
 	// begin inline asm
 	max.f32 %r943, %r942, %r80;
 	// end inline asm
-	ld.shared.b32 	%r81, [__shared_mem_0+188];
+	ld.shared.b32 	%r81, [__shared_mem_f0676c56dc48c076_5558e327d0ad36d5+188];
 	// begin inline asm
 	max.f32 %r944, %r943, %r81;
 	// end inline asm
@@ -3643,7 +3643,7 @@ $L__BB0_201:                            // %bb740
 	ex2.approx.f32 %r1157, %r948;
 	// end inline asm
 $L__BB0_202:                            // %bb741
-	ld.shared.b32 	%r950, [__shared_mem_1+44];
+	ld.shared.b32 	%r950, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+44];
 	mov.b32 	%r951, 0;
 	// begin inline asm
 	fma.rn.f32 %r949, %r1157, %r950, %r951;
@@ -3670,7 +3670,7 @@ $L__BB0_203:                            // %bb742
 	ex2.approx.f32 %r1158, %r957;
 	// end inline asm
 $L__BB0_204:                            // %bb743
-	ld.shared.b32 	%r959, [__shared_mem_1+92];
+	ld.shared.b32 	%r959, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+92];
 	// begin inline asm
 	fma.rn.f32 %r958, %r1158, %r959, %r949;
 	// end inline asm
@@ -3698,7 +3698,7 @@ $L__BB0_205:                            // %bb744
 	ex2.approx.f32 %r1159, %r965;
 	// end inline asm
 $L__BB0_206:                            // %bb745
-	ld.shared.b32 	%r967, [__shared_mem_1+140];
+	ld.shared.b32 	%r967, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+140];
 	// begin inline asm
 	fma.rn.f32 %r966, %r1159, %r967, %r958;
 	// end inline asm
@@ -3724,7 +3724,7 @@ $L__BB0_207:                            // %bb746
 	ex2.approx.f32 %r1160, %r973;
 	// end inline asm
 $L__BB0_208:                            // %bb747
-	ld.shared.b32 	%r975, [__shared_mem_1+188];
+	ld.shared.b32 	%r975, [__shared_mem_f0676c56dc48c076_5558d527d0ad1f0b+188];
 	// begin inline asm
 	fma.rn.f32 %r974, %r1160, %r975, %r966;
 	// end inline asm
@@ -3749,8 +3749,6 @@ $L__BB0_211:                            // %bb750
 	st.global.b32 	[%rd35+4], %r974;
 	bra.uni 	$L__BB0_209;
 $L__BB0_212:                            // %bb755
-	trap;
-$L__BB0_213:                            // %bb756
 	trap;
                                         // -- End function
 }

@@ -407,6 +407,7 @@ pub mod kernels {
                 let mut sumi = 0i32;
                 let mut i = 0;
                 while i < 2 {
+                    cuda_device::thread::__unroll_config(0);
                     let u0 = yq(yb, iqs + i);
                     let u1 = yq(yb, iqs + i + 4);
                     let (vi0, vi1) = if FMT == 0 || FMT == 1 {
@@ -453,6 +454,7 @@ pub mod kernels {
                 let mut sumi = 0i32;
                 let mut i = 0;
                 while i < 2 {
+                    cuda_device::thread::__unroll_config(0);
                     sumi = dp4a(ld32u(xb, 2 + 4 * (iqs + i)), yq(yb, iqs + i), sumi);
                     i += 1;
                 }
@@ -466,6 +468,7 @@ pub mod kernels {
                 let mut sumf_m = 0f32;
                 let mut i = 0;
                 while i < 4 {
+                    cuda_device::thread::__unroll_config(0);
                     let b8 = yb.add((bq8_offset + i) * 36);
                     let u = yq(b8, iqs % 8);
                     let d8 = h2f(ld16(b8, 0));
@@ -489,6 +492,7 @@ pub mod kernels {
                 let mut sumf = 0f32;
                 let mut i = 0;
                 while i < 4 {
+                    cuda_device::thread::__unroll_config(0);
                     let b8 = yb.add((bq8_offset + i) * 36);
                     let u = yq(b8, iqs % 8);
                     let d8 = h2f(ld16(b8, 0));
@@ -541,6 +545,7 @@ pub mod kernels {
                 let mut sumf_m = 0f32;
                 let mut i = 0;
                 while i < 2 {
+                    cuda_device::thread::__unroll_config(0);
                     let b8 = yb.add((bq8_offset + i) * 36);
                     let d8 = h2f(ld16(b8, 0));
                     let u0 = yq(b8, (iqs / 2) % 4);
@@ -563,6 +568,7 @@ pub mod kernels {
                 let mut sumf = 0f32;
                 let mut i = 0;
                 while i < 2 {
+                    cuda_device::thread::__unroll_config(0);
                     let b8 = yb.add((bq8_offset + 2 * i) * 36);
                     let u = yq(b8, iqs % 8);
                     let d8 = h2f(ld16(b8, 0));
@@ -779,11 +785,11 @@ pub mod kernels {
                     }
                     l += 1;
                 }
-                let mut mask = 16;
+                let mut s = 0u32;
                 #[unroll]
-                while mask > 0 {
-                    t = add(t, warp::shuffle_xor_f32_sync(0xffff_ffff, t, mask));
-                    mask >>= 1;
+                while s < 5 {
+                    t = add(t, warp::shuffle_xor_f32_sync(0xffff_ffff, t, 16 >> s));
+                    s += 1;
                 }
                 let row = row0.wrapping_add(i as i32);
                 if tx == i as i32 && row < nrows_x {
@@ -1052,7 +1058,7 @@ pub mod kernels {
 
     macro_rules! unroll {
         () => {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
         };
     }
 

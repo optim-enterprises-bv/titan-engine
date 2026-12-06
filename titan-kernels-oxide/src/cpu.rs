@@ -36,6 +36,8 @@ const IQK_THREADS_PER_BLOCK: usize = 8;
 const IQK_BLOCKS_PER_ITER: usize = 16;
 /// iq3xxs_grid (ggml-common.h).
 const IQ3XXS_GRID: [u32; 256] = include!("iq3xxs_grid.rs");
+/// iq3s_grid: 512 words of 4 grid bytes (9-bit index).
+const IQ3S_GRID: [u32; 512] = include!("iq3s_grid.rs");
 /// iq2xs_grid (ggml-common.h): entry i is words 2i (low 4 bytes) and 2i + 1 (high 4 bytes).
 const IQ2XS_GRID: [u32; 1024] = include!("iq2xs_grid.rs");
 /// iq2xxs_grid (ggml-common.h): entry i is words 2i (low 4 bytes) and 2i + 1 (high 4 bytes).
@@ -152,6 +154,7 @@ impl Format {
             Format::Q2K => 84,
             Format::IQ2XS => 74,
             Format::IQ2XXS => 66,
+            Format::IQ3S => 110,
         }
     }
 
@@ -172,7 +175,7 @@ impl Format {
             Format::Q1_0 => (Q1_0_THREADS_PER_BLOCK, Q1_0_BLOCKS_PER_ITER, 1),
             Format::IQ4NL | Format::MXFP4 => (IQ4NL_THREADS_PER_BLOCK, IQ4NL_BLOCKS_PER_ITER, 2),
             Format::NVFP4 => (IQ4NL_THREADS_PER_BLOCK, IQ4NL_BLOCKS_PER_ITER, 4),
-            Format::IQ3XXS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS => (IQK_THREADS_PER_BLOCK, IQK_BLOCKS_PER_ITER, 2),
+            Format::IQ3XXS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS | Format::IQ3S => (IQK_THREADS_PER_BLOCK, IQK_BLOCKS_PER_ITER, 2),
             Format::IQ4XS => (IQK_THREADS_PER_BLOCK, IQK_BLOCKS_PER_ITER, 4),
             _ => (THREADS_PER_BLOCK, BLOCKS_PER_ITER, 2),
         }
@@ -248,7 +251,7 @@ fn dot(fmt: Format, blk: &[u8], xq: &[u8], iqs: usize) -> f32 {
             }
             v
         }
-        Format::Q6K | Format::Q1_0 | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS => {
+        Format::Q6K | Format::Q1_0 | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS | Format::IQ3S => {
             unreachable!("formats other than Q4_K / Q5_K accumulate through acc_*")
         }
     };
@@ -298,6 +301,7 @@ fn row_impl(fmt: Format, w_row: &[u8], xq: &[u8], k: usize, simd: bool) -> f32 {
                 Format::Q2K => acc_q2k(*t, blk, x, kqs),
                 Format::IQ2XS => acc_iq2xs(*t, blk, x, kqs),
                 Format::IQ2XXS => acc_iq2xxs(*t, blk, x, kqs),
+                Format::IQ3S => acc_iq3s(*t, blk, x, kqs),
                 _ => *t + dot(fmt, blk, x, kqs),
             };
             kbx += bpi;
@@ -459,6 +463,29 @@ fn acc_iq3xxs(tmp: f32, blk: &[u8], xq: &[u8], iqs: usize) -> f32 {
     (d * d8).mul_add(sumi as f32, tmp)
 }
 
+/// `tmp += vec_dot_iq3_s_q8_1`: 32 iq3s_grid bytes (index qs | qh bit << 8), each negated where its bit of the
+/// sign word is set, dotted with Q8_1 block `iqs / 2`; `sumi *= 1 + 2 * scale4`, then `fma(d * d8, sumi, tmp)`.
+fn acc_iq3s(tmp: f32, blk: &[u8], xq: &[u8], iqs: usize) -> f32 {
+    let j = iqs / 2;
+    let q8 = &xq[j * Q8_BYTES..(j + 1) * Q8_BYTES];
+    let qh = blk[66 + j] as usize;
+    let signs = word(blk, 74 + 4 * j);
+    let mut sumi = 0i32;
+    for l in 0..8 {
+        let g = IQ3S_GRID[blk[2 + 8 * j + l] as usize | (((qh >> l) & 1) << 8)];
+        for b in 0..4 {
+            let v = (g >> (8 * b)) as u8 as i32;
+            let v = if signs & (1 << (4 * l + b)) != 0 { -v } else { v };
+            sumi += v * q8[4 + 4 * l + b] as i8 as i32;
+        }
+    }
+    let sc = ((blk[106 + j / 2] >> (4 * (j % 2))) & 0x0F) as i32;
+    let sumi = sumi * (1 + 2 * sc);
+    let d = f16_to_f32(u16::from_le_bytes([blk[0], blk[1]]));
+    let d8 = f16_to_f32(u16::from_le_bytes([q8[0], q8[1]]));
+    (d * d8).mul_add(sumi as f32, tmp)
+}
+
 /// `tmp += vec_dot_iq4_xs_q8_1`: 32 kvalues_iq4nl values (nibbles of words iqs..iqs + 4) dotted with
 /// Q8_1 block `iqs / 4`, times the 6-bit scale - 32, then `fma(d * d8, sumi, tmp)`.
 fn acc_iq4xs(tmp: f32, blk: &[u8], xq: &[u8], iqs: usize) -> f32 {
@@ -580,6 +607,14 @@ unsafe fn row_iqk(fmt: Format, w_row: &[u8], xq: &[u8], k: usize) -> f32 {
                 let hi16 = hsum_i32(_mm256_madd_epi16(_mm256_cvtepi8_epi16(_mm256_extracti128_si256(v, 1)), _mm256_cvtepi8_epi16(_mm256_extracti128_si256(q, 1))));
                 let sc = blk[66 + j] as i32;
                 (lo16 * (sc & 0x0F) + hi16 * (sc >> 4) + (lo16 + hi16) / 2) / 4
+            } else if fmt == Format::IQ3S {
+                let qh = blk[66 + j] as usize;
+                let g = |l: usize| IQ3S_GRID[blk[2 + 8 * j + l] as usize | (((qh >> l) & 1) << 8)] as i32;
+                let grid = _mm256_setr_epi32(g(0), g(1), g(2), g(3), g(4), g(5), g(6), g(7));
+                let signs = word(blk, 74 + 4 * j);
+                let m = _mm256_cmpeq_epi8(_mm256_and_si256(_mm256_shuffle_epi8(_mm256_set1_epi32(signs as i32), byte_shuf), bit_masks), bit_masks);
+                let raw = dot32_i8(_mm256_sub_epi8(_mm256_xor_si256(grid, m), m), q8);
+                raw * (1 + 2 * ((blk[106 + j / 2] >> (4 * (j % 2))) & 0x0F) as i32)
             } else if fmt == Format::IQ4XS {
                 let q = _mm_loadu_si128(blk[8 + 16 * j..].as_ptr() as *const __m128i);
                 let lo = _mm_shuffle_epi8(kv, _mm_and_si128(q, nib));
@@ -796,13 +831,13 @@ pub unsafe fn rows8(fmt: Format, w_rows: &[&[u8]; 8], xq: &[u8], k: usize) -> [f
     let lanes_u32 = |f: &dyn Fn(usize) -> u32| -> __m256i {
         _mm256_setr_epi32(f(0) as i32, f(1) as i32, f(2) as i32, f(3) as i32, f(4) as i32, f(5) as i32, f(6) as i32, f(7) as i32)
     };
-    if matches!(fmt, Format::IQ3XXS | Format::IQ4XS | Format::IQ2XS | Format::IQ2XXS) && k / 256 <= IQK_MAX_BLOCKS {
+    if matches!(fmt, Format::IQ3XXS | Format::IQ4XS | Format::IQ2XS | Format::IQ2XXS | Format::IQ3S) && k / 256 <= IQK_MAX_BLOCKS {
         return std::array::from_fn(|r| row_iqk(fmt, w_rows[r], xq, k));
     }
     if fmt == Format::Q2K && k / 256 <= IQK_MAX_BLOCKS {
         return std::array::from_fn(|r| row_q2k(w_rows[r], xq, k));
     }
-    if matches!(fmt, Format::Q1_0 | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS) {
+    if matches!(fmt, Format::Q1_0 | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS | Format::IQ3S) {
         // The float work is one fma per 32 weights; the AVX2 part is Q1_0's integer chunk sum.
         return std::array::from_fn(|r| row_impl(fmt, w_rows[r], xq, k, true));
     }
@@ -852,10 +887,10 @@ pub unsafe fn rows8(fmt: Format, w_rows: &[&[u8]; 8], xq: &[u8], k: usize) -> [f
                     let ql = 48 + 16 * bq8_offset + 4 * ((iqs / 2) % 4);
                     (std::array::from_fn(|r| word(blk(r), ql)), std::array::from_fn(|r| word(blk(r), ql + 16)))
                 }
-                Format::Q6K | Format::Q1_0 | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS => unreachable!(),
+                Format::Q6K | Format::Q1_0 | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS | Format::IQ3S => unreachable!(),
             };
             let (h0, h1): ([u32; 8], [u32; 8]) = match fmt {
-                Format::Q4K | Format::Q6K | Format::Q1_0 | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS => ([0; 8], [0; 8]),
+                Format::Q4K | Format::Q6K | Format::Q1_0 | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q3K | Format::Q2K | Format::IQ2XS | Format::IQ2XXS | Format::IQ3S => ([0; 8], [0; 8]),
                 Format::Q5K => {
                     let qh = 16 + 4 * ((iqs / 2) % 4);
                     (std::array::from_fn(|r| word(blk(r), qh) >> bq8_offset), std::array::from_fn(|r| word(blk(r), qh + 16) >> bq8_offset))

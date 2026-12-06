@@ -7,6 +7,6 @@ build = "build.rs"
 [workspace]
 
 [dependencies]
-cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git", rev = "b9847e9" }
-cuda-host = { git = "https://github.com/NVlabs/cuda-oxide.git", rev = "b9847e9" }
-cuda-core = "0.3.1"
+cuda-device = { git = "https://github.com/NVlabs/cuda-oxide.git", rev = "03b79fa04f5cddc20ce5798e61949de764276b0b" }
+cuda-host = { git = "https://github.com/NVlabs/cuda-oxide.git", rev = "03b79fa04f5cddc20ce5798e61949de764276b0b" }
+cuda-core = { git = "https://github.com/NVlabs/cuda-oxide.git", rev = "03b79fa04f5cddc20ce5798e61949de764276b0b" }

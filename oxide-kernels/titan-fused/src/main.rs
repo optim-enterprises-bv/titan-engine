@@ -381,6 +381,41 @@ pub mod kernels {
         }
     }
 
+    /// GDN output norm with a sigmoid gate (qwen4exp `RmsNormGated::forward`, sigmoid): per `e`-wide row of bf16 `x`,
+    /// candle's widen, sqr, fast_sum tree (block of min(1024, e).next_pow2() threads), mean and eps affines (fma),
+    /// sqrt.rn, div.rn, times the widened bf16 weight, times sigmoid(widened z) (mul.rn), narrowed by cvt.rn. grid = rows.
+    #[kernel]
+    pub unsafe fn titan_gdn_norm_sigmoid_bf16(x: *const u16, z: *const u16, w: *const u16, out: *mut u16, e: u32, inv_e: f32, eps: f32) {
+        static mut SH: SharedArray<f32, 1024> = SharedArray::UNINIT;
+        let sh = SharedArray::as_raw_mut_ptr(&raw mut SH);
+        let row = thread::blockIdx_x() as usize;
+        let tid = thread::threadIdx_x() as usize;
+        let bdim = thread::blockDim_x() as usize;
+        let e = e as usize;
+        let base = row * e;
+        let wide = |v: u16| f32::from_bits((v as u32) << 16);
+        let mut acc = 0.0f32;
+        let mut i = tid;
+        while i < e {
+            let v = wide(*x.add(base + i));
+            acc = float::add_rn_f32(acc, float::mul_rn_f32(v, v));
+            i += bdim;
+        }
+        *sh.add(tid) = acc;
+        let sum = block_tree_sum(sh, tid);
+        let mean = float::fma_rn_f32(sum, inv_e, 0.0);
+        let sd = sqrt_rn_f32(float::fma_rn_f32(mean, 1.0, eps));
+        let mut i = tid;
+        while i < e {
+            let v = float::div_rn_f32(wide(*x.add(base + i)), sd);
+            let v = float::mul_rn_f32(float::mul_rn_f32(v, wide(*w.add(i))), sigmoid_f32(wide(*z.add(base + i))));
+            let b: u16;
+            ptx_asm!("cvt.rn.bf16.f32 %0, %1;", out("=h") b, in("f") v, options(register_only));
+            *out.add(base + i) = b;
+            i += bdim;
+        }
+    }
+
     /// qwen4exp `HcMix::mix` gates from `li` `(rows, rank + hc)` (hc 0 without inject): lo = silu(li[.., :rank] / hc) and
     /// inject = sigmoid(li[.., rank:] / hc) * 2 (affines as fma, candle-unary silu / sigmoid). grid ceil(rows * (rank + hc) / 256).
     #[kernel]
@@ -444,6 +479,14 @@ pub mod kernels {
         *y.add(i) = float::add_rn_f32(*x.add(i), float::mul_rn_f32(ov, *w.add(r * hc + g)));
     }
 
+    /// Four f32 at a 16-byte aligned `p` in one read-only load.
+    #[inline(always)]
+    unsafe fn ld_f32x4(p: *const f32) -> [f32; 4] {
+        let (a, b, c, d): (f32, f32, f32, f32);
+        ptx_asm!("ld.global.nc.v4.f32 {%0, %1, %2, %3}, [%4];", out("=f") a, out("=f") b, out("=f") c, out("=f") d, in("l") p as u64);
+        [a, b, c, d]
+    }
+
     const Q8_0_BYTES: usize = 34;
     const Q8_0_BLOCK: usize = 32;
     /// Values a thread takes per step (two u16 loads; a block's quants are only 2-byte aligned).
@@ -478,13 +521,25 @@ pub mod kernels {
                 let qp = blk.add(2 + e % Q8_0_BLOCK) as *const u16;
                 let (lo, hi) = (*qp, *qp.add(1));
                 let q = [(lo & 0xff) as u8 as i8, (lo >> 8) as u8 as i8, (hi & 0xff) as u8 as i8, (hi >> 8) as u8 as i8];
+                // a row's MV_VEC values as one 16-byte load (x is 16-byte aligned, e a multiple of 4)
+                let mut xv = [[0f32; MV_VEC]; R];
+                let mut r = 0usize;
+                while r < R {
+                    thread::__unroll_config(0);
+                    if r < rows {
+                        xv[r] = ld_f32x4(x.add(r * k + e));
+                    }
+                    r += 1;
+                }
                 let mut v = 0usize;
                 while v < MV_VEC {
+                    thread::__unroll_config(0);
                     let wv = float::mul_rn_f32(d, q[v] as f32);
                     let mut r = 0usize;
                     while r < R {
+                        thread::__unroll_config(0);
                         if r < rows {
-                            acc[r] = float::fma_rn_f32(wv, *x.add(r * k + e + v), acc[r]);
+                            acc[r] = float::fma_rn_f32(wv, xv[r][v], acc[r]);
                         }
                         r += 1;
                     }

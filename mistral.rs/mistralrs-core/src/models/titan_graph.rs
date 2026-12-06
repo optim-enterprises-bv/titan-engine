@@ -1,4 +1,4 @@
-//! `TITAN_CUDA_GRAPHS=1`: piecewise CUDA graphs for batch-1 decode (vLLM-style "piecewise" capture).
+//! Piecewise CUDA graphs for batch-1 decode (vLLM-style "piecewise" capture).
 //!
 //! A decode step cannot be one graph: every tiered MoE layer copies its routing ids to the host and
 //! runs its misses on the CPU. So the trunk between two host syncs is a *segment* (e.g. the previous
@@ -26,11 +26,6 @@ use candle_core::{Device, Result, Storage, Tensor};
 use crate::pipeline::cuda_graph::{
     disable_event_tracking_for_capture, end_cuda_capture_discard, restore_event_tracking_after_capture, CudaGraphHandle,
 };
-
-pub(crate) fn enabled() -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_CUDA_GRAPHS", false))
-}
 
 /// Identifies one captured segment: what it computes (`tag`, `layer`) plus every value the capture
 /// bakes in that could change between steps (row count, recurrent slot, state-pool addresses).

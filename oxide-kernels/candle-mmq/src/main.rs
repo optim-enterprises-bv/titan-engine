@@ -92,7 +92,7 @@ pub mod kernels {
 
     macro_rules! unroll {
         () => {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
         };
     }
 

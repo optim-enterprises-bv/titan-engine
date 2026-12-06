@@ -35,11 +35,43 @@ const CUDA_GRAPH_HTOD_CACHE_MAX_BYTES: usize = 4096;
 type CudaGraphHtodCacheKey = (DeviceId, TypeId, Vec<u8>);
 type CudaGraphHtodCache = HashMap<CudaGraphHtodCacheKey, Box<dyn Any>>;
 
-/// Entries of the layout-descriptor cache before it is cleared (attention layouts change every step).
-const INFO_CACHE_MAX_ENTRIES: usize = 4096;
+/// Device bytes per chunk of the layout-descriptor arena.
+const INFO_ARENA_CHUNK: usize = 256 << 10;
+/// Arena chunks per device before it is recycled (attention layouts change every step).
+const INFO_ARENA_MAX_CHUNKS: usize = 16;
+/// Alignment of arena entries.
+const INFO_ARENA_ALIGN: usize = 16;
+
+/// Uploaded dims / strides descriptors, in plain `cuMemAlloc` chunks: outside the stream-ordered pool, so the
+/// long-lived entries pin none of its segments.
+#[derive(Default)]
+struct InfoArena {
+    map: HashMap<(TypeId, Vec<u8>), u64>,
+    chunks: Vec<u64>,
+    chunk: usize,
+    used: usize,
+}
+
+static INFO_ARENAS: std::sync::LazyLock<Mutex<HashMap<DeviceId, InfoArena>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A kernel's dims / strides descriptor on the device: an arena entry, or (inside a graph capture) its own slice.
+pub enum InfoBuf<T> {
+    Slice(cudarc::driver::CudaSlice<T>),
+    Arena(u64, std::marker::PhantomData<T>),
+}
+
+unsafe impl<'a, 'b: 'a, T> cudarc::driver::PushKernelArg<&'b InfoBuf<T>> for cudarc::driver::LaunchArgs<'a> {
+    #[inline(always)]
+    fn arg(&mut self, arg: &'b InfoBuf<T>) -> &mut Self {
+        match arg {
+            InfoBuf::Slice(s) => self.arg(s),
+            InfoBuf::Arena(p, _) => self.arg(p),
+        }
+    }
+}
 
 thread_local! {
-    static INFO_CACHE: RefCell<CudaGraphHtodCache> = RefCell::new(HashMap::new());
     static CUDA_GRAPH_HTOD_CACHE: RefCell<CudaGraphHtodCache> =
         RefCell::new(HashMap::new());
     static CUDA_GRAPH_HTOD_CACHE_DEPTH: Cell<usize> = const { Cell::new(0) };
@@ -185,31 +217,51 @@ impl CudaDevice {
         self.stream.clone_htod(src).w()
     }
 
-    /// `clone_htod` for a kernel's dims / strides descriptor (read-only on the device): served from a content-keyed
-    /// device copy, so an eager launch needs no host-to-device copy, which sat between dependent kernels and broke
-    /// their programmatic launch overlap (opt-in, `TITAN_INFO_CACHE=1`).
-    pub fn clone_htod_info<T: cudarc::driver::DeviceRepr + 'static>(&self, src: &[T]) -> Result<cudarc::driver::CudaSlice<T>> {
-        if cuda_graph_htod_cache_enabled() || src.is_empty() || !info_cache_on() {
-            return self.clone_htod(src);
-        }
+    /// `clone_htod` for a kernel's dims / strides descriptor (read-only on the device): each distinct one is uploaded
+    /// once, so an eager launch needs no host-to-device copy between dependent kernels. Graph captures keep their own.
+    pub fn clone_htod_info<T: cudarc::driver::DeviceRepr + 'static>(&self, src: &[T]) -> Result<InfoBuf<T>> {
         let byte_len = std::mem::size_of_val(src);
-        if byte_len > CUDA_GRAPH_HTOD_CACHE_MAX_BYTES {
-            return self.clone_htod(src);
+        if cuda_graph_htod_cache_enabled() || src.is_empty() || byte_len > CUDA_GRAPH_HTOD_CACHE_MAX_BYTES {
+            return Ok(InfoBuf::Slice(self.clone_htod(src)?));
         }
-        let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) }.to_vec();
-        let key = (self.id, TypeId::of::<T>(), bytes);
-        if let Some(c) = INFO_CACHE.with(|c| c.borrow().get(&key).and_then(|v| v.downcast_ref::<cudarc::driver::CudaSlice<T>>().cloned())) {
-            return Ok(c);
+        use cudarc::driver::sys;
+        let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) };
+        let mut arenas = INFO_ARENAS.lock().expect("info arena poisoned");
+        let arena = arenas.entry(self.id).or_default();
+        let key = (TypeId::of::<T>(), bytes.to_vec());
+        if let Some(&p) = arena.map.get(&key) {
+            return Ok(InfoBuf::Arena(p, std::marker::PhantomData));
         }
-        let up = self.stream.clone_htod(src).w()?;
-        INFO_CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() >= INFO_CACHE_MAX_ENTRIES {
-                c.clear();
+        let need = byte_len.next_multiple_of(INFO_ARENA_ALIGN);
+        if arena.chunks.is_empty() || arena.used + need > INFO_ARENA_CHUNK {
+            arena.chunk += 1;
+            arena.used = 0;
+            if arena.chunk >= INFO_ARENA_MAX_CHUNKS {
+                // recycle: the stream drains past every kernel that read an entry first
+                self.stream.synchronize().w()?;
+                arena.map.clear();
+                arena.chunk = 0;
             }
-            c.insert(key, Box::new(up.clone()));
-        });
-        Ok(up)
+            if arena.chunk >= arena.chunks.len() {
+                self.stream.context().bind_to_thread().w()?;
+                let mut p = 0;
+                let r = unsafe { sys::cuMemAlloc_v2(&mut p, INFO_ARENA_CHUNK) };
+                if r != sys::CUresult::CUDA_SUCCESS {
+                    crate::bail!("info arena alloc: {r:?}");
+                }
+                arena.chunks.push(p);
+                arena.chunk = arena.chunks.len() - 1;
+            }
+        }
+        let p = arena.chunks[arena.chunk] + arena.used as u64;
+        arena.used += need;
+        // pageable source: staged by the driver before the call returns, ordered before the kernel on the stream
+        let r = unsafe { sys::cuMemcpyHtoDAsync_v2(p, bytes.as_ptr().cast(), byte_len, self.stream.cu_stream()) };
+        if r != sys::CUresult::CUDA_SUCCESS {
+            crate::bail!("info arena upload: {r:?}");
+        }
+        arena.map.insert(key, p);
+        Ok(InfoBuf::Arena(p, std::marker::PhantomData))
     }
 
     fn memcpy_htod_capture_cached<
@@ -291,13 +343,6 @@ impl CudaDevice {
 
 fn is_oom(e: &cudarc::driver::DriverError) -> bool {
     e.0 == cudarc::driver::sys::CUresult::CUDA_ERROR_OUT_OF_MEMORY
-}
-
-fn info_cache_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // opt-in: its long-lived entries pin stream-ordered pool segments (~350 MiB reserved past use over ten Inkling
-    // agent turns at 128k, which ran 30k-token turns out of memory) for +0.5% 27B decode
-    *ON.get_or_init(|| std::env::var("TITAN_INFO_CACHE").is_ok_and(|v| v == "1"))
 }
 
 fn cuda_graph_htod_cache_enabled() -> bool {

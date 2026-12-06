@@ -21,12 +21,12 @@ mod error;
 #[cfg(not(feature = "cublas"))]
 pub mod oxide_gemm;
 mod utils;
-pub use device::{CudaDevice, DeviceId};
+pub use device::{CudaDevice, DeviceId, InfoBuf};
 pub use error::{CudaError, WrapErr};
 pub use utils::{Map1, Map1Any, Map2, Map2Any, Map2InPlace, Map3, S};
 
 pub enum SlicePtrOrNull<T> {
-    Ptr(CudaSlice<T>),
+    Ptr(device::InfoBuf<T>),
     Null,
 }
 

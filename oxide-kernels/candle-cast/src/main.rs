@@ -583,7 +583,7 @@ fn src_size(src: &str) -> usize {
 }
 
 fn main() {
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let h = Harness::new(&format!("{root}/reference/candle/cast.ptx"), &format!("{root}/candle-cast/candle_cast.ptx"));
     let mut t = Tally::default();
     let mut rng = Rng(0xCA57);

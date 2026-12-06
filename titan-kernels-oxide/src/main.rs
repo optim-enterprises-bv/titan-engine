@@ -31,6 +31,8 @@ pub static IQ3XXS_GRID: [u32; 256] = include!("iq3xxs_grid.rs");
 pub static IQ2XS_GRID: [u32; 1024] = include!("iq2xs_grid.rs");
 /// iq2xxs_grid in global memory: entry i is words 2i (low 4 bytes) and 2i + 1 (high 4 bytes).
 pub static IQ2XXS_GRID: [u32; 512] = include!("iq2xxs_grid.rs");
+/// iq3s_grid in global memory (9-bit index).
+pub static IQ3S_GRID: [u32; 512] = include!("iq3s_grid.rs");
 
 #[cuda_module]
 mod kernels {
@@ -107,6 +109,13 @@ mod kernels {
     /// GGML IQ2_XXS (type 16): half d, 32 u16 (66 bytes, 2-byte aligned); same thread layout as IQ2_XS.
     const FMT_IQ2_XXS: u32 = 12;
     const IQ2_XXS_BYTES: usize = 66;
+    /// GGML IQ3_S (type 21): half d, qs 64, qh 8, signs 32, scales 4, 110 bytes (2-byte aligned); IQK thread layout.
+    const FMT_IQ3_S: u32 = 13;
+    const IQ3_S_BYTES: usize = 110;
+    const IQ3_S_QS: usize = 2;
+    const IQ3_S_QH: usize = 66;
+    const IQ3_S_SIGNS: usize = 74;
+    const IQ3_S_SCALES: usize = 106;
     /// Shared by IQ3_XXS, IQ4_XS, Q3_K, Q2_K, IQ2_XS and IQ2_XXS.
     const IQK_THREADS_PER_BLOCK: usize = 8;
     const IQK_BLOCKS_PER_ITER: usize = 16;
@@ -469,6 +478,41 @@ mod kernels {
         fma::<FTZ>(d, sumi as f32, tmp)
     }
 
+    #[inline(always)]
+    fn iq3s_grid(i: u32) -> u32 {
+        unsafe { *(&raw const super::IQ3S_GRID as *const u32).add((i & 511) as usize) }
+    }
+
+    /// `tmp += vec_dot_iq3_s_q8_1(...)`: 9-bit grid index (qs byte | qh bit << 8), signs from the sign bytes via
+    /// `__vcmpne4` / `__vsub4`, dp4a, `sumi *= 1 + 2 * scale4`, then `fma.ftz(mul.ftz(d, d8), (float)sumi, tmp)`.
+    /// SAFETY: `b` starts an IQ3_S block, `xb` its 8 Q8_1 blocks; `iqs` even, < 16.
+    #[inline(always)]
+    unsafe fn acc_iq3_s<const FTZ: bool>(tmp: f32, b: *const u8, x: &[u32], xb: usize, iqs: usize) -> f32 {
+        let q0 = ld32(b, IQ3_S_QS + 4 * iqs);
+        let q1 = ld32(b, IQ3_S_QS + 4 * (iqs + 1));
+        let qh = *b.add(IQ3_S_QH + iqs / 2) as u32;
+        let sp = ld32(b, IQ3_S_SIGNS + 4 * (iqs / 2));
+        let bq8 = xb + (iqs / 2) * Q8_WORDS;
+        let mut sumi = 0i32;
+        let mut l0 = 0u32;
+        while l0 < 8 {
+            let q = if l0 < 4 { q0 } else { q1 };
+            let s = 8 * (l0 % 4);
+            let g0 = iq3s_grid(((q >> s) & 0xFF) | ((qh << (8 - l0)) & 0x100));
+            let g1 = iq3s_grid(((q >> (s + 8)) & 0xFF) | ((qh << (7 - l0)) & 0x100));
+            let s8 = (sp >> (4 * l0)) & 0xFF;
+            let s0 = vcmpne4_zero(((s8 & 0x03) << 7) | ((s8 & 0x0C) << 21));
+            let s1 = vcmpne4_zero(((s8 & 0x30) << 3) | ((s8 & 0xC0) << 17));
+            sumi = dotprod::dp4a_s32(vsub4(g0 ^ s0, s0), *x.get_unchecked(bq8 + 1 + l0 as usize), sumi);
+            sumi = dotprod::dp4a_s32(vsub4(g1 ^ s1, s1), *x.get_unchecked(bq8 + 2 + l0 as usize), sumi);
+            l0 += 2;
+        }
+        let sc = (*b.add(IQ3_S_SCALES + iqs / 4) as u32 >> ((iqs as u32) << 1 & 0x04)) & 0x0F;
+        let sumi = sumi.wrapping_mul(1 + 2 * sc as i32);
+        let d = mul::<FTZ>(half_lo(ld16(b, 0)), half_lo(*x.get_unchecked(bq8)));
+        fma::<FTZ>(d, sumi as f32, tmp)
+    }
+
     /// `tmp += vec_dot_iq4_xs_q8_1(...)`: four nibble words -> kvalues_iq4nl bytes, eight dp4a,
     /// times the 6-bit sub-block scale - 32, then `fma.ftz(mul.ftz(d, d8), (float)sumi, tmp)`.
     /// SAFETY: `b` starts an IQ4_XS block (4-byte aligned), `xb` its 8 Q8_1 blocks; `iqs` in 0, 4, .., 28.
@@ -751,13 +795,15 @@ mod kernels {
             };
         let x_base = input_row * (k_padded as usize / 32) * Q8_WORDS;
         let mut tmp = 0f32;
-        if FMT == FMT_IQ3_XXS || FMT == FMT_IQ4_XS || FMT == FMT_Q3K || FMT == FMT_Q2K || FMT == FMT_IQ2_XS || FMT == FMT_IQ2_XXS {
+        if FMT == FMT_IQ3_XXS || FMT == FMT_IQ4_XS || FMT == FMT_Q3K || FMT == FMT_Q2K || FMT == FMT_IQ2_XS || FMT == FMT_IQ2_XXS || FMT == FMT_IQ3_S {
             let bb = if FMT == FMT_IQ2_XS {
                 IQ2_XS_BYTES
             } else if FMT == FMT_IQ2_XXS {
                 IQ2_XXS_BYTES
             } else if FMT == FMT_IQ3_XXS {
                 IQ3_XXS_BYTES
+            } else if FMT == FMT_IQ3_S {
+                IQ3_S_BYTES
             } else if FMT == FMT_IQ4_XS {
                 IQ4_XS_BYTES
             } else if FMT == FMT_Q2K {
@@ -775,6 +821,8 @@ mod kernels {
                 let xb = x_base + kbx * Q8_PER_KBLOCK * Q8_WORDS;
                 tmp = if FMT == FMT_IQ3_XXS {
                     acc_iq3_xxs::<FTZ>(tmp, b, x, xb, kqs)
+                } else if FMT == FMT_IQ3_S {
+                    acc_iq3_s::<FTZ>(tmp, b, x, xb, kqs)
                 } else if FMT == FMT_IQ4_XS {
                     acc_iq4_xs::<FTZ>(tmp, b, x, xb, kqs)
                 } else if FMT == FMT_Q2K {
@@ -913,6 +961,87 @@ mod kernels {
         }
     }
 
+    /// `moe_gemv` for IQ3_S / IQ4_XS with one output row per warp, at any k: lane l runs the reference block's
+    /// threads l, l + 32, l + 64, l + 96 (each its own partial over the same K steps), adds them in block_sum's
+    /// warp order, then the same butterfly. No idle half-block, no shared memory, 4 rows per CUDA block.
+    /// Launch: ceil(n / 4) * tasks blocks of 128 threads.
+    /// SAFETY: as `moe_gemv`.
+    #[device]
+    #[inline(always)]
+    unsafe fn moe_gemv_iqk_rows<const FTZ: bool, const FMT: u32>(
+        w: &[u32], x: &[u32], ids: &[u32], slot_map: &[u32], out: *mut f32,
+        n: u32, k: u32, k_padded: u32, topk: u32, input_dim1: u32,
+    ) {
+        let g = thread::index_1d().get();
+        let blk = g / THREADS;
+        let lane = g % 32;
+        let row_blocks = (n as usize).div_ceil(NWARPS);
+        let row0 = (blk % row_blocks) * NWARPS + (g % THREADS) / 32;
+        let task = blk / row_blocks;
+        if row0 >= n as usize {
+            return;
+        }
+        let input_row = if input_dim1 == 1 { task / topk as usize } else { task };
+        let slot = *slot_map.get_unchecked(*ids.get_unchecked(task) as usize) as usize;
+        if slot == NOT_RESIDENT {
+            return;
+        }
+        let bpr = k as usize / 256;
+        let bb = if FMT == FMT_IQ4_XS { IQ4_XS_BYTES } else { IQ3_S_BYTES };
+        let vdr = if FMT == FMT_IQ4_XS { 4 } else { 2 };
+        let x_base = input_row * (k_padded as usize / 32) * Q8_WORDS;
+        let row_base = (slot * n as usize + row0) * bpr * bb;
+        let wp = w.as_ptr() as *const u8;
+        let kqs = vdr * (lane % IQK_THREADS_PER_BLOCK);
+        let mut part = [0f32; NWARPS];
+        // step it: virtual thread j (= j * 32 + lane) takes block it * IQK_BLOCKS_PER_ITER + (j * 32 + lane) / 8
+        let mut it = 0usize;
+        while it * IQK_BLOCKS_PER_ITER < bpr {
+            let mut j = 0usize;
+            while j < NWARPS {
+                thread::__unroll_config(0);
+                let kbx = it * IQK_BLOCKS_PER_ITER + (j * 32 + lane) / IQK_THREADS_PER_BLOCK;
+                if kbx < bpr {
+                    let b = wp.add(row_base + kbx * bb);
+                    let xb = x_base + kbx * Q8_PER_KBLOCK * Q8_WORDS;
+                    part[j] = if FMT == FMT_IQ4_XS { acc_iq4_xs::<FTZ>(part[j], b, x, xb, kqs) } else { acc_iq3_s::<FTZ>(part[j], b, x, xb, kqs) };
+                }
+                j += 1;
+            }
+            it += 1;
+        }
+        let mut tmp = part[0];
+        let mut j = 1usize;
+        while j < NWARPS {
+            thread::__unroll_config(0);
+            tmp = add::<FTZ>(tmp, part[j]);
+            j += 1;
+        }
+        let mut mask = 16;
+        while mask > 0 {
+            tmp = add::<FTZ>(tmp, warp::shuffle_xor_f32_sync(0xffff_ffff, tmp, mask));
+            mask >>= 1;
+        }
+        if lane == 0 {
+            *out.add(task * n as usize + row0) = tmp;
+        }
+    }
+
+    /// IQ3_S, `iq3_s_q8_1_moe_gemv`'s float program, one output row per warp (see `moe_gemv_iqk_rows`).
+    #[kernel]
+    #[launch_bounds(128)]
+    pub unsafe fn iq3_s_q8_1_moe_gemv_w(w: &[u32], x: &[u32], ids: &[u32], slot_map: &[u32], out: *mut f32,
+                                        n: u32, k: u32, k_padded: u32, topk: u32, input_dim1: u32) {
+        moe_gemv_iqk_rows::<true, FMT_IQ3_S>(w, x, ids, slot_map, out, n, k, k_padded, topk, input_dim1)
+    }
+    /// IQ4_XS, `iq4_xs_q8_1_moe_gemv`'s float program, one output row per warp (see `moe_gemv_iqk_rows`).
+    #[kernel]
+    #[launch_bounds(128)]
+    pub unsafe fn iq4_xs_q8_1_moe_gemv_w(w: &[u32], x: &[u32], ids: &[u32], slot_map: &[u32], out: *mut f32,
+                                         n: u32, k: u32, k_padded: u32, topk: u32, input_dim1: u32) {
+        moe_gemv_iqk_rows::<true, FMT_IQ4_XS>(w, x, ids, slot_map, out, n, k, k_padded, topk, input_dim1)
+    }
+
     /// Q4_K, candle's float program, k <= 512: one output row per warp (see `moe_gemv_warp_rows`).
     #[kernel]
     #[launch_bounds(128)]
@@ -1002,6 +1131,13 @@ mod kernels {
                                         n: u32, k: u32, k_padded: u32, topk: u32, input_dim1: u32) {
         moe_gemv::<true, FMT_IQ3_XXS>(w, x, ids, slot_map, out, n, k, k_padded, topk, input_dim1)
     }
+    /// IQ3_S: llama.cpp's `mul_mat_vec_q<GGML_TYPE_IQ3_S, 1, false>` float program (fast-math).
+    #[kernel]
+    #[launch_bounds(128)]
+    pub unsafe fn iq3_s_q8_1_moe_gemv(w: &[u32], x: &[u32], ids: &[u32], slot_map: &[u32], out: *mut f32,
+                                      n: u32, k: u32, k_padded: u32, topk: u32, input_dim1: u32) {
+        moe_gemv::<true, FMT_IQ3_S>(w, x, ids, slot_map, out, n, k, k_padded, topk, input_dim1)
+    }
     /// IQ4_XS: llama.cpp's `mul_mat_vec_q<GGML_TYPE_IQ4_XS, 1, false>` float program (fast-math).
     #[kernel]
     #[launch_bounds(128)]
@@ -1066,7 +1202,7 @@ mod kernels {
 unsafe fn launch(module: &Arc<CudaModule>, name: &str, grid: (u32, u32, u32), block: (u32, u32, u32),
                  stream: &cuda_core::CudaStream, args: &mut [*mut c_void]) {
     let f = module.load_function(name).expect(name);
-    cuda_core::simt::launch_kernel_on_stream(&f, grid, block, 0, stream, args).expect(name);
+    cuda_core::launch_kernel_on_stream(&f, grid, block, 0, stream, args).expect(name);
 }
 
 /// Deterministic pseudo-random stream.
@@ -1113,7 +1249,7 @@ fn ref_kernel(fmt: cpu::Format) -> &'static str {
         cpu::Format::Q6K => "indexed_moe_forward_q6k_q8_1",
         // llama.cpp mul_mat_vec_q<type, 1> (different ABI: launched by llama_gate, never by the main loop)
         cpu::Format::Q1_0 | cpu::Format::IQ4NL | cpu::Format::MXFP4 | cpu::Format::NVFP4 | cpu::Format::IQ3XXS
-        | cpu::Format::IQ4XS | cpu::Format::Q3K | cpu::Format::Q2K | cpu::Format::IQ2XS | cpu::Format::IQ2XXS => "mul_mat_vec_q",
+        | cpu::Format::IQ4XS | cpu::Format::Q3K | cpu::Format::Q2K | cpu::Format::IQ2XS | cpu::Format::IQ2XXS | cpu::Format::IQ3S => "mul_mat_vec_q",
     }
 }
 
@@ -1132,6 +1268,7 @@ fn ox_kernel(fmt: cpu::Format) -> &'static str {
         cpu::Format::Q2K => "q2k_q8_1_moe_gemv",
         cpu::Format::IQ2XS => "iq2_xs_q8_1_moe_gemv",
         cpu::Format::IQ2XXS => "iq2_xxs_q8_1_moe_gemv",
+        cpu::Format::IQ3S => "iq3_s_q8_1_moe_gemv",
     }
 }
 
@@ -1157,7 +1294,7 @@ fn adversarial_weights(fmt: cpu::Format, blocks: usize, seed: u64) -> Vec<u8> {
     let mut b: Vec<u8> = (0..blocks * bb).map(|_| r.next() as u8).collect();
     let halves: &[usize] = match fmt {
         cpu::Format::Q6K => &[208],
-        cpu::Format::Q1_0 | cpu::Format::IQ4NL | cpu::Format::IQ3XXS | cpu::Format::IQ4XS | cpu::Format::IQ2XS | cpu::Format::IQ2XXS => &[0],
+        cpu::Format::Q1_0 | cpu::Format::IQ4NL | cpu::Format::IQ3XXS | cpu::Format::IQ4XS | cpu::Format::IQ2XS | cpu::Format::IQ2XXS | cpu::Format::IQ3S => &[0],
         cpu::Format::Q3K => &[108],
         cpu::Format::Q2K => &[80, 82],
         // the e byte is drawn above
@@ -1406,8 +1543,8 @@ fn main() {
                               &raw mut il as _, &raw mut ps as _, &raw mut sl as _, &raw mut po2 as _, &raw mut nu as _,
                               &raw mut ku as _, &raw mut kpu as _, &raw mut tu as _, &raw mut du as _]);
                 }
-                // k <= 512 Q4_K / Q5_K: the one-row-per-warp variant must equal the reference too.
-                let warp_rows = suffix.is_empty() && c.k <= 512 && matches!(c.fmt, Q4K | Q5K);
+                // k <= 512 Q4_K / Q5_K and any-k IQ3_S / IQ4_XS: the one-row-per-warp variant must equal the reference too.
+                let warp_rows = suffix.is_empty() && ((c.k <= 512 && matches!(c.fmt, Q4K | Q5K)) || matches!(c.fmt, cpu::Format::IQ3S | cpu::Format::IQ4XS));
                 let out_w = DeviceBuffer::<f32>::zeroed(&stream, tasks * c.n).unwrap();
                 if warp_rows {
                     unsafe {
@@ -1544,7 +1681,7 @@ fn main() {
     println!(
         "{}",
         if all_ok && skipped.is_empty() {
-            "KERNEL GATE: PASS (bit-identical, Q4_K + Q5_K + Q6_K + Q1_0 + IQ4_NL + MXFP4 + NVFP4 + IQ3_XXS + IQ4_XS + Q3_K + Q2_K + IQ2_XS + IQ2_XXS, permuted slots)"
+            "KERNEL GATE: PASS (bit-identical, Q4_K + Q5_K + Q6_K + Q1_0 + IQ4_NL + MXFP4 + NVFP4 + IQ3_XXS + IQ4_XS + Q3_K + Q2_K + IQ2_XS + IQ2_XXS + IQ3_S, permuted slots)"
         } else if all_ok {
             "KERNEL GATE: PASS for what ran (skipped sections listed above)"
         } else {
@@ -1686,6 +1823,9 @@ fn llama_specs() -> Vec<LlamaSpec> {
         // 256-value blocks, 16 per iteration: 4096 = one iteration, 512 = 2 blocks (Qwen3.6 down), 12288 = 3,
         // 4352 = a ragged 2nd iteration. Real tensors: Qwen3.6-35B-A3B UD-Q3_K_M (extract_qwen36.py).
         LlamaSpec { fmt: cpu::Format::IQ3XXS, name: "iq3_xxs", ggml_type: 18, env: "IQ3_XXS_EXPERTS", files: QWEN36_GATE_UP,
+                    adversarial: &[(4096, 64), (512, 64), (12288, 40), (4352, 33)], ref_rows: 1 },
+        // Qwen4-35B-A3B UD-Q3_K_XL gate/up experts (layers 0-23)
+        LlamaSpec { fmt: cpu::Format::IQ3S, name: "iq3_s", ggml_type: 21, env: "IQ3_S_EXPERTS", files: &[],
                     adversarial: &[(4096, 64), (512, 64), (12288, 40), (4352, 33)], ref_rows: 1 },
         LlamaSpec { fmt: cpu::Format::IQ4XS, name: "iq4_xs", ggml_type: 23, env: "IQ4_XS_EXPERTS", files: QWEN36_DOWN,
                     adversarial: &[(4096, 64), (512, 64), (12288, 40), (4352, 33)], ref_rows: 1 },
@@ -1855,6 +1995,32 @@ fn llama_gate(spec: &LlamaSpec, ctx: &Arc<CudaContext>, stream: &Arc<cuda_core::
                         c.tensor, a.len(), b.len(), &a[..4.min(a.len())], &b[..4.min(b.len())]);
                 }
                 let diff = a.iter().zip(&b).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                // IQ3_S / IQ4_XS: the one-row-per-warp variant must equal the reference too.
+                if matches!(fmt, cpu::Format::IQ3S | cpu::Format::IQ4XS) {
+                    let out_w = DeviceBuffer::<f32>::zeroed(stream, tasks * c.n).unwrap();
+                    unsafe {
+                        let (mut pwo, mut wl) = (w_ox.cu_deviceptr(), slotted.len() as u64);
+                        let (mut pq, mut xl) = (xq.cu_deviceptr(), (in_rows * q8_row_words) as u64);
+                        let (mut pi, mut il) = (ids_d.cu_deviceptr(), ids.len() as u64);
+                        let (mut ps, mut sl) = (slot_map.cu_deviceptr(), perm.len() as u64);
+                        let mut po = out_w.cu_deviceptr();
+                        let (mut nu, mut ku, mut kpu, mut tu, mut du) = (c.n as u32, c.k as u32, k_padded as u32, topk as u32, input_dim1);
+                        launch(oxide, &format!("{}_w", ox_kernel(fmt)), ((c.n.div_ceil(4) * tasks) as u32, 1, 1), (128, 1, 1), stream,
+                            &mut [&raw mut pwo as _, &raw mut wl as _, &raw mut pq as _, &raw mut xl as _, &raw mut pi as _,
+                                  &raw mut il as _, &raw mut ps as _, &raw mut sl as _, &raw mut po as _, &raw mut nu as _,
+                                  &raw mut ku as _, &raw mut kpu as _, &raw mut tu as _, &raw mut du as _]);
+                    }
+                    stream.synchronize().unwrap();
+                    let bw = out_w.to_host_vec(stream).unwrap();
+                    let wdiff = a.iter().zip(&bw).filter(|(x, y)| x.to_bits() != y.to_bits()).count();
+                    let pf = per_fmt.entry(format!("{fmt:?} llama.cpp one-row-per-warp")).or_default();
+                    pf[0] += a.len();
+                    pf[1] += a.len() - wdiff;
+                    if seed == 1 || wdiff > 0 {
+                        println!("    {}_w: {} outputs, {wdiff} mismatches", ox_kernel(fmt), a.len());
+                    }
+                    ok &= wdiff == 0;
+                }
                 let nonzero = a.iter().filter(|v| **v != 0.0).count();
                 let nan = a.iter().filter(|v| v.is_nan()).count();
                 *total += a.len();

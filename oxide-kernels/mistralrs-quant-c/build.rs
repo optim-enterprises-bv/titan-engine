@@ -11,8 +11,8 @@ const OBJECTS: [&str; 12] = [
 ];
 
 fn main() {
-    let home = std::env::var("HOME").unwrap();
-    let archive = format!("{home}/titan-engine/oxide-kernels/reference/mistralrs-quant/libmistralrsquant.a");
+    let refs = concat!(env!("CARGO_MANIFEST_DIR"), "/../reference");
+    let archive = format!("{refs}/mistralrs-quant/libmistralrsquant.a");
     println!("cargo:rustc-check-cfg=cfg(has_ref)");
     println!("cargo:rerun-if-changed={archive}");
     println!("cargo:rerun-if-changed=build.rs");

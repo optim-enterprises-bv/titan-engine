@@ -945,6 +945,7 @@ mod kernels {
             let v_off = pbn.wrapping_mul(kv_block_stride as i64).wrapping_add((kv_head_idx as i64).wrapping_mul(kv_head_stride as i64));
             let mut r = 0;
             while r < NRT {
+                cuda_device::thread::__unroll_config(0);
                 let row = lane as usize / nvpr + r * nrpi;
                 if row < HEAD {
                     let o = v_off + (row * BLOCK) as i64 + pbo as i64;
@@ -972,6 +973,7 @@ mod kernels {
 
         let mut r = 0;
         while r < NRT {
+            cuda_device::thread::__unroll_config(0);
             let mut acc = accs[r];
             let mut m = nvpr / 2;
             while m >= 1 {
@@ -992,6 +994,7 @@ mod kernels {
                 let dst = out_smem.add((warp_idx - mid) as usize * HEAD);
                 let mut r = 0;
                 while r < NRT {
+                    cuda_device::thread::__unroll_config(0);
                     let row = lane as usize / nvpr + r * nrpi;
                     if row < HEAD && lane_ok {
                         *dst.add(row) = accs[r];
@@ -1004,6 +1007,7 @@ mod kernels {
                 let src = out_smem.add(warp_idx as usize * HEAD);
                 let mut r = 0;
                 while r < NRT {
+                    cuda_device::thread::__unroll_config(0);
                     let row = lane as usize / nvpr + r * nrpi;
                     if row < HEAD && lane_ok {
                         accs[r] = fadd(*src.add(row), accs[r]);
@@ -1025,6 +1029,7 @@ mod kernels {
             let out_ptr = out.offset(o as isize);
             let mut r = 0;
             while r < NRT {
+                cuda_device::thread::__unroll_config(0);
                 let row = lane as usize / nvpr + r * nrpi;
                 if row < HEAD && lane_ok {
                     *out_ptr.add(row) = S::from_f(accs[r]);

@@ -993,7 +993,7 @@ fn gen_ids(rng: &mut Rng, it: &str, n: usize, range: usize, sent: bool) -> Vec<i
 }
 
 fn main() {
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let ref_ptx = format!("{root}/reference/candle/indexing.ptx");
     let h = Harness::new(&ref_ptx, &format!("{root}/candle-indexing/candle_indexing.ptx"));
     let names: Vec<String> = std::fs::read_to_string(&ref_ptx)
