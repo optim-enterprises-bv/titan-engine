@@ -1093,8 +1093,9 @@ impl TieredExperts {
 
     /// The slot-map expert GEMV for this dtype, and whether it is the one-row-per-warp variant.
     fn gemv_kernel(&self) -> (&'static str, bool) {
-        // k <= 512 (two K-quant blocks per row): one output row per warp, 4 per CUDA block
-        let warp_rows = self.k <= WARP_ROWS_MAX_K && matches!(self.dtype, GgmlDType::Q4K | GgmlDType::Q5K);
+        // one output row per warp, 4 per CUDA block: Q4_K / Q5_K at k <= 512 (two K-quant blocks per row), IQ3_S / IQ4_XS at any k
+        let warp_rows = (self.k <= WARP_ROWS_MAX_K && matches!(self.dtype, GgmlDType::Q4K | GgmlDType::Q5K))
+            || matches!(self.dtype, GgmlDType::IQ3S | GgmlDType::IQ4XS);
         let name = match self.dtype {
             GgmlDType::Q4K if warp_rows => "q4k_q8_1_moe_gemv_w",
             GgmlDType::Q5K if warp_rows => "q5k_q8_1_moe_gemv_w",
@@ -1107,11 +1108,13 @@ impl TieredExperts {
             GgmlDType::MXFP4 => "mxfp4_q8_1_moe_gemv",
             GgmlDType::NVFP4 => "nvfp4_q8_1_moe_gemv",
             GgmlDType::IQ3XXS => "iq3_xxs_q8_1_moe_gemv",
+            GgmlDType::IQ4XS if warp_rows => "iq4_xs_q8_1_moe_gemv_w",
             GgmlDType::IQ4XS => "iq4_xs_q8_1_moe_gemv",
             GgmlDType::Q3K => "q3k_q8_1_moe_gemv",
             GgmlDType::Q2K => "q2k_q8_1_moe_gemv",
             GgmlDType::IQ2XS => "iq2_xs_q8_1_moe_gemv",
             GgmlDType::IQ2XXS => "iq2_xxs_q8_1_moe_gemv",
+            GgmlDType::IQ3S if warp_rows => "iq3_s_q8_1_moe_gemv_w",
             GgmlDType::IQ3S => "iq3_s_q8_1_moe_gemv",
             _ => unreachable!("checked in from_qtensor"),
         };

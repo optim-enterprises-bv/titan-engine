@@ -2301,6 +2301,25 @@ struct MtpBlock {
     n_draft: usize,
     /// qwen4exp: the block runs on the trunk's hyper-connection streams
     hc: Option<MtpHc>,
+    /// The LM head's first `DRAFT_VOCAB` rows for drafting (verification keeps the full head); `None` for a smaller vocabulary
+    draft_head: Option<Arc<dyn QuantMethod>>,
+}
+
+/// Vocabulary ids the draft head scores: BPE order puts the frequent tokens first, ids below this are 99.95% of
+/// generated tokens, and a draft outside them is only a rejected draft.
+const DRAFT_VOCAB: usize = 98304;
+
+/// The LM head's first `DRAFT_VOCAB` rows on `device`, with the head's own rotation folding.
+fn load_draft_head<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, prism: &Prism, device: &Device) -> Result<Option<Arc<dyn QuantMethod>>> {
+    let name = if ct.has_tensor("output.weight") { "output.weight" } else { "token_embd.weight" };
+    let q = ct.tensor(name, &Device::Cpu)?;
+    if q.shape().dims2()?.0 <= DRAFT_VOCAB {
+        return Ok(None);
+    }
+    let (head, _) = split_rows(&q, DRAFT_VOCAB)?;
+    tracing::info!("titan mtp: the draft head scores the first {DRAFT_VOCAB} of {} vocabulary ids", q.shape().dims2()?.0);
+    let head = QTensor::new(QStorage::from_data(std::borrow::Cow::Owned(head.data()?.into_owned()), device, q.dtype())?, head.shape().clone())?;
+    Ok(Some(prism.linear(name, head)?))
 }
 
 /// qwen4exp MTP (llama.cpp qwen4exp graph_mtp): `[enorm(e) ; hnorm(h)_s] -> eh_proj` per stream, the layer's
@@ -2755,6 +2774,7 @@ fn load_mtp_block<R: std::io::Seek + std::io::Read>(
         head_norm,
         n_draft: mtp_draft_len(),
         hc: mtp_hc,
+        draft_head: load_draft_head(ct, prism, device)?,
     };
     tracing::info!(
         "titan mtp: loaded {prefix} as the MTP draft head ({}{}), {} draft tokens per step",
@@ -4256,7 +4276,7 @@ impl ModelWeights {
         let x = (h + x_attn)?;
         let last = mtp.head_norm.forward(&x.narrow(1, m - 1, 1)?)?;
         let logits = if want_logits {
-            Some(self.output.forward(&last.contiguous()?)?.flatten_all()?)
+            Some(mtp.draft_head.as_ref().unwrap_or(&self.output).forward(&last.contiguous()?)?.flatten_all()?)
         } else {
             None
         };
@@ -4314,7 +4334,7 @@ impl ModelWeights {
         let last = x.narrow(1, m - 1, 1)?;
         let logits = if want_logits {
             let (o, _) = q.head.mix(&last)?;
-            Some(self.output.forward(&o.to_dtype(dt)?.contiguous()?)?.flatten_all()?)
+            Some(mtp.draft_head.as_ref().unwrap_or(&self.output).forward(&o.to_dtype(dt)?.contiguous()?)?.flatten_all()?)
         } else {
             None
         };
