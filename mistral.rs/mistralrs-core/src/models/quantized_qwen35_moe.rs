@@ -1132,12 +1132,12 @@ impl MoeBlock {
     fn forward_rows(&self, xs: &Tensor) -> Result<Tensor> {
         let (_, n, hidden) = xs.dims3()?;
         let dtype = xs.dtype();
-        let (flat, topk, gates) = self.route_rows(xs)?;
+        let (flat, topk, logits) = self.route_rows(xs)?;
         let routed = self.experts.forward(&flat.reshape((n, 1, hidden))?, &topk.indices)?;
-        self.finish_rows(&flat, &routed, &topk.values, &gates, dtype)
+        self.finish_rows(&flat, &routed, &topk.values, &logits, dtype)
     }
 
-    /// `forward_rows` before the routed experts: `(flat, top-k, shared-expert gates)`.
+    /// `forward_rows` before the routed experts: `(flat, top-k, shared-expert gate logits)`.
     fn route_rows(&self, xs: &Tensor) -> Result<(Tensor, crate::ops::TopKOutput, Tensor)> {
         let (_, n, hidden) = xs.dims3()?;
         let flat = xs.reshape((n, hidden))?.to_dtype(DType::F32)?;
@@ -1147,26 +1147,32 @@ impl MoeBlock {
             Tensor::cat(&(0..n).map(|r| f(&flat.narrow(0, r, 1)?)).collect::<Result<Vec<_>>>()?, 0)
         };
         let topk = self.route_logits(&per_row(&|row| self.router.forward(row))?)?;
-        let gates = candle_nn::ops::sigmoid(&per_row(&|row| row.matmul(&self.shared.gate_inp))?)?;
-        Ok((flat, topk, gates))
+        let logits = per_row(&|row| row.matmul(&self.shared.gate_inp))?;
+        Ok((flat, topk, logits))
     }
 
-    /// `forward_rows` after the routed experts: weighted sum plus the gated shared expert, `(1, n, hidden)`.
-    fn finish_rows(&self, flat: &Tensor, routed: &Tensor, weights: &Tensor, gates: &Tensor, dtype: DType) -> Result<Tensor> {
+    /// `forward_rows` after the routed experts: weighted sum plus the shared expert gated by sigmoid(`logits`),
+    /// `(1, n, hidden)`; one `titan_moe_epilogue_f32` (same ops, same order) for f32 routed outputs on CUDA.
+    fn finish_rows(&self, flat: &Tensor, routed: &Tensor, weights: &Tensor, logits: &Tensor, dtype: DType) -> Result<Tensor> {
         let (n, hidden) = flat.dims2()?;
+        let sh = &self.shared;
+        let shared = || -> Result<Tensor> {
+            let g = lin_rows(&sh.gate, flat)?;
+            let u = lin_rows(&sh.up, flat)?;
+            lin_rows(&sh.down, &crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?)?.to_dtype(DType::F32)
+        };
+        #[cfg(feature = "cuda")]
+        if routed.device().is_cuda() && routed.dtype() == DType::F32 {
+            if let Some(y) = moe_epilogue_fused(routed, weights, Some((&shared()?, logits)), None, &[1, n, hidden])? {
+                return y.to_dtype(dtype);
+            }
+        }
         // fast_sum reduces each output element in one block sized by the reduced length only
         let routed = routed
             .broadcast_mul(&weights.to_dtype(routed.dtype())?.unsqueeze(D::Minus1)?)?
             .sum(D::Minus2)?
             .to_dtype(DType::F32)?;
-        let sh = &self.shared;
-        let g = lin_rows(&sh.gate, flat)?;
-        let u = lin_rows(&sh.up, flat)?;
-        let shared = lin_rows(
-            &sh.down,
-            &crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?,
-        )?;
-        let shared = shared.to_dtype(DType::F32)?.broadcast_mul(gates)?;
+        let shared = shared()?.broadcast_mul(&candle_nn::ops::sigmoid(logits)?)?;
         (routed + shared)?.reshape((1, n, hidden))?.to_dtype(dtype)
     }
 
@@ -4607,7 +4613,7 @@ impl ModelWeights {
         Ok(x)
     }
 
-    /// Verify-path twin of `graph_layer_input`: `carry` = `[x_attn, flat, routed, weights, gates]` or `[x]`.
+    /// Verify-path twin of `graph_layer_input`: `carry` = `[x_attn, flat, routed, weights, gate logits]` or `[x]`.
     #[cfg(feature = "cuda")]
     fn graph_rows_input(&self, i: usize, carry: &[Tensor]) -> Result<Tensor> {
         if i == 0 {
@@ -4773,15 +4779,11 @@ impl ModelWeights {
         };
         let x_attn = (mixer_out + residual)?;
         let h = layer.post_attention_norm.forward(&x_attn)?;
-        let (flat, topk, gates) = moe.route_rows(&h)?;
-        Ok(vec![x_attn, flat, topk.indices, topk.values, gates])
+        let (flat, topk, logits) = moe.route_rows(&h)?;
+        Ok(vec![x_attn, flat, topk.indices, topk.values, logits])
     }
 
-    /// `forward_verify` (batched rows, not `TITAN_MTP_VERIFY=rowwise`) as piecewise CUDA graphs, cut
-    /// like `forward_trunk_graphed`; segments are keyed by the row count. The GDN state snapshots taken
-    /// for rollback are graph outputs: `SpecRollback::keep` consumes them before the next verification.
-    #[cfg(feature = "cuda")]
-    /// `forward_verify` (batched rows, not `TITAN_MTP_VERIFY=rowwise`) as piecewise CUDA graphs, cut
+    /// `forward_verify` (batched rows) as piecewise CUDA graphs, cut
     /// like `forward_trunk_graphed`; segments are keyed by the row count. The GDN state snapshots taken
     /// for rollback are graph outputs: `SpecRollback::keep` consumes them before the next verification.
     #[cfg(feature = "cuda")]
