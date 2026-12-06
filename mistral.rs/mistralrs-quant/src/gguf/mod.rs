@@ -33,7 +33,6 @@ mod titan_spin;
 #[cfg(feature = "cuda")]
 pub mod titan_tiered;
 #[cfg(feature = "cuda")]
-mod titan_upload;
 
 /// Free the boxed-and-leaked workspace slots of a lazily built map. The slots are `&'static` so their guards can
 /// outlive the map lock; call only while no guard is held (model unload).

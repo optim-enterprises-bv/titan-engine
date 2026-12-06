@@ -3,18 +3,11 @@
 //! bit-identical CPU twin, so any split produces the stock output exactly.
 //! `TITAN_TIERED=1` enables it; `TITAN_TIERED_GPU_FRACTION` (default 1) sets the share of experts resident.
 //! Placement: `TITAN_TIERED_PROFILE=<file>` (lines `layer expert count`, from m3/profile.py) seeds each
-//! layer's slots with its hottest experts, else the lowest ids. `TITAN_TIERED_POLICY=lru` then admits
-//! every decode-step miss into the least recently used slot (the CPU twin serves the miss itself, the
-//! upload serves the next use); `static` (default) never moves an expert. `lfu` keeps a decayed routing
-//! count per expert (`TITAN_TIERED_LFU_DECAY` per decode row, default 0.98) and admits a miss only if its
-//! count beats the coldest resident's by `TITAN_TIERED_LFU_MARGIN` (default 4). `TITAN_TIERED_ASYNC=1`
-//! makes `lfu` uploads asynchronous (see `titan_upload`). None of these changes the output.
+//! layer's slots with its hottest experts, else the lowest ids; a placement never moves an expert except when a
+//! prompt borrows slots (`demote_to` / `promote_to`).
 //! `TITAN_TIERED_MMAP=1`: the host side is the GGUF's read-only mmap (page cache backed by the file)
 //! instead of owned copies, so experts that do not fit in RAM are paged in from disk on a miss.
-//! `TITAN_TIERED_LOOKAHEAD=N`: the model predicts the next N layers' experts (their routers on this layer's
-//! residual) and a background thread pages their host bytes in ahead of use. `TITAN_TIERED_FINGERPRINT=M`:
-//! at the first decode step after a prefill, the M coldest slots of each layer take the prefill's hottest
-//! non-resident experts. Placement and prefetch never change the output.
+//! Placement and prefetch never change the output.
 
 use candle_core::{
     cuda::{
@@ -30,7 +23,6 @@ use std::sync::Arc;
 
 use super::titan_cpu::{self, Format};
 use super::titan_pfs;
-use super::titan_upload;
 use crate::utils::slice_ptr;
 
 /// Prefill streaming of the non-resident experts (`titan_pfs`).
@@ -57,79 +49,28 @@ pub const NOT_RESIDENT: u32 = u32::MAX;
 const ROWS_PER_CPU_CHUNK: usize = 32;
 /// Largest k the one-row-per-warp Q4_K / Q5_K expert kernels take (their reference uses warp 0 only).
 const WARP_ROWS_MAX_K: usize = 512;
-/// Not in every libc release; Linux 5.14+.
-const MADV_POPULATE_READ: libc::c_int = 22;
-const MADV_PAGEOUT: libc::c_int = 21;
-const PAGE_BYTES: usize = 4096;
-const HUGE_PAGE_BYTES: usize = 2 << 20;
-/// Miss-pool workers under the doorbell (`TITAN_TIERED_THREADS` overrides).
+/// Miss-pool workers under the doorbell.
 const DOORBELL_WORKERS: usize = 14;
-/// Lookahead jobs queued beyond this are dropped rather than block the decode thread.
-const PREFETCH_QUEUE: usize = 256;
-const MAX_LOOKAHEAD: usize = 4;
-/// Largest batch counted as a decode step (MTP verification rows included) for `lfu` counts and admission.
+/// Largest batch counted as a decode step (MTP verification rows included) in the hit statistics.
 const ADMIT_MAX_ROWS: usize = 8;
 
-/// Rows per CPU work item (`TITAN_TIERED_CHUNK`, default ROWS_PER_CPU_CHUNK).
-fn rows_per_chunk() -> usize {
-    static N: crate::titan_cfg::GenCell<usize> = crate::titan_cfg::GenCell::new();
-    *N.get_or_init(|| crate::titan_cfg::var("TITAN_TIERED_CHUNK").ok().and_then(|v| v.parse().ok()).unwrap_or(ROWS_PER_CPU_CHUNK))
-}
 
-/// `TITAN_MMVQ_MOE`: 1 (default) runs decode (b = 1) and MTP-verify batches (b = 2..8) on the mmvq-moe
-/// kernels: llama.cpp's `mul_mat_vec_q_moe` grid, except b = 1 with a large k (llama.cpp's b1 MUL_MAT_ID
-/// grid); 2 uses the MoE grid at every b; 3 the b1 grid (small_k included) at b = 1; 0 keeps the
-/// one-block-per-(row, task) kernels. The output bits are the same in every mode.
-fn mmvq_moe_mode() -> u32 {
-    static M: crate::titan_cfg::GenCell<u32> = crate::titan_cfg::GenCell::new();
-    *M.get_or_init(|| crate::titan_cfg::var("TITAN_MMVQ_MOE").ok().and_then(|v| v.parse().ok()).unwrap_or(1))
-}
 
-/// The pool that computes CPU misses: spinning workers (see `titan_spin`), or rayon's global pool
-/// with `TITAN_TIERED_SPIN=0`.
+/// The pool that computes CPU misses: spinning workers (see `titan_spin`).
 static MISS_POOL: crate::titan_cfg::GenCell<Option<super::titan_spin::SpinPool>> = crate::titan_cfg::GenCell::new();
 
 fn miss_pool() -> Option<&'static super::titan_spin::SpinPool> {
     MISS_POOL.get_or_init(|| {
-        if !crate::titan_cfg::flag("TITAN_TIERED_SPIN", true) {
-            return None;
-        }
         // the calling thread works too; with the doorbell it is not the decode thread, and the memory-bound pass
         // measured faster on fewer spinning workers (m4/idle: 22 -> 14 workers, MTP=2 decode +5%)
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-        let pinned = super::titan_spin::miss_cpus();
-        let default = match pinned {
-            // the doorbell thread works on the first pinned CPU, a worker on each of the others
-            Some(c) if doorbell::enabled() => c.len() - 1,
-            _ if doorbell::enabled() => DOORBELL_WORKERS.min(threads.saturating_sub(2)),
-            _ => threads.saturating_sub(1),
-        };
-        let workers = env_usize("TITAN_TIERED_THREADS", default);
-        Some(super::titan_spin::SpinPool::new(workers, if doorbell::enabled() { pinned } else { None }))
+        Some(super::titan_spin::SpinPool::new(DOORBELL_WORKERS.min(threads.saturating_sub(2))))
     })
     .as_ref()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Policy {
-    Static,
-    Lru,
-    Lfu,
-}
 
-/// `TITAN_TIERED_LFU_DECAY` / `TITAN_TIERED_LFU_MARGIN`.
-fn lfu_params() -> (f32, f32) {
-    static P: crate::titan_cfg::GenCell<(f32, f32)> = crate::titan_cfg::GenCell::new();
-    *P.get_or_init(|| {
-        let f = |name: &str, default: f32| crate::titan_cfg::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default);
-        (f("TITAN_TIERED_LFU_DECAY", 0.98), f("TITAN_TIERED_LFU_MARGIN", 4.0))
-    })
-}
 
-fn async_uploads() -> bool {
-    static ON: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| env_flag("TITAN_TIERED_ASYNC"))
-}
 
 /// GPU residency: which expert sits in which slot, and when each slot was last used.
 struct Cache {
@@ -139,15 +80,6 @@ struct Cache {
     map: Vec<u32>,
     /// slot -> expert
     owner: Vec<u32>,
-    last_use: Vec<u64>,
-    tick: u64,
-    /// Fingerprint: routing counts of the current request's prefill, and whether decode has started.
-    prefill_hist: Vec<u32>,
-    decoding: bool,
-    /// `lfu`: decayed routing count per expert.
-    lfu: Vec<f32>,
-    /// Async admissions in flight: (slot, expert, copy completion). Their slots have owner NOT_RESIDENT.
-    pending: Vec<(usize, u32, Arc<titan_upload::Done>)>,
     /// Device address of `slots`.
     slots_ptr: u64,
 }
@@ -161,12 +93,6 @@ const PLAN_FREE_ADJUST_MAX: usize = 512 << 20;
 static AUTO_EXTRA_RESERVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 static STATS: [std::sync::atomic::AtomicU64; 7] = [const { std::sync::atomic::AtomicU64::new(0) }; 7];
-/// Lookahead predictor scores per depth: [predicted & routed, predicted, routed] over all experts, then the
-/// same three over non-resident experts only.
-static PRED_STATS: [[std::sync::atomic::AtomicU64; 6]; MAX_LOOKAHEAD] =
-    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 6] }; MAX_LOOKAHEAD];
-/// (layer, depth) -> predicted ids waiting for that layer's decode step.
-static PENDING: std::sync::Mutex<Vec<(usize, usize, Vec<u32>)>> = std::sync::Mutex::new(Vec::new());
 /// Prefetch worker counters: [jobs, ranges, bytes, busy ns, dropped jobs].
 static PF_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
 const HITS: usize = 0;
@@ -211,83 +137,19 @@ fn proc_counters() -> String {
     format!("majflt {maj}, minflt {min}, storage read {} MiB", read >> 20)
 }
 
-fn env_usize(name: &str, default: usize) -> usize {
-    crate::titan_cfg::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
 
-/// `TITAN_TIERED_WILLNEED=0` drops the within-layer MADV_WILLNEED hint on mapped misses.
-fn willneed_on() -> bool {
-    static ON: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| crate::titan_cfg::flag("TITAN_TIERED_WILLNEED", true))
-}
 
-/// `TITAN_TIERED_FINGERPRINT=M`: slots per tensor re-seeded from each request's prefill (0 = off).
-fn fingerprint_slots() -> usize {
-    static M: crate::titan_cfg::GenCell<usize> = crate::titan_cfg::GenCell::new();
-    *M.get_or_init(|| env_usize("TITAN_TIERED_FINGERPRINT", 0))
-}
 
-/// Byte ranges of one mapped file to page in, off the decode thread.
-struct PrefetchJob {
-    map: Arc<Mmap>,
-    ranges: Vec<(usize, usize)>,
-}
 
-/// WILLNEED starts exact-range reads (no read-around amplification); `TITAN_TIERED_LOOKAHEAD_POPULATE=1`
-/// then also maps the pages (MADV_POPULATE_READ) so the CPU twin takes no faults on them.
-fn run_prefetch(job: &PrefetchJob, populate: bool) {
-    use std::sync::atomic::Ordering::Relaxed;
-    let t0 = std::time::Instant::now();
-    let base = job.map.as_ptr() as usize;
-    let advise = |off: usize, len: usize, advice: libc::c_int| {
-        let a = base + off;
-        let a0 = a & !(PAGE_BYTES - 1);
-        unsafe { libc::madvise(a0 as *mut libc::c_void, len + (a - a0), advice) };
-    };
-    for &(off, len) in &job.ranges {
-        advise(off, len, libc::MADV_WILLNEED);
-    }
-    if populate {
-        for &(off, len) in &job.ranges {
-            advise(off, len, MADV_POPULATE_READ);
-        }
-    }
-    PF_STATS[0].fetch_add(1, Relaxed);
-    PF_STATS[1].fetch_add(job.ranges.len() as u64, Relaxed);
-    PF_STATS[2].fetch_add(job.ranges.iter().map(|r| r.1 as u64).sum(), Relaxed);
-    PF_STATS[3].fetch_add(t0.elapsed().as_nanos() as u64, Relaxed);
-}
 
-/// `TITAN_TIERED_LOOKAHEAD_THREADS` (default 2) workers draining a bounded queue.
-static PREFETCH_TX: std::sync::Mutex<Option<std::sync::mpsc::SyncSender<PrefetchJob>>> = std::sync::Mutex::new(None);
 
-fn prefetcher() -> std::sync::mpsc::SyncSender<PrefetchJob> {
-    let mut g = PREFETCH_TX.lock().unwrap();
-    g.get_or_insert_with(|| {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<PrefetchJob>(PREFETCH_QUEUE);
-        let rx = Arc::new(std::sync::Mutex::new(rx));
-        let populate = env_flag("TITAN_TIERED_LOOKAHEAD_POPULATE");
-        for i in 0..env_usize("TITAN_TIERED_LOOKAHEAD_THREADS", 2).max(1) {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new().name(format!("titan-prefetch-{i}")).spawn(move || loop {
-                let job = match rx.lock().unwrap().recv() {
-                    Ok(j) => j,
-                    Err(_) => return,
-                };
-                run_prefetch(&job, populate);
-            });
-        }
-        tx
-    })
-    .clone()
-}
 
 /// CUDA OOM recovery: a fresh doorbell for the next forward.
 pub(crate) fn reset_doorbell() {
     doorbell::release();
 }
 
-/// Model unload: stop the miss pool's workers and the lookahead prefetch workers, forget the auto plan and
+/// Model unload: stop the miss pool's workers and the prefetch workers, forget the auto plan and
 /// zero the counters. The next model's settings start them again.
 pub(crate) fn release_statics() {
     use std::sync::atomic::Ordering::Relaxed;
@@ -295,46 +157,12 @@ pub(crate) fn release_statics() {
     if let Some(Some(pool)) = MISS_POOL.get() {
         pool.shutdown();
     }
-    PREFETCH_TX.lock().unwrap().take();
     AUTO_EXTRA_RESERVE.store(0, Relaxed);
-    PENDING.lock().unwrap().clear();
-    for a in STATS.iter().chain(PF_STATS.iter()).chain(TIMING.iter()).chain(PRED_STATS.iter().flatten()) {
+    for a in STATS.iter().chain(PF_STATS.iter()).chain(TIMING.iter()) {
         a.store(0, Relaxed);
     }
 }
 
-fn pred_report() -> String {
-    use std::sync::atomic::Ordering::Relaxed;
-    let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
-    let mut parts = Vec::new();
-    for (d, s) in PRED_STATS.iter().enumerate() {
-        let v: Vec<u64> = s.iter().map(|x| x.load(Relaxed)).collect();
-        if v[1] > 0 {
-            parts.push(format!(
-                "L+{}: precision {:.1}% recall {:.1}% (non-resident: precision {:.1}% recall {:.1}%, {} routed)",
-                d + 1,
-                pct(v[0], v[1]),
-                pct(v[0], v[2]),
-                pct(v[3], v[4]),
-                pct(v[3], v[5]),
-                v[5]
-            ));
-        }
-    }
-    if parts.is_empty() {
-        return String::new();
-    }
-    let pf: Vec<u64> = PF_STATS.iter().map(|x| x.load(Relaxed)).collect();
-    format!(
-        "; lookahead {}; prefetch {} jobs, {} ranges, {} MiB, worker busy {:.0} ms, {} dropped",
-        parts.join(", "),
-        pf[0],
-        pf[1],
-        pf[2] >> 20,
-        pf[3] as f64 / 1e6,
-        pf[4]
-    )
-}
 /// [decode hits, decode misses, verify-row hits, verify-row misses, expert uploads], for the monitor page.
 pub(crate) fn monitor_hits() -> [u64; 5] {
     [HITS, MISSES, VHITS, VMISSES, UPLOADS].map(|i| STATS[i].load(std::sync::atomic::Ordering::Relaxed))
@@ -381,7 +209,6 @@ pub struct TieredExperts {
     /// Prefill streaming of the non-resident experts (`titan_pfs`); first, so it drops before `host`.
     pfs: std::sync::RwLock<Option<Arc<titan_pfs::Source>>>,
     cache: std::sync::Mutex<Cache>,
-    policy: Policy,
     host: HostStore,
     /// expert -> index of its copy in `host`, or NOT_RESIDENT when it has none
     host_index: Vec<u32>,
@@ -393,10 +220,8 @@ pub struct TieredExperts {
     layer: usize,
     proj: &'static str,
     dev: CudaDevice,
-    /// Placement order (hottest first): the first `num_resident - flex` are always resident, the next
-    /// `flex` slots are re-seeded per request (fingerprint).
+    /// Placement order (hottest first): the first `num_resident` are resident.
     order: Vec<usize>,
-    flex: usize,
     /// `onepass_ok` of this layer when this is its gate projection, decided at the first forward.
     fast_ok: std::sync::OnceLock<bool>,
     /// Host copies of experts demoted from the GPU after load (`demote_to`), for those `host` has no copy of:
@@ -468,19 +293,6 @@ impl TieredExperts {
         )
     }
 
-    fn policy() -> Policy {
-        match crate::titan_cfg::var("TITAN_TIERED_POLICY").as_deref() {
-            Ok("lru") => Policy::Lru,
-            Ok("lfu") => Policy::Lfu,
-            Ok("static") | Err(_) => Policy::Static,
-            Ok(other) => {
-                crate::titan_cfg::note_once(&format!("tiered-policy={other}"), || {
-                    format!("titan setting TITAN_TIERED_POLICY={other:?} is not understood (static|lru|lfu); using static")
-                });
-                Policy::Static
-            }
-        }
-    }
 
     /// Experts of `layer` ordered hottest first, from `TITAN_TIERED_PROFILE` (`layer expert count` lines).
     fn profile_order(layer: usize, num_experts: usize) -> Option<Vec<usize>> {
@@ -674,65 +486,16 @@ impl TieredExperts {
         let gpu_mib = slotted.len() >> 20;
         drop(slotted);
         let slot_map = dev.clone_htod(&map)?;
-        let policy = Self::policy();
-        let flex = fingerprint_slots().min(num_resident);
-        if policy != Policy::Static || flex > 0 {
-            let off: Vec<&str> = [
-                (titan_pfs::enabled(), "PFS"),
-                (doorbell::enabled(), "the doorbell"),
-                (onepass::mode() != 0, "one-pass"),
-            ]
-            .into_iter()
-            .filter_map(|(on, name)| on.then_some(name))
-            .collect();
-            if !off.is_empty() {
-                crate::titan_cfg::note_once("tiered-dynamic-disables", || {
-                    format!(
-                        "titan tiered: {} placement turns off {} (they need static residents and no fingerprint slots)",
-                        if flex > 0 { "TITAN_TIERED_FINGERPRINT" } else { "TITAN_TIERED_POLICY lru/lfu" },
-                        off.join(", ")
-                    )
-                });
-            }
-        }
         let (host, host_index, host_mib, host_kind) = match mapped {
             Some((mm, offset)) => {
-                // TITAN_TIERED_POPULATE=f: page in (and map) the hottest f of the non-resident experts now.
-                let share = crate::titan_cfg::var("TITAN_TIERED_POPULATE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
-                if share > 0.0 {
-                    let take = ((num_experts - num_resident) as f64 * share.clamp(0.0, 1.0)).round() as usize;
-                    let ranges = order[num_resident..].iter().take(take).map(|&e| (offset + e * expert_bytes, expert_bytes)).collect();
-                    run_prefetch(&PrefetchJob { map: mm.clone(), ranges }, true);
-                }
-                // TITAN_TIERED_PAGEOUT=1: the GPU-resident experts' bytes were read once for the upload; drop
-                // them from the page cache so they do not crowd out host experts (the cgroup charges both).
-                if env_flag("TITAN_TIERED_PAGEOUT") {
-                    let base = mm.as_ptr() as usize;
-                    for &e in &owner {
-                        let a = base + offset + e as usize * expert_bytes;
-                        let a0 = a & !(PAGE_BYTES - 1);
-                        unsafe { libc::madvise(a0 as *mut libc::c_void, expert_bytes + (a - a0), MADV_PAGEOUT) };
-                    }
-                }
                 let mapped_mib = ((num_experts - num_resident) * expert_bytes) >> 20;
                 (HostStore::Mapped { map: mm, offset }, (0..num_experts as u32).collect(), mapped_mib, "mmap")
             }
             None => {
                 // A static placement never needs a resident expert on the host again.
                 let mut host_index = vec![NOT_RESIDENT; num_experts];
-                let flex_set = &order[num_resident - flex..num_resident];
-                let keep: Vec<usize> = (0..num_experts)
-                    .filter(|&e| policy != Policy::Static || map[e] == NOT_RESIDENT || flex_set.contains(&e))
-                    .collect();
+                let keep: Vec<usize> = (0..num_experts).filter(|&e| map[e] == NOT_RESIDENT).collect();
                 let mut host = Vec::with_capacity(keep.len() * expert_bytes);
-                if env_flag("TITAN_TIERED_HUGEPAGE") {
-                    // before first touch: THP is madvise-only on titan; a cold CPU miss then walks 2 MiB pages
-                    let (a, len) = (host.as_ptr() as usize, host.capacity());
-                    let a0 = a.next_multiple_of(HUGE_PAGE_BYTES);
-                    if a + len > a0 {
-                        unsafe { libc::madvise(a0 as *mut libc::c_void, a + len - a0, libc::MADV_HUGEPAGE) };
-                    }
-                }
                 for (i, &e) in keep.iter().enumerate() {
                     host_index[e] = i as u32;
                     host.extend_from_slice(&data[e * expert_bytes..(e + 1) * expert_bytes]);
@@ -742,15 +505,9 @@ impl TieredExperts {
             }
         };
         tracing::info!(
-            "titan tiered experts: {num_experts} x [{n}, {k}] {dtype:?}, {num_resident} on GPU ({gpu_mib} MiB), {host_mib} MiB on host ({host_kind}), {} placement{}, {} policy",
+            "titan tiered experts: {num_experts} x [{n}, {k}] {dtype:?}, {num_resident} on GPU ({gpu_mib} MiB), {host_mib} MiB on host ({host_kind}), {} placement{}",
             if profiled.is_some() { "profiled" } else { "lowest-id" },
-            if probe { ", permuted slots (probe)" } else { "" },
-            match policy {
-                Policy::Lru => "lru",
-                Policy::Lfu if async_uploads() => "lfu (async uploads)",
-                Policy::Lfu => "lfu",
-                Policy::Static => "static",
-            }
+            if probe { ", permuted slots (probe)" } else { "" }
         );
         let host_bytes = match &host {
             HostStore::Owned(v) => v.len(),
@@ -763,18 +520,11 @@ impl TieredExperts {
             slot_map,
             map,
             owner,
-            last_use: vec![0; num_resident],
-            tick: 0,
-            prefill_hist: vec![0; num_experts],
-            decoding: true,
-            lfu: vec![0.0; num_experts],
-            pending: Vec::new(),
             slots_ptr,
         };
         let mut me = Self {
             pfs: std::sync::RwLock::new(None),
             cache: std::sync::Mutex::new(cache),
-            policy,
             host,
             host_index,
             expert_bytes,
@@ -786,21 +536,20 @@ impl TieredExperts {
             proj,
             dev: dev.clone(),
             order,
-            flex,
             fast_ok: std::sync::OnceLock::new(),
             demoted: (0..num_experts).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
             demoted_store: std::sync::Mutex::new(Vec::new()),
             pin: None,
             planned: num_resident,
         };
-        if titan_pfs::enabled() && policy == Policy::Static && me.flex == 0 {
+        {
             if let HostStore::Owned(v) = &me.host {
                 me.pin = titan_pfs::pin_host(dev, v)?;
             }
         }
-        if titan_pfs::enabled() && policy == Policy::Static && me.flex == 0 {
+        {
             let cold = &me.order[num_resident..];
-            let staged = &cold[..(cold.len() as f64 * titan_pfs::share()).ceil() as usize];
+            let staged = cold;
             let owned = matches!(me.host, HostStore::Owned(_));
             let src = titan_pfs::register(dev, layer, proj, num_experts, staged, |e| (me.host_expert(e), me.host_index[e] != NOT_RESIDENT), me.pin.is_some(), owned)?;
             *me.pfs.get_mut().unwrap() = src;
@@ -829,9 +578,6 @@ impl TieredExperts {
         let HostStore::Mapped { map, offset } = &self.host else {
             return;
         };
-        if !willneed_on() {
-            return;
-        }
         let cache = self.cache.lock().unwrap();
         if cache.owner.len() == self.num_experts {
             return;
@@ -845,121 +591,8 @@ impl TieredExperts {
         }
     }
 
-    /// P1: `ids` are the predicted routing of this (gate, up, down) layer, made `depth` layers ahead. Queue
-    /// their non-resident host bytes for the prefetch workers and keep the prediction for scoring.
-    pub fn lookahead(projs: &[&TieredExperts], depth: usize, ids: &[u32]) {
-        let Some(first) = projs.first() else {
-            return;
-        };
-        if (1..=MAX_LOOKAHEAD).contains(&depth) {
-            let mut p = PENDING.lock().unwrap();
-            p.retain(|(l, d, _)| !(*l == first.layer && *d == depth));
-            p.push((first.layer, depth, ids.to_vec()));
-        }
-        let t0 = std::time::Instant::now();
-        let mut uniq: Vec<u32> = ids.to_vec();
-        uniq.sort_unstable();
-        uniq.dedup();
-        let resident: Vec<bool> = {
-            let cache = first.cache.lock().unwrap();
-            uniq.iter().map(|&e| cache.map[e as usize] != NOT_RESIDENT).collect()
-        };
-        let mut map_ranges: Option<(Arc<Mmap>, Vec<(usize, usize)>)> = None;
-        for p in projs {
-            let HostStore::Mapped { map, offset } = &p.host else {
-                continue;
-            };
-            let entry = map_ranges.get_or_insert_with(|| (map.clone(), Vec::new()));
-            for (&e, &r) in uniq.iter().zip(&resident) {
-                if !r {
-                    entry.1.push((offset + e as usize * p.expert_bytes, p.expert_bytes));
-                }
-            }
-        }
-        if let Some((map, ranges)) = map_ranges {
-            if !ranges.is_empty() && prefetcher().try_send(PrefetchJob { map, ranges }).is_err() {
-                PF_STATS[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        add_time(11, t0);
-    }
 
-    /// Score the predictions made for this layer against its actual decode routing.
-    fn score_predictions(&self, map: &[u32], ids: &[u32]) {
-        use std::sync::atomic::Ordering::Relaxed;
-        let preds: Vec<(usize, Vec<u32>)> = {
-            let mut p = PENDING.lock().unwrap();
-            if p.is_empty() {
-                return;
-            }
-            let (mine, rest): (Vec<_>, Vec<_>) = p.drain(..).partition(|(l, _, _)| *l == self.layer);
-            *p = rest;
-            mine.into_iter().map(|(_, d, v)| (d, v)).collect()
-        };
-        let mut actual: Vec<u32> = ids.to_vec();
-        actual.sort_unstable();
-        actual.dedup();
-        let nr = |e: u32| map[e as usize] == NOT_RESIDENT;
-        for (d, mut pred) in preds {
-            pred.sort_unstable();
-            pred.dedup();
-            let s = &PRED_STATS[d - 1];
-            let tp: Vec<u32> = pred.iter().copied().filter(|e| actual.binary_search(e).is_ok()).collect();
-            s[0].fetch_add(tp.len() as u64, Relaxed);
-            s[1].fetch_add(pred.len() as u64, Relaxed);
-            s[2].fetch_add(actual.len() as u64, Relaxed);
-            s[3].fetch_add(tp.iter().filter(|&&e| nr(e)).count() as u64, Relaxed);
-            s[4].fetch_add(pred.iter().filter(|&&e| nr(e)).count() as u64, Relaxed);
-            s[5].fetch_add(actual.iter().filter(|&&e| nr(e)).count() as u64, Relaxed);
-        }
-    }
 
-    /// Fingerprint: re-seed the flex slots with the request's hottest prefill experts (ties and empty
-    /// counts fall back to the placement order), keeping flex experts that stay wanted where they are.
-    fn reseed(&self, cache: &mut Cache) -> Result<()> {
-        let n_res = cache.owner.len();
-        let core = n_res - self.flex;
-        let hist = &cache.prefill_hist;
-        let rank: Vec<usize> = {
-            let mut r = vec![0; self.num_experts];
-            for (i, &e) in self.order.iter().enumerate() {
-                r[e] = i;
-            }
-            r
-        };
-        let mut cand: Vec<usize> = self.order[core..].to_vec();
-        cand.sort_by(|&a, &b| hist[b].cmp(&hist[a]).then(rank[a].cmp(&rank[b])));
-        let want: Vec<u32> = cand.iter().take(self.flex).map(|&e| e as u32).collect();
-        let flex_slots: Vec<usize> = (0..n_res).filter(|&s| rank[cache.owner[s] as usize] >= core).collect();
-        let mut free: Vec<usize> = flex_slots.iter().copied().filter(|&s| !want.contains(&cache.owner[s])).collect();
-        let eb = self.expert_bytes;
-        let mut uploads = 0u64;
-        for &e in &want {
-            if cache.map[e as usize] != NOT_RESIDENT {
-                continue;
-            }
-            let Some(slot) = free.pop() else {
-                break;
-            };
-            let old = cache.owner[slot];
-            cache.map[old as usize] = NOT_RESIDENT;
-            let src = self.host_expert(e as usize);
-            let mut dst = cache.slots.slice_mut(slot * eb..(slot + 1) * eb);
-            self.dev.memcpy_htod(src, &mut dst)?;
-            crate::titan_monitor::tiered_upload_bytes(eb);
-            cache.owner[slot] = e;
-            cache.map[e as usize] = slot as u32;
-            uploads += 1;
-        }
-        if uploads > 0 {
-            let Cache { slot_map, map, .. } = cache;
-            self.dev.memcpy_htod(map.as_slice(), slot_map)?;
-            if self.proj == "gate" {
-                STATS[UPLOADS].fetch_add(uploads, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        Ok(())
-    }
 
     pub fn device(&self) -> &CudaDevice {
         &self.dev
@@ -1182,7 +815,7 @@ impl TieredExperts {
             let cache = self.cache.lock().unwrap();
             self.order.iter().copied().filter(|&e| cache.map[e] == NOT_RESIDENT).collect()
         };
-        let staged = &cold[..(cold.len() as f64 * titan_pfs::share()).ceil() as usize];
+        let staged = &cold[..];
         let owned = matches!(self.host, HostStore::Owned(_));
         let src = titan_pfs::register(&self.dev, self.layer, self.proj, self.num_experts, staged, |e| (self.host_expert(e), self.host_index[e] != NOT_RESIDENT), self.pin.is_some(), owned)?;
         *self.pfs.write().unwrap() = src;
@@ -1199,9 +832,6 @@ impl TieredExperts {
     /// (no work in flight; the slots keep their address). Returns the device bytes added.
     pub fn promote_to(&self, n: usize) -> Result<usize> {
         let n = n.min(self.planned);
-        if !self.can_demote() {
-            return Ok(0);
-        }
         let stream = self.dev.cuda_stream();
         let mut cache = self.cache.lock().unwrap();
         let old_n = cache.owner.len();
@@ -1230,7 +860,6 @@ impl TieredExperts {
         stream.synchronize().w()?;
         cache.map = map;
         cache.owner = owner;
-        cache.last_use = vec![0; n];
         drop(cache);
         self.restage()?;
         Ok((n - old_n) * eb)
@@ -1246,10 +875,6 @@ impl TieredExperts {
         self.expert_bytes
     }
 
-    /// Whether `demote_to` can change this projection's residency (a static placement without fingerprint slots).
-    pub fn can_demote(&self) -> bool {
-        self.policy == Policy::Static && self.flex == 0
-    }
 
     /// Keep only the hottest `n` resident experts (placement order) and free the rest of the slot buffer: the demoted
     /// experts' bytes go to the host first (a mapped store already has them), so the CPU computes them from then on.
@@ -1257,9 +882,6 @@ impl TieredExperts {
     /// have work in flight on these experts. Returns the device bytes freed.
     /// All three projections of a layer must keep the same `n` (the one-pass paths need equal maps).
     pub fn demote_to(&self, n: usize) -> Result<usize> {
-        if !self.can_demote() {
-            return Ok(0);
-        }
         let stream = self.dev.cuda_stream();
         let mut cache = self.cache.lock().unwrap();
         let old_n = cache.owner.len();
@@ -1313,7 +935,6 @@ impl TieredExperts {
         let freed = before - cache.slots.mapped();
         cache.map = map;
         cache.owner = owner;
-        cache.last_use = vec![0; n];
         drop(cache);
         self.restage()?;
         Ok(freed)
@@ -1322,18 +943,16 @@ impl TieredExperts {
     /// Whether a batch-1 forward of these projections runs entirely on the GPU stream with the doorbell (no host sync),
     /// so it can be captured into a CUDA graph (`titan_doorbell::record_begin`). `TITAN_GRAPH_MOE=0` turns it off.
     pub fn doorbell_capturable(gate: &TieredExperts, up: &TieredExperts, down: &TieredExperts) -> bool {
-        crate::titan_cfg::flag("TITAN_GRAPH_MOE", true)
-            && doorbell::enabled()
-            && trace_path().is_none()
+        trace_path().is_none()
             && !gate.all_resident()
             && *gate.fast_ok.get_or_init(|| Self::onepass_ok(gate, up, down))
             && gate.n % 4 == 0
             && down.n % 4 == 0
     }
 
-    /// The routed experts of one SiLU-gated MoE layer through the new miss paths: the doorbell (`TITAN_DOORBELL=1`)
-    /// and/or one CPU pass per miss (`TITAN_CPU_ONEPASS`). `None` when neither is on or the layer does not qualify
-    /// (no misses possible, a non-static placement, a routing trace): the caller runs `forward_gate_up` + `forward_q`.
+    /// The routed experts of one SiLU-gated MoE layer through the doorbell, else one synchronous CPU pass per miss.
+    /// `None` when the layer does not qualify (no misses possible, a routing trace): the caller runs
+    /// `forward_gate_up` + `forward_q`.
     #[allow(clippy::type_complexity)]
     pub fn forward_fast(
         gate: &TieredExperts,
@@ -1341,27 +960,18 @@ impl TieredExperts {
         down: &TieredExperts,
         xs: &Tensor,
         indices: &Tensor,
-        preds: &[([&TieredExperts; 3], usize, Tensor)],
         act: &dyn Fn(&Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Option<Tensor>> {
-        if !doorbell::enabled() && onepass::mode() == 0 {
-            return Ok(None);
-        }
         if trace_path().is_some() || gate.all_resident() || !*gate.fast_ok.get_or_init(|| Self::onepass_ok(gate, up, down)) {
             return Ok(None);
         }
-        if doorbell::enabled() {
-            if let Some(y) = Self::forward_doorbell(gate, up, down, xs, indices, preds, act)? {
-                return Ok(Some(y));
-            }
-            if onepass::mode() == 0 {
-                return Ok(None);
-            }
+        if let Some(y) = Self::forward_doorbell(gate, up, down, xs, indices, act)? {
+            return Ok(Some(y));
         }
-        Self::forward_onepass_sync(gate, up, down, xs, indices, preds, act).map(Some)
+        Self::forward_onepass_sync(gate, up, down, xs, indices, act).map(Some)
     }
 
-    /// GPU part of a projection. With `defer` (static placement only), CPU misses are returned as task
+    /// GPU part of a projection. With `defer`, CPU misses are returned as task
     /// indices instead of computed, so the caller can batch them with another projection's.
     fn forward_q_parts(
         &self,
@@ -1384,29 +994,7 @@ impl TieredExperts {
         if self.pfs_on() {
             titan_pfs::idle(&self.dev, batch)?;
         }
-        let mut cache = self.cache.lock().unwrap();
-        self.land(&mut cache)?;
-        if self.flex > 0 && self.policy == Policy::Static {
-            if let Some(h) = ids_host {
-                if batch > 1 {
-                    if cache.decoding {
-                        cache.decoding = false;
-                        cache.prefill_hist.iter_mut().for_each(|c| *c = 0);
-                    }
-                    for &e in h {
-                        cache.prefill_hist[e as usize] += 1;
-                    }
-                } else if !cache.decoding {
-                    cache.decoding = true;
-                    self.reseed(&mut cache)?;
-                }
-            }
-        }
-        if batch == 1 && self.proj == "gate" {
-            if let Some(h) = ids_host {
-                self.score_predictions(&cache.map, h);
-            }
-        }
+        let cache = self.cache.lock().unwrap();
         let q8_row_bytes = q.q8_row_bytes;
         let xq = &q.xq;
         let tasks = batch * topk;
@@ -1431,16 +1019,13 @@ impl TieredExperts {
         }
         let mut out = out;
         let mut deferred = Vec::new();
-        // TITAN_TIERED_DEBUG_SKIP_MISSES=1: timing experiment only, output is WRONG (misses stay zero).
-        static SKIP: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
-        let skip = *SKIP.get_or_init(|| env_flag("TITAN_TIERED_DEBUG_SKIP_MISSES"));
-        if !all_resident && !skip {
-            if defer && self.policy != Policy::Lru {
+        if !all_resident {
+            if defer {
                 deferred = (0..tasks).filter(|&t| cache.map[ids_host[t] as usize] == NOT_RESIDENT).collect();
             } else {
                 self.cpu_misses(&mut out, &cache.map, &ids_host, xq, q.host.as_deref(), input_dim1, topk, q8_row_bytes)?;
             }
-            self.touch_and_admit(&mut cache, &ids_host, batch)?;
+            self.count_hits(&cache, &ids_host, batch);
         }
         Ok((out, deferred, batch, topk))
     }
@@ -1462,16 +1047,13 @@ impl TieredExperts {
         let (kx, kp) = (k as u32, k_padded as u32);
 
         let (n, topk_u, dim1) = (self.n as u32, topk as u32, input_dim1 as u32);
-        let moe = mmvq_moe_mode();
-        if moe != 0 && batch <= MMVQ_MOE_MAX_BATCH && self.has_mmvq_moe() {
+        if batch <= MMVQ_MOE_MAX_BATCH && self.has_mmvq_moe() {
             // llama.cpp-shaped kernels (oxide-kernels/mmvq-moe), each column reduced exactly as the
             // kernel below reduces it: same output bits, so the CPU twin is unchanged.
             // b = 1: llama.cpp's b1 grid where k is large (gate/up); for small k (the down projections)
             // its small_k variant measured slower than the MoE grid (m4/mmvqmoe), so those take the MoE grid.
-            let (name, grid, block) = if batch == 1 && (moe == 3 || (moe == 1 && !self.b1_small_k())) {
-                let rpb = if self.b1_small_k() { 4 } else { 1 };
-                let sk = if rpb == 4 { "_sk" } else { "" };
-                (format!("{}_moe_b1{sk}", self.moe_prefix()), (self.n.div_ceil(rpb) as u32, tasks as u32, 1), (32, 4, 1))
+            let (name, grid, block) = if batch == 1 && !self.b1_small_k() {
+                (format!("{}_moe_b1", self.moe_prefix()), (self.n as u32, tasks as u32, 1), (32, 4, 1))
             } else {
                 (format!("{}_moe_mmvq", self.moe_prefix()), (self.n.div_ceil(2) as u32, topk_u, 1), (32, batch as u32, 1))
             };
@@ -1523,9 +1105,7 @@ impl TieredExperts {
             let first = groups.len();
             for &t in tasks.iter() {
                 let e = ids_host[t];
-                static NOGROUP: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
-                let nogroup = *NOGROUP.get_or_init(|| env_flag("TITAN_TIERED_NOGROUP"));
-                match groups[first..].iter_mut().find(|(gp, g)| !nogroup && *gp == p && ids_host[g[0]] == e) {
+                match groups[first..].iter_mut().find(|(gp, g)| *gp == p && ids_host[g[0]] == e) {
                     Some((_, g)) => g.push(t),
                     None => groups.push((p, vec![t])),
                 }
@@ -1540,7 +1120,7 @@ impl TieredExperts {
         let work: Vec<(usize, usize)> = groups
             .iter()
             .enumerate()
-            .flat_map(|(g, (p, _))| (0..projs[*p].n).step_by(rows_per_chunk()).map(move |r0| (g, r0)))
+            .flat_map(|(g, (p, _))| (0..projs[*p].n).step_by(ROWS_PER_CPU_CHUNK).map(move |r0| (g, r0)))
             .collect();
         let flt0 = if timing_on() { Some(faults()) } else { None };
         let t_mon = std::time::Instant::now();
@@ -1581,7 +1161,7 @@ impl TieredExperts {
         let xq_row = &xq_host[in_row * q8_row_bytes..(in_row + 1) * q8_row_bytes];
         let expert = self.host_expert(e);
         let row_of = |r: usize| &expert[r * row_bytes..][..row_bytes];
-        let end = (r0 + rows_per_chunk()).min(n);
+        let end = (r0 + ROWS_PER_CPU_CHUNK).min(n);
         if simd && matches!(fmt, Format::Q4K | Format::Q5K | Format::Q6K | Format::IQ4NL | Format::MXFP4 | Format::NVFP4 | Format::IQ3XXS | Format::IQ4XS | Format::Q2K | Format::IQ2XS | Format::IQ2XXS | Format::IQ3S) {
             let rows: Vec<&[u8]> = (r0..end).map(row_of).collect();
             let mut vals = vec![0f32; end - r0];
@@ -1634,14 +1214,10 @@ impl TieredExperts {
         Ok(())
     }
 
-    /// Record slot use; under `lru`, upload this decode step's missed experts over the least recently
-    /// used slots; under `lfu`, see `admit_lfu`. Stream order puts each upload after the kernels that read
-    /// the old contents.
-    fn touch_and_admit(&self, cache: &mut Cache, ids: &[u32], batch: usize) -> Result<()> {
+    /// Decode and verify-row hit statistics (gate projections).
+    pub(super) fn count_hits(&self, cache: &Cache, ids: &[u32], batch: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let decode = batch == 1;
-        cache.tick += 1;
-        let tick = cache.tick;
         let mut missed: Vec<u32> = Vec::new();
         for &e in ids {
             let slot = cache.map[e as usize];
@@ -1649,8 +1225,6 @@ impl TieredExperts {
                 if !missed.contains(&e) {
                     missed.push(e);
                 }
-            } else {
-                cache.last_use[slot as usize] = tick;
             }
         }
         if self.proj == "gate" && batch <= ADMIT_MAX_ROWS {
@@ -1667,145 +1241,13 @@ impl TieredExperts {
                     STATS[LANDED].load(Relaxed),
                     100.0 * vh as f64 / (vh + vm).max(1) as f64,
                     proc_counters(),
-                    pred_report()
+                    String::new()
                 );
             }
         }
-        if self.policy == Policy::Lfu && batch <= ADMIT_MAX_ROWS {
-            return self.admit_lfu(cache, ids, &missed, batch);
-        }
-        if self.policy != Policy::Lru || !decode || cache.owner.is_empty() {
-            return Ok(());
-        }
-        let eb = self.expert_bytes;
-        for e in missed {
-            // victim: least recently used slot not touched by this step
-            let Some(slot) = (0..cache.last_use.len()).filter(|&s| cache.last_use[s] != tick).min_by_key(|&s| cache.last_use[s]) else {
-                break;
-            };
-            let old = cache.owner[slot];
-            if old != NOT_RESIDENT {
-                cache.map[old as usize] = NOT_RESIDENT;
-            }
-            let src = self.host_expert(e as usize);
-            let mut dst = cache.slots.slice_mut(slot * eb..(slot + 1) * eb);
-            self.dev.memcpy_htod(src, &mut dst)?;
-            crate::titan_monitor::tiered_upload_bytes(eb);
-            cache.owner[slot] = e;
-            cache.map[e as usize] = slot as u32;
-            cache.last_use[slot] = tick;
-            if self.proj == "gate" {
-                STATS[UPLOADS].fetch_add(1, Relaxed);
-            }
-        }
-        let Cache { slot_map, map, .. } = cache;
-        self.dev.memcpy_htod(map.as_slice(), slot_map)?;
-        Ok(())
     }
 
-    /// LFU with margin: decay every count by `decay^rows`, count this step's routing, then give each missed
-    /// expert the slot of the coldest resident not used this step if its count beats that one's by the
-    /// margin. Sync uploads land before the next kernel; async ones are pending until `land`.
-    fn admit_lfu(&self, cache: &mut Cache, ids: &[u32], missed: &[u32], rows: usize) -> Result<()> {
-        let (decay, margin) = lfu_params();
-        let f = decay.powi(rows as i32);
-        cache.lfu.iter_mut().for_each(|c| *c *= f);
-        for &e in ids {
-            cache.lfu[e as usize] += 1.0;
-        }
-        if cache.owner.is_empty() || missed.is_empty() {
-            return Ok(());
-        }
-        let tick = cache.tick;
-        let eb = self.expert_bytes;
-        let up = if async_uploads() { Some(titan_upload::uploader(&self.dev.cuda_stream())) } else { None };
-        let mut room = up.map_or(usize::MAX, |u| u.room());
-        let mut admitted: Vec<(usize, u32)> = Vec::new();
-        for &e in missed {
-            if room == 0 {
-                break;
-            }
-            if cache.pending.iter().any(|p| p.1 == e) {
-                continue;
-            }
-            let Cache { owner, last_use, lfu, .. } = &*cache;
-            let Some(slot) = (0..owner.len())
-                .filter(|&s| owner[s] != NOT_RESIDENT && last_use[s] != tick)
-                .min_by(|&a, &b| lfu[owner[a] as usize].total_cmp(&lfu[owner[b] as usize]).then(a.cmp(&b)))
-            else {
-                break;
-            };
-            if lfu[e as usize] <= lfu[owner[slot] as usize] + margin {
-                continue;
-            }
-            let old = cache.owner[slot];
-            cache.map[old as usize] = NOT_RESIDENT;
-            cache.last_use[slot] = tick;
-            if up.is_some() {
-                cache.owner[slot] = NOT_RESIDENT;
-            } else {
-                let src = self.host_expert(e as usize);
-                let mut dst = cache.slots.slice_mut(slot * eb..(slot + 1) * eb);
-                self.dev.memcpy_htod(src, &mut dst)?;
-                cache.owner[slot] = e;
-                cache.map[e as usize] = slot as u32;
-            }
-            crate::titan_monitor::tiered_upload_bytes(eb);
-            admitted.push((slot, e));
-            room -= 1;
-        }
-        if admitted.is_empty() {
-            return Ok(());
-        }
-        if self.proj == "gate" {
-            STATS[UPLOADS].fetch_add(admitted.len() as u64, std::sync::atomic::Ordering::Relaxed);
-        }
-        {
-            let Cache { slot_map, map, .. } = &mut *cache;
-            self.dev.memcpy_htod(map.as_slice(), slot_map)?;
-        }
-        if let Some(up) = up {
-            // The copy may overwrite a victim's slot only after every kernel queued so far (the ones that
-            // could still read it) and the slot-map update that stops later ones reading it.
-            let after = Arc::new(self.dev.cuda_stream().record_event(None).w()?);
-            for (slot, e) in admitted {
-                let dst = cache.slots_ptr + (slot * eb) as u64;
-                let done = up.submit(self.host_expert(e as usize), dst, after.clone());
-                cache.pending.push((slot, e, done));
-            }
-        }
-        Ok(())
-    }
 
-    /// Map async uploads whose copies have completed into their slots; the decode stream also waits on
-    /// each copy's event before the slot-map update that exposes the slot.
-    fn land(&self, cache: &mut Cache) -> Result<()> {
-        if cache.pending.is_empty() {
-            return Ok(());
-        }
-        let stream = self.dev.cuda_stream();
-        let mut landed = 0u64;
-        let mut i = 0;
-        while i < cache.pending.len() {
-            let Some(ev) = cache.pending[i].2.landed() else {
-                i += 1;
-                continue;
-            };
-            stream.wait(ev).w()?;
-            let (slot, e, _) = cache.pending.swap_remove(i);
-            cache.owner[slot] = e;
-            cache.map[e as usize] = slot as u32;
-            landed += 1;
-        }
-        if landed > 0 {
-            let Cache { slot_map, map, .. } = cache;
-            self.dev.memcpy_htod(map.as_slice(), slot_map)?;
-            if self.proj == "gate" {
-                STATS[LANDED].fetch_add(landed, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        Ok(())
-    }
 
     /// Tasks routed to non-resident experts: compute on the CPU and overwrite the GPU's zeros,
     /// one task row at a time (stream-ordered after the gemv that left them zero).

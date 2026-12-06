@@ -20,8 +20,8 @@ use std::collections::VecDeque;
 use std::sync::atomic::{fence, AtomicBool, Ordering};
 use std::sync::{Condvar, Mutex};
 
-use super::onepass::{self, Misses, Out};
-use super::{titan_pfs, TieredExperts, MAX_LOOKAHEAD, NOT_RESIDENT};
+use super::onepass::{self, Misses};
+use super::{titan_pfs, TieredExperts, NOT_RESIDENT};
 use crate::utils::slice_ptr;
 
 /// oxide-kernels/titan-doorbell (cuda-oxide).
@@ -39,28 +39,13 @@ const WAIT_TIMEOUT_NS: u64 = 60_000_000_000;
 /// The host thread drops a job whose publish never arrives after this long.
 const PUB_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 const PUBLISH_THREADS: u32 = 256;
-const SCATTER_THREADS: u32 = 256;
-const DEFAULT_COLLECT_BLOCKS: u32 = 1;
-const DEFAULT_COLLECT_THREADS: u32 = 512;
-/// The scatter's blocks stride over the rows; each reads the header from host memory once.
-const SCATTER_MAX_BLOCKS: usize = 32;
+const COLLECT_BLOCKS: u32 = 1;
+const COLLECT_THREADS: u32 = 512;
 /// MAX_TASKS in oxide-kernels/titan-doorbell: the scatter's shared task list.
 const SCATTER_MAX_TASKS: usize = 1024;
-/// How long the host thread spins for the next job before parking (`TITAN_TIERED_SPIN_US`, as the miss pool).
-const DEFAULT_SPIN_US: u64 = 2000;
+/// How long the host thread spins for the next job before parking (as the miss pool).
+const SPIN_US: u64 = 2000;
 
-/// `TITAN_DOORBELL_COLLECT=blocks[,threads]` (default 1,512): the shape of the wait-and-copy kernel; 0 = a one-thread
-/// wait kernel, then a separate scatter.
-fn collect_shape() -> (u32, u32) {
-    static S: crate::titan_cfg::GenCell<(u32, u32)> = crate::titan_cfg::GenCell::new();
-    *S.get_or_init(|| {
-        let v = crate::titan_cfg::var("TITAN_DOORBELL_COLLECT").unwrap_or_default();
-        let mut it = v.split(',').map(|x| x.trim().parse::<u32>().ok());
-        let blocks = it.next().flatten().unwrap_or(DEFAULT_COLLECT_BLOCKS);
-        let threads = it.next().flatten().unwrap_or(DEFAULT_COLLECT_THREADS).clamp(32, 1024);
-        (blocks, threads)
-    })
-}
 
 /// `TITAN_DOORBELL_STATS=1`: per forward width, the host thread's wait for the GPU publish, its CPU pass and the
 /// misses it computed (tasks and distinct experts), logged every 4096 layer jobs.
@@ -109,10 +94,6 @@ fn stats_add(batch: usize, wait: std::time::Duration, run: std::time::Duration) 
     }
 }
 
-pub(crate) fn enabled() -> bool {
-    static ON: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| crate::titan_cfg::flag("TITAN_DOORBELL", false))
-}
 
 /// Byte offsets of the mapped regions, sized for the first layer's shapes.
 #[derive(Clone, Copy)]
@@ -124,10 +105,6 @@ struct Layout {
     nd: usize,
     ids: usize,
     xq: usize,
-    qa: usize,
-    hdr_gu: usize,
-    rows_g: usize,
-    rows_u: usize,
     hdr_d: usize,
     rows_d: usize,
     len: usize,
@@ -142,15 +119,11 @@ impl Layout {
             off += bytes.div_ceil(REGION_ALIGN) * REGION_ALIGN;
             o
         };
-        let ids = take(4 * tasks * (1 + MAX_LOOKAHEAD));
+        let ids = take(4 * tasks);
         let xq = take(MAX_ROWS * xq_row);
-        let qa = take(tasks * qa_row);
-        let hdr_gu = take(4 * (1 + tasks));
-        let rows_g = take(4 * tasks * ng);
-        let rows_u = take(4 * tasks * ng);
         let hdr_d = take(4 * (1 + tasks));
         let rows_d = take(4 * tasks * nd);
-        Self { topk, xq_row, qa_row, ng, nd, ids, xq, qa, hdr_gu, rows_g, rows_u, hdr_d, rows_d, len: off }
+        Self { topk, xq_row, qa_row, ng, nd, ids, xq, hdr_d, rows_d, len: off }
     }
 
     fn fits(&self, topk: usize, xq_row: usize, qa_row: usize, ng: usize, nd: usize) -> bool {
@@ -158,17 +131,14 @@ impl Layout {
     }
 }
 
-/// One layer's host work: the three projections, the shapes, and the lookahead predictions riding with the ids.
+/// One layer's host work: the three projections and the shapes.
 #[derive(Clone)]
 struct Job {
     projs: [*const TieredExperts; 3],
-    two_phase: bool,
     batch: usize,
     topk: usize,
     input_dim1: usize,
     xq_row: usize,
-    qa_row: usize,
-    preds: Vec<([*const TieredExperts; 3], usize, usize)>,
 }
 
 // The projections are model weights, alive for as long as the model runs forwards.
@@ -237,12 +207,12 @@ impl Doorbell {
         let seq = dev.alloc_zeros::<u32>(1)?;
         let seq_dev = slice_ptr(&seq, 0).0;
         candle_core::backend::BackendDevice::synchronize(dev)?;
-        let spin_us = crate::titan_cfg::var("TITAN_TIERED_SPIN_US").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_SPIN_US);
+        let spin_us = SPIN_US;
         tracing::info!(
             "titan doorbell: {} KiB mapped host memory, up to {MAX_ROWS} rows x top-{}, {}",
             layout.len >> 10,
             layout.topk,
-            if onepass::mode() > 0 { "one CPU pass per miss" } else { "gate/up and down passes" }
+            "one CPU pass per miss"
         );
         Ok(Self {
             host,
@@ -322,24 +292,10 @@ impl Doorbell {
         Ok(())
     }
 
-    fn wait(&self, dev: &CudaDevice) -> Result<()> {
-        let f = dev.get_or_load_custom_func("db_wait", MODULE, PTX)?;
-        let (seq, g) = self.seq_ptr();
-        let (ctl, timeout) = (self.dev_base, WAIT_TIMEOUT_NS);
-        let mut b = f.builder();
-        b.arg(&seq).arg(&ctl).arg(&timeout);
-        unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (32, 1, 1), shared_mem_bytes: 0 }) }.w()?;
-        drop(g);
-        Ok(())
-    }
 
     /// Wait for the host's answer, then copy its rows: every block's first thread spins, then the blocks copy.
     fn collect(&self, dev: &CudaDevice, hdr_off: usize, rows_off: usize, out: &mut CudaSlice<f32>, n: usize, tasks: usize) -> Result<()> {
-        let (blocks, threads) = collect_shape();
-        if blocks == 0 {
-            self.wait(dev)?;
-            return self.scatter(dev, hdr_off, rows_off, out, n, tasks);
-        }
+        let (blocks, threads) = (COLLECT_BLOCKS, COLLECT_THREADS);
         let f = dev.get_or_load_custom_func("db_collect", MODULE, PTX)?;
         let (seq, g0) = self.seq_ptr();
         let (ctl, timeout) = (self.dev_base, WAIT_TIMEOUT_NS);
@@ -353,19 +309,6 @@ impl Doorbell {
         Ok(())
     }
 
-    /// Rows listed in the header at `hdr_off` (region `rows_off`, `n` floats each) into their task rows of `out`.
-    fn scatter(&self, dev: &CudaDevice, hdr_off: usize, rows_off: usize, out: &mut CudaSlice<f32>, n: usize, tasks: usize) -> Result<()> {
-        let f = dev.get_or_load_custom_func("db_scatter", MODULE, PTX)?;
-        let (hdr, rows) = (self.dev_base + hdr_off as u64, self.dev_base + rows_off as u64);
-        let (out_ptr, g) = slice_ptr(out, 0);
-        let (n_u, max_rows) = (n as u32, tasks as u32);
-        let blocks = (tasks * n / 4).div_ceil(SCATTER_THREADS as usize).min(SCATTER_MAX_BLOCKS) as u32;
-        let mut b = f.builder();
-        b.arg(&hdr).arg(&rows).arg(&out_ptr).arg(&n_u).arg(&max_rows);
-        unsafe { b.launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (SCATTER_THREADS, 1, 1), shared_mem_bytes: 0 }) }.w()?;
-        drop(g);
-        Ok(())
-    }
 
     fn push(&self, job: Job) {
         self.queue.lock().unwrap().push_back(job);
@@ -440,9 +383,6 @@ impl Doorbell {
     }
 
     fn serve(&'static self) {
-        if let Some(c) = super::super::titan_spin::miss_cpus() {
-            super::super::titan_spin::pin_current_thread(c[0]);
-        }
         let mut last = 0u32;
         loop {
             let Some(job) = self.next_job() else {
@@ -464,69 +404,36 @@ impl Doorbell {
             if r.is_err() {
                 tracing::error!("titan doorbell: CPU expert pass panicked");
                 self.failed.store(true, Ordering::Release);
-                self.write_hdr(self.layout.hdr_gu, &[]);
                 self.write_hdr(self.layout.hdr_d, &[]);
                 self.answer(last);
             }
         }
     }
 
-    /// One layer: `last` is the sequence number of its (first) publish, updated by the second one in two-phase mode.
+    /// One layer: `last` is the sequence number of its publish.
     fn run(&self, job: &Job, last: &mut u32) {
         let lay = &self.layout;
         let [gate, up, down] = job.projs.map(|p| unsafe { &*p });
         let tasks = job.batch * job.topk;
-        let n_pred: usize = job.preds.iter().map(|p| p.2).sum();
-        let ids: Vec<u32> = (0..tasks + n_pred).map(|i| unsafe { std::ptr::read_volatile(self.at::<u32>(lay.ids).add(i)) }).collect();
-        let (ids, mut rest) = ids.split_at(tasks);
-        for (projs, depth, len) in &job.preds {
-            let (p, r) = rest.split_at(*len);
-            let [g, u, d] = (*projs).map(|p| unsafe { &*p });
-            TieredExperts::lookahead(&[g, u, d], *depth, p);
-            rest = r;
-        }
+        let ids: Vec<u32> = (0..tasks).map(|i| unsafe { std::ptr::read_volatile(self.at::<u32>(lay.ids).add(i)) }).collect();
+        let ids = &ids[..];
         for p in [gate, up, down] {
             p.prefetch(ids);
         }
         let misses = {
-            let mut cache = gate.cache.lock().unwrap();
+            let cache = gate.cache.lock().unwrap();
             if stats_on() {
                 let m = Misses::new(ids, |e| cache.map[e as usize] == NOT_RESIDENT);
                 stats_misses(job.batch, m.tasks.len(), m.groups.len());
             }
-            if job.batch == 1 {
-                gate.score_predictions(&cache.map, ids);
-            }
             let m = Misses::new(ids, |e| cache.map[e as usize] == NOT_RESIDENT);
-            let _ = gate.touch_and_admit(&mut cache, ids, job.batch);
+            gate.count_hits(&cache, ids, job.batch);
             m
         };
         let xq = unsafe { std::slice::from_raw_parts(self.at::<u8>(lay.xq) as *const u8, MAX_ROWS * job.xq_row) };
-        let (ng, nd) = (gate.n, down.n);
-        let (input_dim1, topk, xq_row, qa_row) = (job.input_dim1, job.topk, job.xq_row, job.qa_row);
-        if job.two_phase {
-            let x = |t: usize| {
-                let r = if input_dim1 == 1 { t / topk } else { t };
-                &xq[r * xq_row..(r + 1) * xq_row]
-            };
-            TieredExperts::gate_up_rows(gate, up, &misses, &x, Out(self.at(lay.rows_g)), Out(self.at(lay.rows_u)), ng);
-            self.write_hdr(lay.hdr_gu, &misses.tasks);
-            self.answer(*last);
-            let Some(s2) = self.wait_pub(*last) else {
-                tracing::warn!("titan doorbell: no activation publish within {PUB_TIMEOUT:?}");
-                return;
-            };
-            *last = s2;
-            let qa = unsafe { std::slice::from_raw_parts(self.at::<u8>(lay.qa) as *const u8, tasks * job.qa_row) };
-            let a = |i: usize| {
-                let t = misses.tasks[i];
-                &qa[t * qa_row..(t + 1) * qa_row]
-            };
-            TieredExperts::down_rows(down, &misses, &a, Out(self.at(lay.rows_d)), nd);
-        } else {
-            let out = unsafe { std::slice::from_raw_parts_mut(self.at::<f32>(lay.rows_d), misses.tasks.len() * nd) };
-            TieredExperts::onepass(gate, up, down, &misses, xq, job.xq_row, job.input_dim1, job.topk, out);
-        }
+        let nd = down.n;
+        let out = unsafe { std::slice::from_raw_parts_mut(self.at::<f32>(lay.rows_d), misses.tasks.len() * nd) };
+        TieredExperts::onepass(gate, up, down, &misses, xq, job.xq_row, job.input_dim1, job.topk, out);
         self.write_hdr(lay.hdr_d, &misses.tasks);
         self.answer(*last);
     }
@@ -596,8 +503,8 @@ pub fn replay(jobs: &RecordedJobs) -> Result<()> {
 }
 
 impl TieredExperts {
-    /// The routed experts of one MoE layer through the doorbell (`TITAN_DOORBELL=1`); `None` when this layer or batch
-    /// does not qualify (the caller runs the synchronous path). `preds`: later layers' predicted routing (lookahead).
+    /// The routed experts of one MoE layer through the doorbell; `None` when this layer or batch does not qualify
+    /// (the caller runs the synchronous path).
     #[allow(clippy::type_complexity)]
     pub(crate) fn forward_doorbell(
         gate: &TieredExperts,
@@ -605,14 +512,13 @@ impl TieredExperts {
         down: &TieredExperts,
         xs: &Tensor,
         indices: &Tensor,
-        preds: &[([&TieredExperts; 3], usize, Tensor)],
         act: &dyn Fn(&Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Option<Tensor>> {
         let (batch, topk) = indices.dims2()?;
         let tasks = batch * topk;
         let xq_row = onepass::q8_row_bytes(gate.k);
         let qa_row = onepass::q8_row_bytes(down.k);
-        if batch > MAX_ROWS || tasks > SCATTER_MAX_TASKS || down.n % 4 != 0 || gate.n % 4 != 0 || preds.len() > MAX_LOOKAHEAD {
+        if batch > MAX_ROWS || tasks > SCATTER_MAX_TASKS || down.n % 4 != 0 || gate.n % 4 != 0 {
             return Ok(None);
         }
         let lay = Layout::new(topk, xq_row, qa_row, gate.n, down.n);
@@ -630,7 +536,6 @@ impl TieredExperts {
             tracing::error!("titan doorbell: reset after a failed CPU expert pass; the next request starts a fresh one");
             return Err(e);
         }
-        let two_phase = onepass::mode() == 0;
         let dev = &gate.dev;
         if gate.pfs_on() {
             titan_pfs::idle(dev, batch)?;
@@ -638,15 +543,7 @@ impl TieredExperts {
         let qx = gate.quantize_input(xs)?;
         let rows = qx.batch * qx.input_dim1;
         let ids = indices.contiguous()?;
-        let all = if preds.is_empty() {
-            ids.flatten_all()?
-        } else {
-            let mut v = vec![ids.flatten_all()?];
-            for (_, _, p) in preds {
-                v.push(p.flatten_all()?);
-            }
-            Tensor::cat(&v, 0)?
-        };
+        let all = ids.flatten_all()?;
         let n_ids = all.elem_count();
         {
             let (st, lay_all) = all.storage_and_layout();
@@ -660,13 +557,10 @@ impl TieredExperts {
         }
         let job = Job {
             projs: [gate, up, down],
-            two_phase,
             batch,
             topk,
             input_dim1: qx.input_dim1,
             xq_row: qx.q8_row_bytes,
-            qa_row,
-            preds: preds.iter().map(|(p, d, t)| ((*p).map(|x| x as *const TieredExperts), *d, t.elem_count())).collect(),
         };
         if let Some(job) = record(job) {
             db.push(job);
@@ -676,12 +570,8 @@ impl TieredExperts {
             candle_core::bail!("titan doorbell: ids not on CUDA");
         };
         let (ids_ptr, g) = slice_ptr(c.as_cuda_slice::<u32>()?, lay_ids.start_offset());
-        let mut og = gate.gemv_launch(&gate.cache.lock().unwrap(), &qx, ids_ptr, topk)?;
-        let mut ou = up.gemv_launch(&up.cache.lock().unwrap(), &qx, ids_ptr, topk)?;
-        if two_phase {
-            db.collect(dev, db.layout.hdr_gu, db.layout.rows_g, &mut og, gate.n, tasks)?;
-            db.scatter(dev, db.layout.hdr_gu, db.layout.rows_u, &mut ou, up.n, tasks)?;
-        }
+        let og = gate.gemv_launch(&gate.cache.lock().unwrap(), &qx, ids_ptr, topk)?;
+        let ou = up.gemv_launch(&up.cache.lock().unwrap(), &qx, ids_ptr, topk)?;
         let check = twin_check_on() && !capturing(dev);
         let gu_host = if check {
             let stream = dev.cuda_stream();
@@ -691,12 +581,6 @@ impl TieredExperts {
         };
         let a = act(&gate.wrap(og, batch, topk), &up.wrap(ou, batch, topk))?;
         let qa = down.quantize_input(&a)?;
-        if two_phase {
-            let (qa_ptr, g2) = slice_ptr(&qa.xq, 0);
-            let (seq, g3) = db.seq_ptr();
-            db.publish(dev, seq, 0, qa_ptr, tasks * qa.q8_row_bytes, db.layout.qa)?;
-            drop((g2, g3));
-        }
         let mut od = down.gemv_launch(&down.cache.lock().unwrap(), &qa, ids_ptr, topk)?;
         drop(g);
         db.collect(dev, db.layout.hdr_d, db.layout.rows_d, &mut od, down.n, tasks)?;

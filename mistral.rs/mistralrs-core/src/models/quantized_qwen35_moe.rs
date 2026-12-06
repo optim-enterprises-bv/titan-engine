@@ -1066,9 +1066,6 @@ struct MoeBlock {
 }
 
 impl MoeBlock {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        self.forward_lookahead(xs, &[])
-    }
 
     /// `forward_grouped_stock` over a prompt chunk; a big chunk in `prefill_moe_piece` pieces, which keep the
     /// (tokens, k, hidden) temporaries at the piece size.
@@ -1089,10 +1086,9 @@ impl MoeBlock {
         Ok(Some(Tensor::cat(&parts, 1)?))
     }
 
-    /// `forward`, passing later layers' predicted routing to the experts (see `Experts::forward_lookahead`).
-    fn forward_lookahead(&self, xs: &Tensor, preds: &[(&Experts, usize, Tensor)]) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if preds.is_empty() && xs.dim(0)? == 1 && xs.dim(1)? >= PREFILL_GROUPED_MIN_ROWS {
+        if xs.dim(0)? == 1 && xs.dim(1)? >= PREFILL_GROUPED_MIN_ROWS {
             if let Some(y) = self.forward_grouped_pieces(xs)? {
                 return Ok(y);
             }
@@ -1104,7 +1100,7 @@ impl MoeBlock {
 
         let topk = self.route(&flat)?;
         let piece = moe_piece(xs.device(), num_tokens);
-        if preds.is_empty() && piece > 0 && num_tokens > piece {
+        if piece > 0 && num_tokens > piece {
             // a big prompt chunk: the routed outputs are weighted and summed piece by piece
             let w = &topk.values;
             let routed = self.experts.forward_reduced(
@@ -1115,11 +1111,7 @@ impl MoeBlock {
             )?;
             return (routed + self.shared_out(&flat)?)?.reshape((b, s, hidden))?.to_dtype(dtype);
         }
-        let routed = self.experts.forward_lookahead(
-            &flat.reshape((num_tokens, 1, hidden))?,
-            &topk.indices,
-            preds,
-        )?;
+        let routed = self.experts.forward(&flat.reshape((num_tokens, 1, hidden))?, &topk.indices)?;
         self.combine(&flat, &routed, &topk.values)?
             .reshape((b, s, hidden))?
             .to_dtype(dtype)
@@ -1892,13 +1884,6 @@ fn pool_indices(indices: &Tensor, pool_device: &Device) -> Result<Tensor> {
 }
 
 
-/// `TITAN_TIERED_LOOKAHEAD=N`: predict the next N layers' routing during decode (P1 prefetch), 0 = off.
-fn lookahead_depth() -> usize {
-    static D: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *D.get_or_init(|| {
-        mistralrs_quant::titan_cfg::var("TITAN_TIERED_LOOKAHEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(4)
-    })
-}
 
 
 
@@ -3469,7 +3454,6 @@ impl ModelWeights {
 
         let mask = self.trunk_mask(input_ids, ctx, &hybrid_cache)?;
 
-        let look = lookahead_depth();
         // decode: each residual add and the RMSNorm after it as one kernel (titan_add_rmsnorm), the next layer's input
         // norm carried over in `pending`
         #[cfg(feature = "cuda")]
@@ -3499,10 +3483,8 @@ impl ModelWeights {
             let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, &mask.get(h.device()), ctx, conv_carry, None)?;
             if h.dim(1)? == 1 {
             }
-            let decode_row = h.dim(1)? == 1;
-            let lookahead = matches!(layer.ffn, Ffn::Moe(_)) && look > 0 && decode_row;
             #[cfg(feature = "cuda")]
-            if fuse && !lookahead {
+            if fuse {
                 let (x_attn, h) = add_rmsnorm(&h, residual, &layer.post_attention_norm)?;
                 let d = layer.ffn.forward_native(&h)?;
                 if i + 1 < nl {
@@ -3520,13 +3502,7 @@ impl ModelWeights {
                 // mixer (attention / GDN) output, before the FFN: record 1000 + layer
             }
             let h = layer.post_attention_norm.forward(&x_attn)?;
-            let h = match &layer.ffn {
-                Ffn::Moe(moe) if lookahead => {
-                    let preds = self.lookahead_preds(i, &x_attn, look)?;
-                    moe.forward_lookahead(&h, &preds)?
-                }
-                _ => layer.ffn.forward(&h)?,
-            };
+            let h = layer.ffn.forward(&h)?;
             x = (h + x_attn)?;
             if x.dim(1)? == 1 {
             }
@@ -3663,24 +3639,6 @@ impl ModelWeights {
         Ok(mask)
     }
 
-    /// P1: the routing of layers `i + 1 ..= i + depth` predicted from layer `i`'s residual (after its
-    /// mixer), each through that layer's own norm and router.
-    fn lookahead_preds(&self, i: usize, x_attn: &Tensor, depth: usize) -> Result<Vec<(&Experts, usize, Tensor)>> {
-        let mut out = Vec::new();
-        for d in 1..=depth {
-            let Some(next) = self.layers.get(i + d) else {
-                break;
-            };
-            let Ffn::Moe(moe) = &next.ffn else {
-                continue;
-            };
-            let h = next.post_attention_norm.forward(x_attn)?;
-            let hidden = h.dim(D::Minus1)?;
-            let flat = h.reshape(((), hidden))?.to_dtype(DType::F32)?;
-            out.push((&moe.experts, d, moe.route(&flat)?.indices));
-        }
-        Ok(out)
-    }
 
     /// qwen4exp `forward_verify`: a decode step plus its drafts `(1, n)` through the hyper-connection trunk. Attention
     /// rows take the verification path (flash-decode, no QSA mask, as the decode step past the threshold); the QSA
@@ -4338,7 +4296,7 @@ impl ModelWeights {
     }
 
     /// Whether this forward runs as piecewise CUDA graphs: one decode row of one
-    /// sequence, unpaged attention, one device, MoE in every layer, no router lookahead.
+    /// sequence, unpaged attention, one device, MoE in every layer.
     #[cfg(feature = "cuda")]
     fn graphable_decode(&self, input_ids: &Tensor, ctx: &ModelForwardContext<'_>) -> Result<bool> {
         if self.hc_head.is_some() || input_ids.dims2()? != (1, 1) || !self.device.is_cuda() {
@@ -4373,7 +4331,7 @@ impl ModelWeights {
             // (`forward_trunk_graphed_dense`, `forward_verify_graphed_dense`) run every attention eagerly between their
             // segments (append, then the device, split or host attend), so only the MoE paths exclude it
             let host_ok = !crate::titan_hostkv::enabled() || self.all_dense();
-            let ok = one_device && layers_ok && lookahead_depth() == 0 && host_ok;
+            let ok = one_device && layers_ok && host_ok;
             if ok {
                 tracing::info!("titan graphs: piecewise CUDA graphs for batch-1 decode on");
             } else {
@@ -4388,9 +4346,6 @@ impl ModelWeights {
                 if mixers_ok && !self.all_moe() && !self.all_dense() {
                     why.push("mixed MoE and dense layers");
                 }
-                if lookahead_depth() != 0 {
-                    why.push("TITAN_TIERED_LOOKAHEAD is set");
-                }
                 if !host_ok {
                     why.push("host-RAM KV");
                 }
@@ -4400,7 +4355,7 @@ impl ModelWeights {
         })
     }
 
-    /// The previous layer's MoE output added to its residual (`MoeBlock::forward_lookahead` after the
+    /// The previous layer's MoE output added to its residual (`MoeBlock::forward` after the
     /// routed experts, then the trunk's residual add): `carry` = `[x_attn, flat, routed, weights]`, or
     /// `[x]` before the first layer.
     #[cfg(feature = "cuda")]
@@ -4523,7 +4478,7 @@ impl ModelWeights {
                             let r = self.graph_route(k, o.to_dtype(DType::F32)?, &x)?;
                             let (flat, ids) = (&r[1], &r[2]);
                             let (rows, hidden) = flat.dims2()?;
-                            let routed = mk.experts.forward_lookahead(&flat.reshape((rows, 1, hidden))?, ids, &[])?;
+                            let routed = mk.experts.forward(&flat.reshape((rows, 1, hidden))?, ids)?;
                             c = vec![r[0].clone(), flat.clone(), routed, r[3].clone()];
                         }
                         Ok(c)
@@ -4539,7 +4494,7 @@ impl ModelWeights {
                 }
                 let (flat, ids) = (&r[1], &r[2]);
                 let (rows, hidden) = flat.dims2()?;
-                let routed = moe.experts.forward_lookahead(&flat.reshape((rows, 1, hidden))?, ids, &[])?;
+                let routed = moe.experts.forward(&flat.reshape((rows, 1, hidden))?, ids)?;
                 Ok(vec![r[0].clone(), flat.clone(), routed, r[3].clone()])
             };
             let routed_in = match (&layer.mixer, hybrid_cache.get_mut(i)) {
@@ -4602,7 +4557,7 @@ impl ModelWeights {
             let (x_attn, flat, ids, weights) = (&routed_in[0], &routed_in[1], &routed_in[2], &routed_in[3]);
             let hidden = flat.dim(D::Minus1)?;
             let num_tokens = flat.dim(0)?;
-            let routed = moe.experts.forward_lookahead(&flat.reshape((num_tokens, 1, hidden))?, ids, &[])?;
+            let routed = moe.experts.forward(&flat.reshape((num_tokens, 1, hidden))?, ids)?;
             carry = vec![x_attn.clone(), flat.clone(), routed, weights.clone()];
         }
         drop(hybrid_cache);
@@ -5321,7 +5276,7 @@ impl ModelWeights {
             .iter()
             .filter_map(|l| match &l.ffn {
                 Ffn::Moe(m) => match &m.experts {
-                    super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } if gate.can_demote() => Some([gate, up, down]),
+                    super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } => Some([gate, up, down]),
                     _ => None,
                 },
                 _ => None,
@@ -5487,7 +5442,7 @@ impl ModelWeights {
                 .iter()
                 .filter_map(|l| match &l.ffn {
                     Ffn::Moe(m) => match &m.experts {
-                        super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } if gate.can_demote() => Some([gate, up, down]),
+                        super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } => Some([gate, up, down]),
                         _ => None,
                     },
                     _ => None,

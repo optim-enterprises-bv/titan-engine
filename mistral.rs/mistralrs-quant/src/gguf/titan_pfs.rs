@@ -85,11 +85,6 @@ pub(crate) fn min_rows() -> usize {
     *N.get_or_init(|| env_usize("TITAN_PFS_MIN_ROWS", DEFAULT_MIN_ROWS).max(1))
 }
 
-/// `TITAN_PFS_SHARE`: share of each tensor's non-resident experts that streams (default 1).
-pub(crate) fn share() -> f64 {
-    static S: crate::titan_cfg::GenCell<f64> = crate::titan_cfg::GenCell::new();
-    *S.get_or_init(|| crate::titan_cfg::var("TITAN_PFS_SHARE").ok().and_then(|v| v.parse::<f64>().ok()).unwrap_or(1.0).clamp(0.0, 1.0))
-}
 
 /// Streamed layers run llama.cpp's grouped MMQ (Q4_K/Q5_K/Q6_K; tensors of other dtypes take the GEMV).
 /// `TITAN_PFS_KERNEL=gemv`: the slot-map GEMV instead, bit-identical to the CPU twin but ~3x slower; MMQ's
