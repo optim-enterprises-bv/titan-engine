@@ -11,8 +11,7 @@
 //! - `gpt-oss`: `quantized_gpt_oss` (tiered MXFP4 experts)
 //! - `qwen3moe`: `quantized_qwen3_moe` when `TITAN_TIERED=1` (M1 tiering); upstream otherwise
 //!
-//! `TITAN_GGUF_ROUTE=upstream` sends everything to upstream's loader (comparisons). The titan path
-//! runs without PagedAttention (the fork's MTP, hybrid prefix cache and chunked prefill are unpaged).
+//! The titan path runs without PagedAttention (the fork's MTP, hybrid prefix cache and chunked prefill are unpaged).
 
 use crate::pipeline::llg::build_llg_factory;
 use crate::pipeline::text_models_inputs_processor::{InputMetadata, ModelInputs};
@@ -66,9 +65,6 @@ const MAX_VERIFY_ROWS: usize = 8;
 /// The titan architecture of a GGUF file (its `general.architecture`), when it loads through the
 /// fork-local models.
 pub(super) fn titan_arch(paths: &dyn ModelPaths) -> Result<Option<String>> {
-    if mistralrs_quant::titan_cfg::var("TITAN_GGUF_ROUTE").is_ok_and(|v| v == "upstream") {
-        return Ok(None);
-    }
     let Some(first) = paths.get_weight_filenames().first() else {
         return Ok(None);
     };
@@ -309,7 +305,7 @@ pub(super) fn load(
     in_situ_quant: Option<IsqType>,
     paged_attn_config: Option<PagedAttentionConfig>,
 ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
-    info!("GGUF architecture `{arch_name}`: titan fork-local loader (TITAN_GGUF_ROUTE=upstream for upstream's)");
+    info!("GGUF architecture `{arch_name}`: titan fork-local loader");
     if in_situ_quant.is_some() {
         anyhow::bail!("You are trying to in-situ quantize a GGUF model. This will not do anything.");
     }
@@ -351,12 +347,6 @@ pub(super) fn load(
             .map(|(f, path)| {
                 let m = unsafe { memmap2::Mmap::map(f)? };
                 mistralrs_quant::titan_register_mapped_file(m.as_ptr() as usize, m.len(), path);
-                // TITAN_TIERED_MADV=hugepage|random: whole-file advice (mmap cost experiments)
-                let _ = match mistralrs_quant::titan_cfg::var("TITAN_TIERED_MADV").as_deref() {
-                    Ok("hugepage") => m.advise(memmap2::Advice::HugePage),
-                    Ok("random") => m.advise(memmap2::Advice::Random),
-                    _ => Ok(()),
-                };
                 Ok(Arc::new(m))
             })
             .collect::<Result<Vec<_>>>()?

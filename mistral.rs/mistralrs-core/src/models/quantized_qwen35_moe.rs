@@ -1509,12 +1509,9 @@ pub(crate) fn mtp_draft_len() -> usize {
     })
 }
 
-/// `TITAN_RECURRENT_SLOTS=<n>` (default 2): recurrent state slots the hybrid cache allocates at load (it doubles
-/// when all are taken). Upstream's 9 (its CUDA graph batch range) cost ~1.3 GiB of VRAM on a 48-GDN-layer 27B,
-/// where one sequence needs one slot.
-fn recurrent_slots() -> usize {
-    mistralrs_quant::titan_cfg::var("TITAN_RECURRENT_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1)
-}
+/// Recurrent state slots the hybrid cache allocates at load (it doubles when all are taken). Upstream's 9 (its CUDA
+/// graph batch range) cost ~1.3 GiB of VRAM on a 48-GDN-layer 27B, where one sequence needs one slot.
+const RECURRENT_SLOTS: usize = 2;
 
 /// `TITAN_PREFILL_CHUNK=<tokens>`: unpaged prompt passes longer than this run as consecutive chunks
 /// of this many tokens (0: never chunk). Bounds the prompt pass's activations, which otherwise grow
@@ -1681,21 +1678,20 @@ fn expert_sum(p: &Tensor) -> Result<Tensor> {
 /// `TITAN_PREFILL_CHUNK` chunk while the expert copies are still amortised over the whole chunk.
 /// Most rows a prompt chunk's MoE piece grows to (`TITAN_PREFILL_MOE_PIECE_MAX`) while VRAM allows: 512-row pieces
 /// gave each of 256 experts ~16 of an MMQ tile's 128 rows (Qwen4-35B-A3B 30k prompt 16.4 -> 14.3 s at 2048).
-const DEFAULT_MOE_PIECE_MAX: usize = 2048;
+/// Largest MoE piece of a prompt chunk.
+const MOE_PIECE_MAX: usize = 2048;
+/// MoE rows a prompt chunk runs at once before `moe_piece` grows it.
+const MOE_PIECE: usize = 512;
 /// Device bytes a MoE piece takes per row (f32 routed outputs, their weighted copy, gate/up/act; 8 experts x 2048).
 const MOE_PIECE_ROW_BYTES: usize = 192 << 10;
 /// VRAM left free beside a grown piece's temporaries (attention, GDN and the next layer's workspaces).
 const MOE_PIECE_MARGIN: usize = 512 << 20;
 
-/// `prefill_moe_piece` doubled while the piece's temporaries fit in free VRAM, up to the chunk's rows and
-/// `TITAN_PREFILL_MOE_PIECE_MAX`: a 108k-token prompt's KV left no room for 2048-row pieces.
+/// `MOE_PIECE` doubled while the piece's temporaries fit in free VRAM, up to the chunk's rows and `MOE_PIECE_MAX`
+/// (a 108k-token prompt's KV left no room for 2048-row pieces).
 fn moe_piece(dev: &Device, rows: usize) -> usize {
-    static MAX: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    let max = *MAX.get_or_init(|| {
-        mistralrs_quant::titan_cfg::var("TITAN_PREFILL_MOE_PIECE_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_MOE_PIECE_MAX)
-    });
-    let base = prefill_moe_piece();
-    if base == 0 || rows <= base || max <= base {
+    let (base, max) = (MOE_PIECE, MOE_PIECE_MAX);
+    if rows <= base {
         return base;
     }
     let free = device_free_bytes(dev).unwrap_or(0);
@@ -1706,10 +1702,6 @@ fn moe_piece(dev: &Device, rows: usize) -> usize {
     piece
 }
 
-fn prefill_moe_piece() -> usize {
-    static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_PREFILL_MOE_PIECE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512))
-}
 
 /// Rows from which a trunk prompt chunk runs fully resident (stock) experts as grouped MMQ instead of one indexed
 /// matvec per (token, expert): ~45 ms per projection at 512 rows, about half of a qwen4exp prompt chunk.
@@ -1724,11 +1716,10 @@ const MTP_CATCHUP_MAX_ROWS: usize = 8;
 /// Query heads per KV head of the bitmap flash-prefill kernel (`flash_prefill_w8_sel`).
 const FLASH_SEL_REP: usize = 8;
 
-/// `TITAN_PREFILL_BIG_CHUNK=<tokens>` (a multiple of `TITAN_PREFILL_CHUNK`, default 2048; 0 = off): the bulk of a
-/// chunked prompt pass runs in chunks this large, the last stretch still in `TITAN_PREFILL_CHUNK` chunks, so every
-/// boundary, and the resume point saved at the last one, stays on the `TITAN_PREFILL_CHUNK` grid. Big chunks copy
-/// the streamed experts once per 2048 tokens instead of per 512; `prefill_moe_piece` keeps their MoE temporaries
-/// at the 512-row size. Passes ending past `TITAN_PREFILL_BIG_MAX_CTX` tokens (0 = no limit) keep small chunks.
+/// The bulk of a chunked prompt pass runs in `BIG_CHUNK`-token chunks (a multiple of the prompt chunk), the last
+/// stretch still in prompt chunks, so every boundary, and the resume point saved at the last one, stays on the
+/// prompt chunk grid. Big chunks copy the streamed experts once per 2048 tokens instead of per 512; `moe_piece`
+/// keeps their MoE temporaries at the 512-row size.
 fn prefill_big_chunk() -> usize {
     static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
     if crate::titan_swap::small_chunks() {
@@ -1736,7 +1727,7 @@ fn prefill_big_chunk() -> usize {
     }
     *N.get_or_init(|| {
         let c = prefill_chunk_size();
-        let b = mistralrs_quant::titan_cfg::var("TITAN_PREFILL_BIG_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_BIG_CHUNK);
+        let b = BIG_CHUNK;
         if c == 0 || b <= c {
             0
         } else {
@@ -1745,16 +1736,8 @@ fn prefill_big_chunk() -> usize {
     })
 }
 
-const DEFAULT_BIG_CHUNK: usize = 2048;
-const DEFAULT_BIG_MAX_CTX: usize = 0;
+const BIG_CHUNK: usize = 2048;
 
-/// `TITAN_PREFILL_BIG_MAX_CTX`: see `prefill_big_chunk`.
-fn prefill_big_max_ctx() -> usize {
-    static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *N.get_or_init(|| {
-        mistralrs_quant::titan_cfg::var("TITAN_PREFILL_BIG_MAX_CTX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_BIG_MAX_CTX)
-    })
-}
 
 /// `prefill_chunk_bounds(l, c)` with its chunks before the last one merged into `big`-token chunks as far as
 /// whole ones reach (`prefill_big_chunk`); the rest keeps `c`-token chunks.
@@ -3074,7 +3057,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             },
             gdn_dtype,
             &layer_devices,
-            recurrent_slots(),
+            RECURRENT_SLOTS,
         )?;
 
         let mut model = Self {
@@ -3191,11 +3174,8 @@ impl ModelWeights {
             // each verify width is its own set of captured graphs, and their outputs (the GDN state snapshots of every
             // row, ~2 MiB x 2 per row and layer) stay allocated for good: lookup drafts reach 10 rows, and the widths
             // they brought held ~850 MiB after one long request, so the next long prompt ran out of memory. Only the
-            // MTP widths (TITAN_GRAPH_VERIFY_MAX_ROWS, default MTP + 1) are captured; wider verifies run eager.
-            let graph_rows = mistralrs_quant::titan_cfg::var("TITAN_GRAPH_VERIFY_MAX_ROWS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(self.dflash.as_ref().map_or(mtp_draft_len(), |d| d.n_draft).max(1) + 1);
+            // MTP widths (drafts + 1) are captured; wider verifies run eager.
+            let graph_rows = self.dflash.as_ref().map_or(mtp_draft_len(), |d| d.n_draft).max(1) + 1;
             // DFlash taps are captured only by the host-KV segments
             let graphable = self.dflash.is_none()
                 && input_ids.dim(0)? == 1
@@ -3282,8 +3262,7 @@ impl ModelWeights {
             return Ok(None);
         }
         let base0 = ctx.seqlen_offsets().first().copied().unwrap_or(0);
-        let cap = prefill_big_max_ctx();
-        let big = if cap > 0 && base0 + l > cap { 0 } else { prefill_big_chunk() };
+        let big = prefill_big_chunk();
         let bounds = if split.is_empty() {
             prefill_grid_bounds(l, c, big)
         } else {

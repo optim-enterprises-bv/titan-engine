@@ -48,10 +48,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn tile() -> usize {
-    static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *N.get_or_init(|| {
-        mistralrs_quant::titan_cfg::var("TITAN_KV_HOST_TILE").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TILE)
-    })
+    DEFAULT_TILE
 }
 
 /// Cached keys below which a call runs on the small pool. There a call costs latency (thread wake-up and clock
@@ -72,16 +69,16 @@ struct Pool {
 
 /// The pool `env` asks for under the current model's settings. Pools are kept per (setting, thread
 /// count), so a model swap that changes the count builds one new pool and one that does not reuses it.
-fn pool(env: &'static str, default: usize, name: &'static str) -> &'static Pool {
+fn pool(threads: usize, name: &'static str) -> &'static Pool {
     static POOLS: std::sync::Mutex<Vec<(&'static str, usize, &'static Pool)>> = std::sync::Mutex::new(Vec::new());
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let n = mistralrs_quant::titan_cfg::num(env, default).clamp(1, cores);
+    let n = threads.clamp(1, cores);
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, _, p)) = pools.iter().find(|(e, k, _)| *e == env && *k == n) {
+    if let Some(&(_, _, p)) = pools.iter().find(|(e, k, _)| *e == name && *k == n) {
         return p;
     }
     let p: &'static Pool = Box::leak(Box::new(new_pool(n, name)));
-    pools.push((env, n, p));
+    pools.push((name, n, p));
     p
 }
 
@@ -96,16 +93,16 @@ fn new_pool(n: usize, name: &'static str) -> Pool {
     }
 }
 
-/// `TITAN_HOSTKV_THREADS=<n>`: threads for caches of `SMALL_POOL_MAX_KEYS` keys or more (default: every core).
+/// Threads for caches of `SMALL_POOL_MAX_KEYS` keys or more: every core.
 /// Per model (a process-wide LazyLock kept the first model's count).
 fn big_pool() -> &'static Pool {
     static P: mistralrs_quant::titan_cfg::GenCell<&'static Pool> = mistralrs_quant::titan_cfg::GenCell::new();
-    P.get_or_init(|| pool("TITAN_HOSTKV_THREADS", usize::MAX, "titan-hostkv"))
+    P.get_or_init(|| pool(usize::MAX, "titan-hostkv"))
 }
-/// `TITAN_HOSTKV_SMALL_THREADS=<n>`: threads for shorter caches.
+/// Threads for shorter caches.
 fn small_pool() -> &'static Pool {
     static P: mistralrs_quant::titan_cfg::GenCell<&'static Pool> = mistralrs_quant::titan_cfg::GenCell::new();
-    P.get_or_init(|| pool("TITAN_HOSTKV_SMALL_THREADS", SMALL_POOL_THREADS, "titan-hostkv-small"))
+    P.get_or_init(|| pool(SMALL_POOL_THREADS, "titan-hostkv-small"))
 }
 
 fn pool_for(kv_len: usize) -> &'static Pool {

@@ -96,40 +96,11 @@ fn g4_probe(t: &Tensor, what: impl FnOnce() -> String) -> Result<()> {
     Ok(())
 }
 
-/// `TITAN_G4_ATTN_F32=1` (experiment): prompt attention (more than one query row) on F32 copies of q, k, v and
-/// the mask; the KV cache stays in the model dtype. Off by default.
-fn g4_attn_f32() -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_G4_ATTN_F32", false))
-}
+// gemma4 attention numerics (titan): prompt attention on the oxide flash-prefill kernels (head dim 256 with the
+// 1024-key window on sliding layers, 512 on full layers), decode rows on the same kernels (bf16) at any context
+// length. Under `--dtype f32` (llama.cpp's precision layout) the KV cache is F16 and attention runs on F16 q / K / V
+// with F32 accumulation and output.
 
-/// gemma4 attention numerics (titan).
-/// - `TITAN_G4_ATTN_FLASH` (default 1): prompt attention on the oxide flash-prefill kernels (head dim 256 with the
-///   1024-key window on sliding layers, 512 on full layers) instead of the eager masked path; 0: eager.
-///   `TITAN_G4_FLASH_DECODE` (default 1): decode rows on the same kernels (bf16), at any context length.
-/// - llama.cpp's precision layout when the model runs in F32 (`--dtype f32`: residual stream, norms, softcaps, router
-///   and every activation between ops in F32, quantized matmuls with F32 output): `TITAN_G4_KV16` (default 1) keeps
-///   the KV cache in F16 (not F32) and runs attention, prompt and decode, on F16 q / K / V with F32 accumulation and F32
-///   output (flash-prefill f16 kernels, any length). 0: F32 cache and eager F32 attention.
-struct G4Prec {
-    flash: bool,
-    flash_decode: bool,
-    kv16: bool,
-}
-
-fn g4_prec() -> &'static G4Prec {
-    static P: mistralrs_quant::titan_cfg::GenCell<G4Prec> = mistralrs_quant::titan_cfg::GenCell::new();
-    P.get_or_init(|| {
-        let on = |n: &str| mistralrs_quant::titan_cfg::flag(n, true);
-        let p = G4Prec {
-            flash: on("TITAN_G4_ATTN_FLASH"),
-            flash_decode: on("TITAN_G4_FLASH_DECODE"),
-            kv16: on("TITAN_G4_KV16"),
-        };
-        tracing::info!("titan gemma4 attention: flash {} (decode rows {}), f16 KV under F32 activations {}", p.flash, p.flash_decode, p.kv16);
-        p
-    })
-}
 
 /// `TITAN_G4_DUMP=DIR` (debug): on prompt passes, write the last token's row of `t` (b, s, n) as raw little-endian
 /// f32 to DIR/NAME-LAYER.f32 (llama.cpp eval-callback names: kqv_out, attn_out, l_out), overwritten per pass.
@@ -314,7 +285,6 @@ struct Gemma4Router {
     scale: Tensor,
     proj: candle_nn::Linear,
     /// F32 norm + projection (ggml's router precision: F32 activations, the GGUF's F32 weight, F32 logits).
-    /// `TITAN_G4_ROUTER_F32=0` keeps the model-dtype router.
     f32_path: Option<(RmsNorm, candle_nn::Linear)>,
     proj_lora: Option<Arc<mistralrs_quant::LoraSiteHandle>>,
     top_k: usize,
@@ -339,8 +309,7 @@ impl Gemma4Router {
         // Pre-combine: weight = scale * hidden_size^(-0.5)
         let root_size = (hidden_size as f64).powf(-0.5);
         let combined_weight = (&scale * root_size)?;
-        let f32_on = mistralrs_quant::titan_cfg::flag("TITAN_G4_ROUTER_F32", true);
-        let f32_path = if f32_on && vb.dtype() != DType::F32 {
+        let f32_path = if vb.dtype() != DType::F32 {
             // read the stored tensors again at F32 (a GGUF F32 router stays exact, not rounded via the model dtype)
             let vb32 = vb.clone().set_dtype(DType::F32);
             let scale32 = vb32.get(hidden_size, "scale")?;
@@ -920,14 +889,6 @@ impl Attention {
                     self.attend_f16(&q, &k, &v, &mask, flash_params)?
                 } else if let Some(o) = self.flash_prompt(&q, &k, &v, flash_params)? {
                     o
-                } else if q_len > 1 && g4_attn_f32() {
-                    let mask = self.eager_mask(mask, &q, &k)?;
-                    let f = |t: &Tensor| t.to_dtype(DType::F32);
-                    let mask = match &mask {
-                        AttentionMask::Custom(t) => AttentionMask::Custom(f(t)?),
-                        other => other.clone(),
-                    };
-                    Sdpa.run_attention(&f(&q)?, &f(&k)?, &f(&v)?, &mask, flash_params, &self.sdpa_params)?
                         .to_dtype(q.dtype())?
                 } else {
                     let mask = self.eager_mask(mask, &q, &k)?;
@@ -951,14 +912,13 @@ impl Attention {
     }
 
     /// Prompt attention (q (b, h, s, d) after RoPE, k / v the cache's (b, kvh, kv_len, d)) on the flash-prefill
-    /// kernels when `TITAN_G4_ATTN_FLASH` allows, the pass is causal and the shapes are supported; else None.
+    /// kernels when the pass is causal and the shapes are supported; else None.
     fn flash_prompt(&self, q: &Tensor, k: &Tensor, v: &Tensor, flash_params: Option<&FlashParams>) -> Result<Option<Tensor>> {
         let (_, _, rows, _) = q.dims4()?;
         // a decode row sees every cached key (the sliding layers' cache view is already clamped to the window,
         // the kernel's window repeats that), so it needs no causal flag and takes the kernel at any length
-        let decode = rows == 1 && g4_prec().flash_decode;
-        if !g4_prec().flash
-            || (!decode
+        let decode = rows == 1;
+        if (!decode
                 && (rows < 2
                     || !flash_params.is_some_and(|p| p.causal)
                     || !crate::attention::flash_prefill_wanted(rows, k.dim(2)?)))
@@ -984,9 +944,9 @@ impl Attention {
         })
     }
 
-    /// F32 activations with the F16 KV cache (`TITAN_G4_KV16`, default on under `--dtype f32`, not on shared layers).
+    /// F32 activations with the F16 KV cache (under `--dtype f32`, not on shared layers).
     fn kv16(&self, q: &Tensor) -> bool {
-        q.dtype() == DType::F32 && q.device().is_cuda() && self.kv_shared_layer_index.is_none() && g4_prec().kv16
+        q.dtype() == DType::F32 && q.device().is_cuda() && self.kv_shared_layer_index.is_none()
     }
 
     /// Attention of F32 q over the F16 cache `k`, `v` as llama.cpp does it: q rounded to F16, F16 products with F32
@@ -2481,8 +2441,8 @@ impl TextModel {
                     && xs.device().is_cuda()
                     && flash_params.causal
                     && !force_eager_full_attention
-                    && ((xs.dtype() == DType::F32 && g4_prec().kv16)
-                        || (g4_prec().flash && crate::attention::flash_prefill_wanted(q_len, kv_end)));
+                    && ((xs.dtype() == DType::F32)
+                        || crate::attention::flash_prefill_wanted(q_len, kv_end));
                 if flash_all {
                     (AttentionMask::CausalFlash, AttentionMask::CausalFlash, Some(&flash_params))
                 } else {

@@ -277,7 +277,7 @@ impl Kda {
 /// `o` shaped `(n, t, heads, v)`.
 fn delta_scan(q: &Tensor, k: &Tensor, v: &Tensor, g: &Tensor, beta: &Tensor, mut s: Tensor) -> Result<(Tensor, Tensor)> {
     #[cfg(feature = "cuda")]
-    if q.device().is_cuda() && q.dim(3)? == crate::titan_kda::HEAD_DIM && mistralrs_quant::titan_cfg::flag("TITAN_KDA_KERNEL", true) {
+    if q.device().is_cuda() && q.dim(3)? == crate::titan_kda::HEAD_DIM {
         return crate::titan_kda::scan(q, k, v, g, beta, &s);
     }
     let t = q.dim(1)?;

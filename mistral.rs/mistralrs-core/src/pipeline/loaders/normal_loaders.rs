@@ -3454,8 +3454,7 @@ impl DeviceMappedModelLoader for Qwen3Loader {
         // 3992 / 7992 / 11976 / 16184 tokens, ~128 KiB per token; charged 13.5 x hidden F16 elements (135 KiB at
         // hidden 5120) per token plus 128 MiB. Shorter prompts stay eager: their peak is the eager figure below
         // 1024 keys.
-        let flash = |n: &str| mistralrs_quant::titan_cfg::var(n).map(|v| v != "0").unwrap_or(true);
-        if flash("TITAN_QWEN3_FLASH") && flash("TITAN_ATTN_FLASH_PREFILL") {
+        {
             let s = *max_seq_len;
             let eager_short = super::auto_device_map::prefill_act_elems(
                 s.min(1023),

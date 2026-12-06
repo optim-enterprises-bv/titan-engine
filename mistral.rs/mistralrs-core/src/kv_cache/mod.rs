@@ -122,7 +122,7 @@ pub(crate) fn kv_spill() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_KV_SPILL", false))
 }
 
-/// `TITAN_KV_DYNAMIC=1`: the CUDA KV cache starts at `TITAN_KV_BASE` positions and grows in `KV_RESERVE_STEP`
+/// `TITAN_KV_DYNAMIC=1`: the CUDA KV cache starts at `cuda_kv_base` positions and grows in `KV_RESERVE_STEP`
 /// buckets as sequences need them, the tiered experts giving up the VRAM it takes (`ensure_kv_room`); with
 /// TITAN_KV_PREALLOC alone it is the full context from the first append.
 pub(crate) fn cuda_kv_dynamic() -> bool {
@@ -130,10 +130,9 @@ pub(crate) fn cuda_kv_dynamic() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_KV_DYNAMIC", false))
 }
 
-/// `TITAN_KV_BASE` (default 32768): the positions a dynamic KV cache, and the VRAM plan, start from.
+/// The positions a dynamic KV cache, and the VRAM plan, start from.
 pub(crate) fn cuda_kv_base() -> usize {
-    static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_KV_BASE").ok().and_then(|v| v.parse().ok()).unwrap_or(32768))
+    32768
 }
 
 impl KvCache {

@@ -160,11 +160,6 @@ const SWA_BLOCK: usize = 512;
 /// Query heads per KV head the flash-prefill kernel takes.
 const FLASH_PREFILL_REP: usize = 8;
 
-// CausalMasker builds both (rows, past + rows) masks on the host, ~0.3 s per 9k-token prompt
-fn host_masks() -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_SPARK_HOST_MASK", false))
-}
 
 /// The causal and the sliding-window additive prompt masks, (rows, past + rows), built on `device`: the same
 /// values as `CausalMasker` (key j of query row i is visible iff past + i - window < j <= past + i).
@@ -198,15 +193,7 @@ fn mask_for_keys(mask: &Tensor, kv_len: usize) -> Result<Tensor> {
     }
 }
 
-fn flash_swa_on() -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_SPARK_FLASH_SWA", true))
-}
 
-fn banded_on() -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_SPARK_BANDED", true))
-}
 
 struct Attention {
     q_k_v_proj: Arc<dyn QuantMethod>,
@@ -307,7 +294,6 @@ impl Attention {
         if rows > 1
             && FLASH_PREFILL_REP.is_multiple_of(h / kvh)
             && crate::attention::flash_prefill_wanted(rows, kv_len)
-            && (window.is_none() || flash_swa_on())
         {
             let rep = h / kvh;
             let q5 = q.contiguous()?.reshape((b, kvh, rep, rows, d))?;
@@ -332,7 +318,7 @@ impl Attention {
             }
         }
         if let Some(w) = window {
-            if rows > 1 && m.dims() == [rows, kv_len] && kv_len > w + SWA_BLOCK && banded_on() {
+            if rows > 1 && m.dims() == [rows, kv_len] && kv_len > w + SWA_BLOCK {
                 let past = kv_len - rows;
                 let mut out = Vec::with_capacity(rows.div_ceil(SWA_BLOCK));
                 for off in (0..rows).step_by(SWA_BLOCK) {
@@ -697,7 +683,8 @@ impl Model {
         let mask_cache = ctx.mask_cache(cache);
         let seq_len = input_ids.dim(1)?;
         let (attention_mask, sliding_attention_mask) =
-            if seq_len > 1 && !crate::using_flash_attn() && !host_masks() {
+            // device masks: CausalMasker builds both on the host, ~0.3 s per 9k-token prompt
+            if seq_len > 1 && !crate::using_flash_attn() {
                 let past = mask_cache.get_past_kv_len()?;
                 let (full, swa) =
                     prompt_masks(seq_len, past, self.sliding_window, xs.dtype(), xs.device())?;

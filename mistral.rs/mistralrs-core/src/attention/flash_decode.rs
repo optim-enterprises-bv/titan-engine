@@ -40,40 +40,12 @@ const HEAD_DIM: usize = 256;
 const TILE: usize = 128;
 /// Queries (n_rep x rows) per block, the largest kernel instance.
 const GMAX: usize = 24;
-/// Default `TITAN_ATTN_FLASH_MIN`: keys from which decode rows take the flash kernel.
-const DEFAULT_MIN_KV: usize = 1024;
-/// Default `TITAN_ATTN_FLASH_CHUNK`: keys per split block (a multiple of 128).
-const DEFAULT_CHUNK: usize = 256;
+/// Keys from which decode rows take the flash kernel.
+const MIN_KV: usize = 1024;
+/// Keys per split block (a multiple of 128).
+const CHUNK: usize = 256;
 
-struct Cfg {
-    on: bool,
-    min_kv: usize,
-    chunk: usize,
-}
 
-fn cfg() -> &'static Cfg {
-    static C: mistralrs_quant::titan_cfg::GenCell<Cfg> = mistralrs_quant::titan_cfg::GenCell::new();
-    C.get_or_init(|| {
-        let on = mistralrs_quant::titan_cfg::flag("TITAN_ATTN_FLASH", true);
-        let min_kv = mistralrs_quant::titan_cfg::var("TITAN_ATTN_FLASH_MIN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_MIN_KV)
-            .max(1);
-        let chunk = mistralrs_quant::titan_cfg::var("TITAN_ATTN_FLASH_CHUNK")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .unwrap_or(DEFAULT_CHUNK)
-            .div_ceil(TILE)
-            .max(1)
-            * TILE;
-        tracing::info!(
-            "titan attention: flash-decode {} from {min_kv} keys, {chunk} keys per block",
-            if on { "on" } else { "off" }
-        );
-        Cfg { on, min_kv, chunk }
-    })
-}
 
 type FnCache = Mutex<HashMap<(DeviceId, usize), CudaFunction>>;
 static FNS: OnceLock<FnCache> = OnceLock::new();
@@ -162,10 +134,8 @@ pub(crate) fn first_row(
     p: &SdpaParams,
     min_kv: Option<usize>,
 ) -> usize {
-    let c = cfg();
-    let min = min_kv.unwrap_or(c.min_kv);
-    if !c.on
-        || n == 0
+    let min = min_kv.unwrap_or(MIN_KV);
+    if n == 0
         || past + n < min
         || k.dim(2).map_or(true, |l| l < past + n)
         || !supported(q, k, v, p)
@@ -176,10 +146,9 @@ pub(crate) fn first_row(
     (min.saturating_sub(past + 1)).min(n)
 }
 
-/// `TITAN_ATTN_FLASH_MIN` when the kernel is on.
+/// Keys from which decode rows take the kernel.
 pub(crate) fn min_kv() -> Option<usize> {
-    let c = cfg();
-    c.on.then_some(c.min_kv)
+    Some(MIN_KV)
 }
 
 fn dptr(
@@ -237,7 +206,7 @@ pub(crate) fn decode_rows_sel(
     }
     let n_rep = h / kvh;
     let rows_per = (GMAX / n_rep).max(1);
-    let chunk = cfg().chunk;
+    let chunk = CHUNK;
     let q = q.contiguous()?;
     let stream = dev.cuda_stream();
     let (q_ptr, k_ptr, v_ptr) = (dptr(&q, &stream)?, dptr(k, &stream)?, dptr(v, &stream)?);
@@ -375,7 +344,7 @@ pub(crate) fn decode_partial(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams)
     let (_, h, m, _) = q.dims4()?;
     let (_, kvh, n, _) = k.dims4()?;
     let n_rep = h / kvh;
-    let chunk = cfg().chunk;
+    let chunk = CHUNK;
     let nchunks = n.div_ceil(chunk);
     let q = q.contiguous()?;
     let stream = dev.cuda_stream();

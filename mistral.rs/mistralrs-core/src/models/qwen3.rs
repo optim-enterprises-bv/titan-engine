@@ -49,13 +49,6 @@ const FLASH_ROWS: usize = 4096;
 /// Tokens per MLP pass of a long prompt (gate, up and their product are `rows x intermediate` each).
 const MLP_ROWS: usize = 4096;
 
-/// titan: qwen3 prompt passes on the cuda-oxide flash-prefill kernels (head dim 128, query heads zero-padded to 8 per
-/// KV head): no `rows x kv` mask and no eager score chunks. `TITAN_QWEN3_FLASH=0` keeps the eager path; the kernels
-/// also follow `TITAN_ATTN_FLASH_PREFILL` / `_MIN` (prompts under 1024 keys stay eager, exact as before).
-fn flash_on() -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_QWEN3_FLASH", true))
-}
 
 /// The additive causal prompt mask (rows, past + rows) built on `device` (key j of row i visible iff j <= past + i,
 /// and j > past + i - window when `window` is set): CausalMasker's values without its host loop.
@@ -424,7 +417,7 @@ impl DecoderLayer {
         let rows = normed.dim(1)?;
         // titan: a long prompt's MLP in passes of MLP_ROWS tokens (the gate / up / product transients are
         // rows x intermediate each); under that, one pass as before
-        let xs = if rows > MLP_ROWS && flash_on() {
+        let xs = if rows > MLP_ROWS {
             let mut out = Vec::with_capacity(rows.div_ceil(MLP_ROWS));
             for c0 in (0..rows).step_by(MLP_ROWS) {
                 out.push(self.mlp.forward(&normed.narrow(1, c0, MLP_ROWS.min(rows - c0))?)?);
@@ -626,7 +619,6 @@ impl Model {
         // titan: a prompt that takes the flash-prefill kernels builds no rows x kv mask; CUDA layers get CausalFlash
         // (their attention runs the kernels), any other layer a mask built once on its device
         let flash = rows > 1
-            && flash_on()
             && !crate::using_flash_attn()
             && self.layers.iter().all(|l| l.self_attn.paged_attn.is_none())
             && matches!(xs.dtype(), DType::F16 | DType::BF16)
