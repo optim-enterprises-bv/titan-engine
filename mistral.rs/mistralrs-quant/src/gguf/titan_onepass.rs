@@ -1,4 +1,4 @@
-//! `TITAN_CPU_ONEPASS`: a MoE layer's CPU misses as one host pass. For each missed (token, expert) task the CPU runs
+//! A MoE layer's CPU misses as one host pass. For each missed (token, expert) task the CPU runs
 //! gate/up, SwiGLU (candle's formula with the host's `exp`), the q8_1 requantization (the GPU kernel's layout and
 //! rounding) and down, with no GPU round trip between the projections. Only the SiLU's `exp` differs from the GPU,
 //! so an expert's output may move by a rounding step when it moves between the GPU and the CPU (the policy since
@@ -121,7 +121,7 @@ impl TieredExperts {
 }
 
 impl TieredExperts {
-    /// `TITAN_CPU_ONEPASS` without the doorbell: one routing-id sync (plus the input fetch when something misses),
+    /// The one-pass path without the doorbell: one routing-id sync (plus the input fetch when something misses),
     /// every GPU launch of the layer ahead of the CPU pass, then the down rows uploaded over the GPU's zeros.
     #[allow(clippy::type_complexity)]
     pub(super) fn forward_onepass_sync(

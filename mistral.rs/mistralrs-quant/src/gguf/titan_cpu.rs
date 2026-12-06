@@ -1223,14 +1223,13 @@ unsafe fn chunk_sumi_vnni(bits: u32, q: &[u8]) -> i32 {
 }
 
 /// Whether the CPU twin's integer dots use AVX-VNNI (vpdpbusd) instead of AVX2 maddubs + madd:
-/// the CPU has `avxvnni` and `TITAN_CPU_VNNI` is not `0`. Decided once per process. Both give the
+/// the CPU has `avxvnni`. Decided once per model. Both give the
 /// same integers, so the choice never changes an output bit, only the speed.
 pub fn vnni() -> bool {
-    // per model (`[models.titan.env] TITAN_CPU_VNNI`); was decided once for the process
     static STATE: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
     *STATE.get_or_init(|| {
         let detected = std::arch::is_x86_feature_detected!("avx2") && std::arch::is_x86_feature_detected!("avxvnni");
-        let on = detected && crate::titan_cfg::flag("TITAN_CPU_VNNI", true);
+        let on = detected;
         tracing::info!("titan cpu twin: integer dot {} (avxvnni detected: {detected})", if on { "AVX-VNNI" } else { "AVX2" });
         on
     })

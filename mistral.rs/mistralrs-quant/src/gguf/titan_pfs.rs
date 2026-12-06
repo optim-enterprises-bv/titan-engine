@@ -1,15 +1,12 @@
-//! titan-engine: prefill expert streaming (`TITAN_PFS=1`). A tiered MoE layer of a prompt chunk with at
-//! least `TITAN_PFS_MIN_ROWS` rows (default 128) computes every routed expert on the GPU: residents from
-//! their slots, the rest from a staging ring the non-resident experts stream through in a fixed order
-//! (layer 0..L, gate/up/down, expert id ascending) on a copy stream, so the next layers' experts arrive
-//! while this layer computes. With the slot-map GEMV both halves give the CPU twin's output bit for bit.
-//! The kernel is llama.cpp's grouped MMQ by default (`TITAN_PFS_KERNEL=gemv` for the slot-map GEMV).
-//! Ring: `TITAN_PFS_RING_MIB` (default 400) of device buffers, one projection's non-resident experts each,
-//! allocated at the first streamed layer from what is free above `TITAN_PFS_HEADROOM_MIB` (default 1024)
-//! plus `TITAN_PFS_TASK_KIB` (default 32) per routed (token, expert) task, and freed by the next non-streamed tiered forward, so decode sees exactly the static placement.
-//! Owned host experts are page-locked in place (cuMemHostRegister); mapped ones (`TITAN_TIERED_MMAP=1`) are
-//! copied through pinned bounce buffers by helper threads first. `TITAN_PFS_SHARE=f` streams only the
-//! hottest share f of each tensor's non-resident experts (profile order); the CPU twin serves the rest.
+//! titan-engine: prefill expert streaming. A tiered MoE layer of a prompt chunk with at least `MIN_ROWS` rows
+//! computes every routed expert on the GPU: residents from their slots, the rest from a staging ring the
+//! non-resident experts stream through in a fixed order (layer 0..L, gate/up/down, expert id ascending) on a copy
+//! stream, so the next layers' experts arrive while this layer computes. The kernel is llama.cpp's grouped MMQ.
+//! Ring: `RING_MIB` of device buffers, one projection's non-resident experts each, allocated at the first
+//! streamed layer from what is free above `HEADROOM_MIB` plus `TASK_KIB` per routed (token, expert) task, and
+//! freed by the next non-streamed tiered forward, so decode sees exactly the static placement. Owned host experts
+//! are page-locked once (`pin_host`); mapped ones (`TITAN_TIERED_MMAP=1`) are copied through pinned bounce buffers
+//! by helper threads first.
 
 use candle_core::{
     cuda::{
@@ -23,18 +20,19 @@ use std::sync::{mpsc, Arc, Condvar, Mutex, OnceLock, Weak};
 
 use super::titan_tiered::NOT_RESIDENT;
 
-const DEFAULT_MIN_ROWS: usize = 128;
-const DEFAULT_RING_MIB: usize = 400;
-const DEFAULT_HEADROOM_MIB: usize = 1024;
-/// Headroom per (token, expert) task on top (`TITAN_PFS_TASK_KIB`, 256 KiB per token at top-8): the
+const MIN_ROWS: usize = 128;
+const RING_MIB: usize = 400;
+/// Headroom kept free next to the ring (the MoE plan set 768).
+const HEADROOM_MIB: usize = 768;
+/// Headroom per (token, expert) task on top (256 KiB per token at top-8): the
 /// chunk's activations still to be allocated.
-const DEFAULT_TASK_KIB: usize = 32;
-/// Headroom per token of the prompt's KV room on top (`TITAN_PFS_CTX_KIB`): long-context attention
+const TASK_KIB: usize = 32;
+/// Headroom per token of the prompt's KV room on top: long-context attention
 /// temporaries (a 28k prompt ran with 1 staging buffer where 4 ran out of memory).
 const DEFAULT_CTX_KIB: usize = 10;
 /// An F8E4M3 KV cache (TITAN_KV_FP8) is attended in fixed-size tiles (`flash_prefill::attend_host_tiles`): its long-context
 /// temporaries do not grow with the context, so the per-token headroom is 0.
-fn ctx_kib_default() -> usize {
+fn ctx_kib() -> usize {
     if crate::titan_cfg::flag("TITAN_KV_FP8", false) { 0 } else { DEFAULT_CTX_KIB }
 }
 static CONTEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -48,7 +46,7 @@ const MAX_ENTRIES: usize = 64;
 const BOUNCE_BUFS: usize = 8;
 const BOUNCE_BYTES: usize = 16 << 20;
 /// Helper threads per bounce copy.
-const DEFAULT_COPY_THREADS: usize = 4;
+const COPY_THREADS: usize = 4;
 const PAGE: usize = 4096;
 /// Slack after each staging buffer: MMQ tiles may read past a buffer's last expert.
 const ENTRY_PAD: usize = 64 << 10;
@@ -56,12 +54,9 @@ const ENTRY_PAD: usize = 64 << 10;
 static FILES: Mutex<Vec<(usize, usize, Arc<std::fs::File>)>> = Mutex::new(Vec::new());
 
 /// Mapped host experts of `path` (mapped at `base`, `len` bytes) are staged with large aligned O_DIRECT reads of the
-/// file instead of page-faulting the map (`TITAN_PFS_DIRECT=0` keeps the faults).
+/// file instead of page-faulting the map.
 pub fn register_file(base: usize, len: usize, path: &std::path::Path) {
     use std::os::unix::fs::OpenOptionsExt;
-    if !crate::titan_cfg::flag("TITAN_PFS_DIRECT", true) {
-        return;
-    }
     match std::fs::OpenOptions::new().read(true).custom_flags(libc::O_DIRECT).open(path) {
         Ok(f) => FILES.lock().unwrap().push((base, len, Arc::new(f))),
         Err(e) => tracing::warn!("titan pfs: O_DIRECT open of {} failed ({e}); mapped experts page-fault in", path.display()),
@@ -71,28 +66,13 @@ pub fn register_file(base: usize, len: usize, path: &std::path::Path) {
 /// Projection order within a layer: the order the MoE forward calls them in.
 const PROJS: [&str; 3] = ["gate", "up", "down"];
 
-fn env_usize(name: &str, default: usize) -> usize {
-    crate::titan_cfg::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-}
 
-pub(crate) fn enabled() -> bool {
-    static ON: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| crate::titan_cfg::flag("TITAN_PFS", false))
-}
 
 pub(crate) fn min_rows() -> usize {
-    static N: crate::titan_cfg::GenCell<usize> = crate::titan_cfg::GenCell::new();
-    *N.get_or_init(|| env_usize("TITAN_PFS_MIN_ROWS", DEFAULT_MIN_ROWS).max(1))
+    MIN_ROWS
 }
 
 
-/// Streamed layers run llama.cpp's grouped MMQ (Q4_K/Q5_K/Q6_K; tensors of other dtypes take the GEMV).
-/// `TITAN_PFS_KERNEL=gemv`: the slot-map GEMV instead, bit-identical to the CPU twin but ~3x slower; MMQ's
-/// int8 tiles round differently from both.
-pub(crate) fn mmq() -> bool {
-    static ON: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| crate::titan_cfg::var("TITAN_PFS_KERNEL").map_or(true, |v| v != "gemv"))
-}
 
 fn timing_on() -> bool {
     static ON: crate::titan_cfg::GenCell<bool> = crate::titan_cfg::GenCell::new();
@@ -207,10 +187,7 @@ pub(crate) fn register<'a>(
     let Some(proj) = PROJS.iter().position(|p| *p == proj) else {
         return Ok(None);
     };
-    // With MMQ an all-resident tensor streams nothing but still runs its prefill as grouped MMQ.
-    if staged.is_empty() && !mmq() {
-        return Ok(None);
-    }
+    // an all-resident tensor streams nothing but still runs its prefill as grouped MMQ
     let mut order = staged.to_vec();
     order.sort_unstable();
     let mut stage_index = vec![NOT_RESIDENT; num_experts];
@@ -346,7 +323,7 @@ fn run_worker(ctx: Arc<CudaContext>, copy: Arc<CudaStream>, rx: mpsc::Receiver<J
     }
     let mut bounce: Vec<Bounce> = Vec::new();
     let mut next = 0usize;
-    let threads = env_usize("TITAN_PFS_COPY_THREADS", DEFAULT_COPY_THREADS).max(1);
+    let threads = COPY_THREADS;
     while let Ok(job) = rx.recv() {
         let r = issue(&ctx, &copy, &job, &mut bounce, &mut next, threads, &timed);
         let ev = match r {
@@ -590,27 +567,28 @@ fn free_bytes(ctx: &Arc<CudaContext>) -> usize {
     free + get(CU_MEMPOOL_ATTR_RESERVED_MEM_CURRENT).saturating_sub(get(CU_MEMPOOL_ATTR_USED_MEM_CURRENT))
 }
 
-/// `TITAN_PFS_MIN_RING`: staging buffers a prompt pass should get before it falls back to the CPU twin (default 4).
+/// Staging buffers a prompt pass should get before it falls back to the CPU twin.
+const MIN_RING: usize = 4;
 fn min_ring() -> usize {
-    env_usize("TITAN_PFS_MIN_RING", 4).clamp(1, MAX_ENTRIES)
+    MIN_RING
 }
 
 /// VRAM a prompt pass of `tasks` (rows x top-k per streamed forward) needs free for its staging ring: the headroom
-/// `allocate` keeps plus `TITAN_PFS_MIN_RING` buffers. `None` when streaming is off, nothing is registered, or a ring
+/// `allocate` keeps plus `MIN_RING` buffers. `None` when nothing is registered, or a ring
 /// is already allocated. The caller (the model's `ensure_kv_room`) moves experts to the CPU when this does not fit,
 /// so a long prompt streams instead of running every non-resident expert on the CPU twin (6x slower: 500 vs 3000
 /// tok/s on Qwen3.6-35B with a 1.5 GiB reserve).
 pub(crate) fn ring_room(tasks: usize) -> Option<usize> {
-    if !enabled() || RING.lock().unwrap().is_some() {
+    if RING.lock().unwrap().is_some() {
         return None;
     }
     let entry_bytes = REGISTRY.lock().unwrap().iter().filter_map(|w| w.upgrade()).map(|s| s.bytes).max()?;
     if entry_bytes == 0 {
         return None;
     }
-    let headroom = (env_usize("TITAN_PFS_HEADROOM_MIB", DEFAULT_HEADROOM_MIB) << 20) + tasks * (env_usize("TITAN_PFS_TASK_KIB", DEFAULT_TASK_KIB) << 10)
-        + CONTEXT.load(std::sync::atomic::Ordering::Relaxed) * (env_usize("TITAN_PFS_CTX_KIB", ctx_kib_default()) << 10);
-    let want = ((env_usize("TITAN_PFS_RING_MIB", DEFAULT_RING_MIB) << 20) / entry_bytes).clamp(1, min_ring());
+    let headroom = (HEADROOM_MIB << 20) + tasks * (TASK_KIB << 10)
+        + CONTEXT.load(std::sync::atomic::Ordering::Relaxed) * (ctx_kib() << 10);
+    let want = ((RING_MIB << 20) / entry_bytes).clamp(1, min_ring());
     Some(headroom + want * (entry_bytes + ENTRY_PAD))
 }
 
@@ -624,9 +602,9 @@ fn allocate(dev: &CudaDevice, tasks: usize) -> Result<Option<Ring>> {
     let stream = dev.cuda_stream();
     let ctx = stream.context().clone();
     ctx.bind_to_thread().w()?;
-    let want = (env_usize("TITAN_PFS_RING_MIB", DEFAULT_RING_MIB) << 20) / entry_bytes;
-    let headroom = (env_usize("TITAN_PFS_HEADROOM_MIB", DEFAULT_HEADROOM_MIB) << 20) + tasks * (env_usize("TITAN_PFS_TASK_KIB", DEFAULT_TASK_KIB) << 10)
-        + CONTEXT.load(std::sync::atomic::Ordering::Relaxed) * (env_usize("TITAN_PFS_CTX_KIB", ctx_kib_default()) << 10);
+    let want = (RING_MIB << 20) / entry_bytes;
+    let headroom = (HEADROOM_MIB << 20) + tasks * (TASK_KIB << 10)
+        + CONTEXT.load(std::sync::atomic::Ordering::Relaxed) * (ctx_kib() << 10);
     let free = free_bytes(&ctx);
     let fit = free.saturating_sub(headroom) / (entry_bytes + ENTRY_PAD);
     let n = want.min(fit).clamp(0, MAX_ENTRIES);

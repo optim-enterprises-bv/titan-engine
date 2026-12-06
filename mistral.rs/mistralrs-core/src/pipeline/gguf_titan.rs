@@ -229,10 +229,6 @@ fn auto_settings(arch: &str, paths: &dyn ModelPaths, device: &Device, max_seq_le
         // a prompt borrows expert slots for its staging ring and gives them back in place for decode, so the reserve
         // only covers decode: Qwen4-35B 1024 vs 3072 hit 95.8 vs 89.5%, 109k/129k prompts ran
         put("TITAN_TIERED_RESERVE_MIB", "1024");
-        put("TITAN_PFS", "1");
-        put("TITAN_PFS_HEADROOM_MIB", "768");
-        put("TITAN_DOORBELL", "1");
-        put("TITAN_CPU_ONEPASS", "1");
         let dir = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let candidates = [
             std::path::PathBuf::from(format!("{}.expert-profile.txt", first.display())),

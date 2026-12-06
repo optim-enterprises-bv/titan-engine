@@ -449,9 +449,7 @@ impl GgufMatMul {
         if let QMatMul::QTensor(q) = &self.w {
             if q.device().is_cuda() && fast_mmq::supports_llama_mmq(q.dtype()) {
                 let flat_batch = a.dims()[..a.dims().len().saturating_sub(1)].iter().product::<usize>();
-                // IQ2_XS / IQ2_XXS mmvq costs ~4x their MMQ at 5 rows (27B verify, nsys)
-                let mmq_small = matches!(q.dtype(), GgmlDType::IQ2XS | GgmlDType::IQ2XXS);
-                if flat_batch > if mmq_small { mmvq_max_batch() } else { iq_mmvq_max_batch() } {
+                if flat_batch > MMVQ_MAX_BATCH {
                     return fast_mmq::llama_fmt_plain(q, a);
                 }
                 return Ok(None);
@@ -469,18 +467,8 @@ impl GgufMatMul {
             unreachable!("uses_fast_mmvq() requires QTensor weights")
         };
 
-        // Tall-skinny matrices (ncols small, nrows large) starve the matrix-vector kernel: its
-        // block is (32, nwarps) and one block handles one row, so with ncols=5120 there is only
-        // 20 quant-blocks of work for 128 threads and most of them idle. Those measured ~220 GB/s
-        // against ~620 GB/s for the wide FFN matrices. Send them to the GEMM kernel instead.
-        let ncols_w = q.shape().dims2()?.1;
-        let tall_skinny = ncols_w <= mmq_small_cols();
-
-        // Small batches: MMVQ (decode kernel). Larger, or tall-skinny at any batch: MMQ (the GEMM kernel).
-        // Tall-skinny small batches used to return None here, which sent them to the f32-activation candle
-        // path: the opposite of what TITAN_MMQ_SMALL_COLS is for.
-        let ceiling = mmvq_max_batch();
-        if flat_batch <= ceiling && !tall_skinny {
+        // small batches: MMVQ (decode kernel); larger: MMQ (the GEMM kernel)
+        if flat_batch <= MMVQ_MAX_BATCH {
             return Ok(Some(fast_mmvq::plain(q, a)?));
         }
         Ok(Some(fast_mmq::plain(q, a)?))
@@ -638,12 +626,8 @@ impl QuantMethod for GgufMatMul {
                 && candle_core::quantized::cuda::direct_bf16_mmvq(q.dtype())
             {
                 // tagged with its input: the next projection of the same activation reuses the quantization
-                let x = if fast_mmvq::share_q8_1() {
-                    let tag = format!("{:?}/{:?}/{}/{:?}", a.id(), a.dtype(), a.layout().start_offset(), a.dims());
-                    candle_core::quantized::fast_mmvq::with_q8_tag(tag, || self.w.forward(a))?
-                } else {
-                    self.w.forward(a)?
-                };
+                let tag = format!("{:?}/{:?}/{}/{:?}", a.id(), a.dtype(), a.layout().start_offset(), a.dims());
+                let x = candle_core::quantized::fast_mmvq::with_q8_tag(tag, || self.w.forward(a))?;
                 return self.add_bias(x);
             }
         }
@@ -1354,46 +1338,4 @@ mod tests {
 /// One or two rows use the matrix-vector kernel; from 3 rows up the GEMM is cheaper per token
 /// (mmvq walks the rows, so a batch of 8 cost 7x a batch of 1 and gave 1.2x the tokens).
 #[cfg(feature = "cuda")]
-const DEFAULT_MMVQ_MAX_BATCH: usize = 2;
-/// candle's mmvq kernels take at most 8 columns
-const IQ_MMVQ_MAX_COLS: usize = 8;
-
-/// Decode batch ceiling for the matrix-vector (mmvq) kernel. Above it the matrix-matrix kernel
-/// (mmq, llama.cpp's GEMM port) is used. mmvq has no real batching - it walks the rows - so with
-/// several concurrent sequences a GEMM is cheaper per token. `TITAN_MMVQ_MAX_BATCH` overrides.
-#[cfg(feature = "cuda")]
-/// `TITAN_IQ_MMVQ_MAX_BATCH`: widest batch the llama-format (IQ / FP4) weights keep on candle's mmvq (at most 8);
-/// their MMQ port runs a 5-row verify at a third of the bandwidth. Default: `TITAN_MMVQ_MAX_BATCH`.
-fn iq_mmvq_max_batch() -> usize {
-    static N: crate::titan_cfg::GenCell<usize> = crate::titan_cfg::GenCell::new();
-    *N.get_or_init(|| {
-        crate::titan_cfg::var("TITAN_IQ_MMVQ_MAX_BATCH")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .map_or_else(mmvq_max_batch, |n| n.min(IQ_MMVQ_MAX_COLS))
-    })
-}
-
-fn mmvq_max_batch() -> usize {
-    static N: crate::titan_cfg::GenCell<usize> = crate::titan_cfg::GenCell::new();
-    *N.get_or_init(|| {
-        crate::titan_cfg::var("TITAN_MMVQ_MAX_BATCH")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(DEFAULT_MMVQ_MAX_BATCH)
-    })
-}
-
-/// `TITAN_MMQ_SMALL_COLS` (default 0 = off): matvecs whose contraction length is at most this are
-/// sent to the GEMM kernel (mmq) even at batch 1, because the matrix-vector kernel idles most of its
-/// 128 threads on tall-skinny shapes.
-#[cfg(feature = "cuda")]
-fn mmq_small_cols() -> usize {
-    static N: crate::titan_cfg::GenCell<usize> = crate::titan_cfg::GenCell::new();
-    *N.get_or_init(|| {
-        crate::titan_cfg::var("TITAN_MMQ_SMALL_COLS")
-            .ok()
-            .and_then(|v| v.trim().parse::<usize>().ok())
-            .unwrap_or(0)
-    })
-}
+const MMVQ_MAX_BATCH: usize = 2;

@@ -534,19 +534,6 @@ fn fused_qkv_launcher(input_ty: DType, dtype: GgmlDType) -> Option<FusedQkvLaunc
     }
 }
 
-/// Compute `w @ xs^T` where `w` is a Q8_1-quantizable GGUF weight tensor and
-/// `xs` is a contiguous BF16 / F16 / F32 activation on the same CUDA device.
-///
-/// The product of the leading input dimensions must be in `1..=8`.
-///
-/// Output has the same leading dimensions as `xs` with the last axis replaced
-/// by `w.shape().dims2()?.0` (nrows of the weight).
-///
-/// The output dtype matches the input dtype (BF16 → BF16, F16 → F16, F32 → F32).
-/// `TITAN_SHARE_Q8` (default on): consecutive matvecs of one input share its Q8_1 quantization.
-pub(crate) fn share_q8_1() -> bool {
-    crate::titan_cfg::flag("TITAN_SHARE_Q8", true)
-}
 
 pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
@@ -555,18 +542,12 @@ pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
     if !supports_plain(dtype) {
         candle_core::bail!("fast_mmvq: unsupported quant dtype {dtype:?}");
     }
-    // Q3_K decode matvecs run our own cuda-oxide rows kernel instead of the nvcc twin - the copy
-    // that can be rebuilt and tuned in-tree. The decision now comes from one place
-    // (`titan_cfg::q3k_rows_enabled`): an explicit TITAN_Q3K_ROWS wins, else the measured route row
-    // for this device, else the generic path. See titan-variants/specs/route-5080.toml.
-    // TITAN_ROWS_ALL=1 widens it to q4_0..q6_k as well. Measured neutral-to-worse (28.8 vs 29.2
-    // tok/s at 700 tokens), so it defaults off: the verify step's 2x is NOT the Q4_K per-row
-    // launches, it is that the verify forward issues ~330 single-row matvecs per step.
+    // Q3_K decode matvecs run the cuda-oxide rows kernel where the measured route row for this device says so
+    // (`titan_cfg::q3k_rows_enabled`, titan-variants/specs/route-5080.toml), else the generic path
     #[cfg(feature = "cuda")]
-    if crate::titan_cfg::q3k_rows_enabled(&w.device())
+    if dtype == GgmlDType::Q3K
+        && crate::titan_cfg::q3k_rows_enabled(&w.device())
         && w.device().is_cuda()
-        && (dtype == GgmlDType::Q3K
-            || crate::titan_cfg::flag("TITAN_ROWS_ALL", false))
         && super::mmvq_rows::supports(w, xs)
     {
         return super::mmvq_rows::plain_rows(w, xs);
@@ -618,7 +599,7 @@ pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
     let mut workspace = workspace_ensure(&dev, scratch_bytes, &stream)?;
     // the quantization of this very input may already be in the slot (the previous projection of it)
     let tag: Q1Tag = (xs.id(), xs.dtype(), xs_offset, xs.dims().to_vec());
-    let quantize = !share_q8_1() || workspace.slot.tag.as_ref() != Some(&tag);
+    let quantize = workspace.slot.tag.as_ref() != Some(&tag);
     workspace.slot.tag = Some(tag);
     let (scratch_ptr, _scratch_guard) = workspace.ptr_mut();
     let scratch_ptr = scratch_ptr as *mut std::ffi::c_void;

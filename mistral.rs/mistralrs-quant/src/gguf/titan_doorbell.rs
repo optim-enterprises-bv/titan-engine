@@ -1,9 +1,8 @@
-//! `TITAN_DOORBELL=1`: a MoE layer's CPU misses without a host sync. A one-block kernel copies the routing ids (and
-//! any lookahead predictions) and the q8_1 expert input into pinned, mapped host memory and bumps a sequence word
-//! there; the decode thread queues a job for the `titan-doorbell` thread and goes on launching. That thread spins on
-//! the word, computes the misses (`titan_onepass`, or gate/up then down with the GPU's SwiGLU in between when
-//! `TITAN_CPU_ONEPASS=0`), writes the rows into mapped memory and answers with the sequence number. On the GPU a
-//! one-thread kernel waits for the answer and a scatter kernel copies the rows into the expert output. The GPU runs
+//! A MoE layer's CPU misses without a host sync. A one-block kernel copies the routing ids and the q8_1 expert input
+//! into pinned, mapped host memory and bumps a sequence word there; the decode thread queues a job for the
+//! `titan-doorbell` thread and goes on launching. That thread spins on the word, computes the misses in one pass
+//! (`titan_onepass`), writes the rows into mapped memory and answers with the sequence number. On the GPU the
+//! collect kernel waits for the answer and copies the rows into the expert output. The GPU runs
 //! the resident experts meanwhile, and the decode thread never waits on the GPU inside the layer.
 //! One set of buffers serves every layer: the stream orders a layer's publish after the previous layer's scatter,
 //! and the host thread takes jobs in queue order. Kernel arguments are fixed pointers (the sequence number lives in

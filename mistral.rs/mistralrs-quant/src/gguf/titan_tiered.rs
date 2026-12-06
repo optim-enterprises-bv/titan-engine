@@ -28,10 +28,10 @@ use crate::utils::slice_ptr;
 /// Prefill streaming of the non-resident experts (`titan_pfs`).
 #[path = "titan_tiered_pfs.rs"]
 mod pfs;
-/// One CPU pass per missed expert (`TITAN_CPU_ONEPASS`).
+/// One CPU pass per missed expert.
 #[path = "titan_onepass.rs"]
 mod onepass;
-/// Mapped-memory doorbell for the CPU misses (`TITAN_DOORBELL`).
+/// Mapped-memory doorbell for the CPU misses.
 #[path = "titan_doorbell.rs"]
 pub mod doorbell;
 
@@ -542,10 +542,8 @@ impl TieredExperts {
             pin: None,
             planned: num_resident,
         };
-        {
-            if let HostStore::Owned(v) = &me.host {
-                me.pin = titan_pfs::pin_host(dev, v)?;
-            }
+        if let HostStore::Owned(v) = &me.host {
+            me.pin = titan_pfs::pin_host(dev, v)?;
         }
         {
             let cold = &me.order[num_resident..];
