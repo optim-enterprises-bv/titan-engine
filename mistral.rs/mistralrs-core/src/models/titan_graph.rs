@@ -19,7 +19,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
-use candle_core::cuda_backend::cudarc::driver::{result, sys, CudaStream, DevicePtr};
+use candle_core::cuda_backend::cudarc::driver::{sys, CudaStream, DevicePtr};
 use candle_core::cuda_backend::{CudaStorage, CudaStorageSlice};
 use candle_core::{Device, Result, Storage, Tensor};
 
@@ -135,13 +135,13 @@ fn graph_mem(stream: &Arc<CudaStream>) -> (u64, u64) {
     (used, reserved)
 }
 
-fn copy_into(stream: &Arc<CudaStream>, src: &Tensor, dst: &Tensor) -> Result<()> {
+fn copy_into(dev: &candle_core::cuda_backend::CudaDevice, src: &Tensor, dst: &Tensor) -> Result<()> {
     if src.shape() != dst.shape() || src.dtype() != dst.dtype() {
         candle_core::bail!("titan graphs: input {:?} {:?} vs slot {:?} {:?}", src.shape(), src.dtype(), dst.shape(), dst.dtype());
     }
     let (s, n) = cuda_parts(src)?;
     let (d, _) = cuda_parts(dst)?;
-    unsafe { result::memcpy_dtod_async(d, s, n, stream.cu_stream()) }.map_err(candle_core::Error::wrap)
+    dev.copy_dtod_raw(d, s, n)
 }
 
 impl SegmentGraphs {
@@ -192,7 +192,7 @@ impl SegmentGraphs {
             Some(State::Ready(seg)) => {
                 for (t, slot) in owned.iter().zip(&seg.slots) {
                     if dptr(t)? != dptr(slot)? {
-                        copy_into(&stream, t, slot)?;
+                        copy_into(&dev, t, slot)?;
                         inner.copies += 1;
                     }
                 }
@@ -221,7 +221,7 @@ impl SegmentGraphs {
                         slots.push(t.clone());
                     } else {
                         let s = Tensor::zeros(t.shape(), t.dtype(), t.device())?;
-                        copy_into(&stream, t, &s)?;
+                        copy_into(&dev, t, &s)?;
                         slots.push(s);
                     }
                 }
@@ -243,7 +243,7 @@ impl SegmentGraphs {
                                     candle_core::bail!("titan graphs: {} outputs, warm-up had {}", o.len(), bufs.len());
                                 }
                                 for (t, b) in o.iter().zip(&bufs) {
-                                    copy_into(&stream, &t.contiguous()?, b)?;
+                                    copy_into(&dev, &t.contiguous()?, b)?;
                                 }
                                 Ok(())
                             });

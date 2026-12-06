@@ -1,45 +1,19 @@
-//! Context lookup drafting (`TITAN_LOOKUP`, on by default next to MTP): the tokens that followed the latest earlier
+//! Context lookup drafting (next to MTP): the tokens that followed the latest earlier
 //! occurrence of a sequence's last tokens, verified like an MTP draft. An agent re-emits much of what its context
 //! holds (file contents, edits, tool output); there most of such a draft is accepted, several tokens per step.
 
-/// Default `TITAN_LOOKUP_MIN`: shortest suffix that has to recur before its continuation is proposed.
-const DEFAULT_MIN_NGRAM: usize = 3;
+/// Shortest suffix that has to recur before its continuation is proposed.
+const MIN_NGRAM: usize = 3;
 /// Longest suffix compared: among matches, the longest one wins, then the latest.
 const MAX_NGRAM: usize = 8;
 
-struct Cfg {
-    on: bool,
-    min_ngram: usize,
-}
-
-fn cfg() -> &'static Cfg {
-    static C: mistralrs_quant::titan_cfg::GenCell<Cfg> = mistralrs_quant::titan_cfg::GenCell::new();
-    C.get_or_init(|| {
-        let on = mistralrs_quant::titan_cfg::flag("TITAN_LOOKUP", true);
-        let min_ngram = mistralrs_quant::titan_cfg::var("TITAN_LOOKUP_MIN")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(DEFAULT_MIN_NGRAM)
-            .clamp(1, MAX_NGRAM);
-        if on {
-            tracing::info!("titan lookup: context lookup drafts from {min_ngram}-token matches");
-        }
-        Cfg { on, min_ngram }
-    })
-}
-
-pub(crate) fn enabled() -> bool {
-    cfg().on
-}
-
 /// Up to `max_len` tokens that followed the best earlier match of the end of `toks`, empty when nothing recurs.
 pub(crate) fn draft(toks: &[u32], max_len: usize) -> Vec<u32> {
-    let c = cfg();
     let len = toks.len();
-    if !c.on || max_len == 0 || len <= c.min_ngram {
+    if max_len == 0 || len <= MIN_NGRAM {
         return Vec::new();
     }
-    let min = c.min_ngram;
+    let min = MIN_NGRAM;
     let tail = &toks[len - min..];
     let (mut best_end, mut best_n) = (0, 0);
     // `end`: one past a candidate match, where its continuation starts; the suffix itself (end == len) is excluded

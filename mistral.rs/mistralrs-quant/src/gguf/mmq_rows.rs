@@ -28,7 +28,7 @@ const MAX_SEGMENTS: usize = 32;
 pub const MAX_COLS: usize = 8;
 /// MMQ's stream-k launch policy: one block per tile when the tiles fill this share of the last wave.
 const TILE_EFFICIENCY_PERCENT: usize = 90;
-/// Columns up to which `fast_mmq` takes these kernels (`TITAN_MMQ_ROWS`, 0 disables), and the fewest weight rows:
+/// Columns up to which `fast_mmq` takes these kernels and the fewest weight rows:
 /// past 3 columns, or below ~4k rows (too few warps to fill the GPU), MMQ's tensor cores win (L2-cold, sm_120).
 const DEFAULT_MAX_COLS: usize = 3;
 const MIN_ROWS: usize = 4096;
@@ -49,10 +49,8 @@ const KB_PER_STAGE: usize = 2;
 static MAX_COLS_OVERRIDE: AtomicUsize = AtomicUsize::new(usize::MAX);
 
 fn max_cols() -> usize {
-    // per model: a OnceLock kept the first model's value for the whole process
-    static N: crate::titan_cfg::GenCell<usize> = crate::titan_cfg::GenCell::new();
     match MAX_COLS_OVERRIDE.load(Ordering::Relaxed) {
-        usize::MAX => *N.get_or_init(|| crate::titan_cfg::num("TITAN_MMQ_ROWS", DEFAULT_MAX_COLS).min(MAX_COLS)),
+        usize::MAX => DEFAULT_MAX_COLS.min(MAX_COLS),
         n => n,
     }
 }

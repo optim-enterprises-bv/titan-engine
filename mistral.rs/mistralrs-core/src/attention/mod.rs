@@ -256,32 +256,13 @@ fn gqa_grouped_sdpa(
     }
 }
 
-/// `TITAN_ATTN_NOCOPY`: how a CUDA GQA decode row (one query row, no mask tensor) below
-/// `TITAN_ATTN_NOCOPY_MAX` keys (default `GQA_GROUPED_MIN_KV`) runs the cuBLASLt attention.
-/// - `0`: `repeat_kv` K and V to all query heads, then a transposed copy of the expanded V (three
-///   copies of `heads x kv_len x head_dim` per layer and step, the old path);
-/// - `1`: the same two cuBLASLt GEMMs per query head on the same operands, read per KV head
-///   through a batch stride of 0; only the 2-KV-head V is transposed (1/n_rep of one old copy);
-/// - `2`: one GEMM per KV head with its query heads as the rows (no copy at all, the V GEMM without a
-///   transpose); a different GEMM shape, so not bit-identical to `0`;
-/// - `3` (default): mode 1 run with the cuBLASLt algorithm picked for the old all-heads batch (mode 1's own
-///   pick for a batch of `n_rep` with stride 0 can differ, e.g. in split-K, and round differently).
-#[cfg(feature = "cuda")]
-fn nocopy_mode() -> (u8, usize) {
-    static M: mistralrs_quant::titan_cfg::GenCell<(u8, usize)> = mistralrs_quant::titan_cfg::GenCell::new();
-    *M.get_or_init(|| {
-        let mode = mistralrs_quant::titan_cfg::var("TITAN_ATTN_NOCOPY").ok().and_then(|v| v.parse().ok()).unwrap_or(3);
-        let max = mistralrs_quant::titan_cfg::var("TITAN_ATTN_NOCOPY_MAX")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(GQA_GROUPED_MIN_KV);
-        tracing::info!("titan attention: GQA decode nocopy mode {mode} below {max} keys");
-        (mode, max)
-    })
-}
+/// A CUDA GQA decode row (one query row, no mask tensor) below `GQA_GROUPED_MIN_KV` keys runs the cuBLASLt
+/// attention without `repeat_kv`: the two GEMMs per query head on the same operands, read per KV head through a
+/// batch stride of 0 (only the KV heads' V is transposed), with the algorithm cuBLASLt picks for the all-heads
+/// batch so the rounding matches it.
 
 /// The cuBLASLt eager attention of `run_attention_noflash` for one query row of a GQA layer
-/// without `repeat_kv` (see `nocopy_mode`). `None` where it does not apply: the caller runs the
+/// without `repeat_kv`. `None` where it does not apply: the caller runs the
 /// old path.
 #[cfg(feature = "cuda")]
 fn gqa_decode_nocopy(
@@ -292,9 +273,9 @@ fn gqa_decode_nocopy(
     sdpa_params: &SdpaParams,
     causal: bool,
 ) -> Result<Option<Tensor>> {
-    let (mode, max_kv) = nocopy_mode();
+    let max_kv = GQA_GROUPED_MIN_KV;
     let n_rep = sdpa_params.n_kv_groups;
-    if mode == 0 || n_rep <= 1 || mask.is_some() || !q.device().is_cuda() {
+    if n_rep <= 1 || mask.is_some() || !q.device().is_cuda() {
         return Ok(None);
     }
     let (b, h, seq_len, d) = q.dims4()?;
@@ -325,25 +306,15 @@ fn gqa_decode_nocopy(
     // (h, 1, d), head `j * n_rep + i` served by KV head `j`
     let q_flat = q.flatten(0, 1)?;
     let (k0, v0) = (k.squeeze(0)?, v.squeeze(0)?); // (kv_heads, kv_len, d), rows contiguous
-    // mode 3: the algorithm cuBLASLt picks for the old all-heads batch
-    let heur = |stride: usize| (mode == 3).then(|| (h as i32, stride as i64));
-    let mut scores = if mode == 1 || mode == 3 {
-        let parts = (0..kv_heads)
-            .map(|j| {
-                let kj = k0.narrow(0, j, 1)?.broadcast_as((n_rep, kv_len, d))?;
-                let qj = q_flat.narrow(0, j * n_rep, n_rep)?;
-                match heur(kv_len * d) {
-                    Some(hb) => cublaslt.batch_matmul_heur(&kj, &qj, alpha, hb),
-                    None => cublaslt.batch_matmul(&kj, &qj, None, alpha, None, None, None),
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Tensor::cat(&parts, 0)?
-    } else {
-        cublaslt
-            .batch_matmul(&k0, &q_flat.reshape((kv_heads, n_rep, d))?, None, alpha, None, None, None)?
-            .reshape((h, 1, kv_len))?
-    };
+    // the algorithm cuBLASLt picks for the all-heads batch
+    let parts = (0..kv_heads)
+        .map(|j| {
+            let kj = k0.narrow(0, j, 1)?.broadcast_as((n_rep, kv_len, d))?;
+            let qj = q_flat.narrow(0, j * n_rep, n_rep)?;
+            cublaslt.batch_matmul_heur(&kj, &qj, alpha, (h as i32, (kv_len * d) as i64))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut scores = Tensor::cat(&parts, 0)?;
     if let Some(softcap) = sdpa_params.softcap {
         scores = (scores.tanh()? * softcap as f64)?;
     }
@@ -358,27 +329,20 @@ fn gqa_decode_nocopy(
     if scores.dtype() != scores_dtype {
         scores = scores.to_dtype(scores_dtype)?;
     }
-    let y = if mode == 1 || mode == 3 {
-        let vt = v0.t()?.contiguous()?; // (kv_heads, v_d, kv_len)
-        let parts = (0..kv_heads)
-            .map(|j| {
-                let vj = vt.narrow(0, j, 1)?.broadcast_as((n_rep, v_d, kv_len))?;
-                let sj = scores.narrow(0, j * n_rep, n_rep)?;
-                match heur(v_d * kv_len) {
-                    Some(hb) => cublaslt.batch_matmul_heur(&vj, &sj, None, hb),
-                    None => cublaslt.batch_matmul(&vj, &sj, None, None, None, None, None),
-                }
-            })
-            .collect::<Result<Vec<_>>>()?;
-        Tensor::cat(&parts, 0)?
-    } else {
-        cublaslt.batch_matmul_nn(&v0, &scores.reshape((kv_heads, n_rep, kv_len))?, None)?
-    };
+    let vt = v0.t()?.contiguous()?; // (kv_heads, v_d, kv_len)
+    let parts = (0..kv_heads)
+        .map(|j| {
+            let vj = vt.narrow(0, j, 1)?.broadcast_as((n_rep, v_d, kv_len))?;
+            let sj = scores.narrow(0, j * n_rep, n_rep)?;
+            cublaslt.batch_matmul_heur(&vj, &sj, None, (h as i32, (v_d * kv_len) as i64))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let y = Tensor::cat(&parts, 0)?;
     Ok(Some(y.reshape((b, h, seq_len, v_d))?))
 }
 
 /// Decode rows `0..n` of `q` (b, h, n, d) that see keys `past + 1 ..= past + n` of `k`, `v`: the first
-/// row the flash-decode kernel (`TITAN_ATTN_FLASH`, CUDA) takes, `n` if none. Rows from there on go to
+/// row the flash-decode kernel (CUDA) takes, `n` if none. Rows from there on go to
 /// `flash_decode_rows` in one call; earlier rows keep the per-row path.
 pub(crate) fn flash_decode_first_row(
     q: &Tensor,
@@ -439,7 +403,7 @@ pub(crate) fn titan_dump_rows(layer: usize, t: &Tensor) -> Result<()> {
 }
 
 /// Whether a CUDA prompt chunk of `rows` query rows ending at `kv_len` keys runs the flash-prefill kernel
-/// (`TITAN_ATTN_FLASH_PREFILL`); the model's shapes must also pass `flash_prefill_supported`.
+/// the model's shapes must also pass `flash_prefill_supported`.
 pub(crate) fn flash_prefill_wanted(rows: usize, kv_len: usize) -> bool {
     #[cfg(feature = "cuda")]
     {
@@ -1028,7 +992,7 @@ impl Sdpa {
             return gqa_grouped_sdpa(&f(q)?, &f(k)?, &f(v)?, None, sdpa_params)?.to_dtype(q.dtype());
         }
 
-        // titan flash-decode: one decode row at or above TITAN_ATTN_FLASH_MIN keys (it sees them all)
+        // titan flash-decode: one decode row at or above the flash-decode key threshold (it sees them all)
         if mask.is_none() && seq_len == 1 {
             let kv_len = k.dim(2)?;
             if kv_len > 0 && flash_decode_first_row(q, k, v, kv_len - 1, 1, sdpa_params, None) == 0 {

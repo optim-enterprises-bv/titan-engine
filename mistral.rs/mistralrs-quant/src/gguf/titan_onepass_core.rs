@@ -1,4 +1,4 @@
-//! The host arithmetic of `TITAN_CPU_ONEPASS` (see titan_onepass.rs), free of CUDA so it can be tested on the CPU.
+//! The host arithmetic of the one-pass CPU misses (see titan_onepass.rs), free of CUDA so it can be tested on the CPU.
 //! Batch invariance (MTP verify rows must equal the decode step they verify): every task's output is computed from
 //! its own input row alone, over row chunks whose bounds depend only on `n` and the chunk size, never on how many
 //! tasks share the pass, how they group by expert, or which worker runs a chunk.

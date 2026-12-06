@@ -2041,19 +2041,11 @@ fn dflash_dump_step(path: &str, toks: &[u32], pos_c: usize, anchor: u32, hidden:
     Ok(())
 }
 
-/// `TITAN_DFLASH_PARK_CONTEXT`: prompt steps ending at or past this position park the drafter (default 8192).
-fn dflash_park_context() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_PARK_CONTEXT").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DFLASH_PARK_CONTEXT))
-}
 
-/// `TITAN_DFLASH_PARK_ROWS`: fewest prompt rows that park the drafter (default 64).
-fn dflash_park_rows() -> usize {
-    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_DFLASH_PARK_ROWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(DFLASH_PARK_ROWS))
-}
 
+/// Prompt steps ending at or past this position park the drafter.
 const DFLASH_PARK_CONTEXT: usize = 8192;
+/// Fewest prompt rows that park the drafter.
 const DFLASH_PARK_ROWS: usize = 64;
 
 /// Context rows the drafter keeps: its sliding window plus a block.
@@ -2170,11 +2162,11 @@ impl Spec {
         }))
     }
 
-    /// Before a prompt step of `rows` rows ending at position `end`: past `TITAN_DFLASH_PARK_CONTEXT` (and with at least
-    /// `TITAN_DFLASH_PARK_ROWS` rows), the drafter's weights and contexts give their VRAM to the prompt's working set
+    /// Before a prompt step of `rows` rows ending at position `end`: past `DFLASH_PARK_CONTEXT` (and with at least
+    /// `DFLASH_PARK_ROWS` rows), the drafter's weights and contexts give their VRAM to the prompt's working set
     /// (next to a 128k KV cache on 16 GB the two do not fit together); the first draft afterwards restores them.
     fn park_for_prompt(&self, end: usize, rows: usize, device: &Device) -> Result<()> {
-        if end < dflash_park_context() || rows < dflash_park_rows() {
+        if end < DFLASH_PARK_CONTEXT || rows < DFLASH_PARK_ROWS {
             return Ok(());
         }
         self.park(device)

@@ -610,13 +610,11 @@ pub(crate) fn prompt_prefill_workspace(
 }
 
 /// Whether a causal prompt chunk of `query_len` rows over `kv_len` keys runs titan's flash-prefill kernels on the gathered
-/// paged KV instead of the gather + eager SDPA fallback (`TITAN_PAGED_FLASH_PREFILL=0` turns it off): CUDA, bf16 / f16,
+/// paged KV instead of the gather + eager SDPA fallback: CUDA, bf16 / f16,
 /// no alibi, sinks or softcap, text causality, a head layout `flash_prefill_any` takes, and as many keys as the unpaged
-/// path needs to take the kernel (`TITAN_ATTN_FLASH_PREFILL_MIN`).
+/// path needs to take the kernel.
 pub(crate) fn titan_flash_prefill_planned(input: &PrefixPrefillPlanInput, query_len: usize, kv_len: usize) -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    let on = *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_PAGED_FLASH_PREFILL", true));
-    on && input.device_is_cuda
+    input.device_is_cuda
         && !input.has_alibi
         && !input.has_sinks
         && !input.has_softcap

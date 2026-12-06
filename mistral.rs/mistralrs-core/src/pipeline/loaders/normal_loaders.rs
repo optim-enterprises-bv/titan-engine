@@ -3448,14 +3448,13 @@ impl DeviceMappedModelLoader for Qwen3Loader {
         // mask, more than the MLP (3 x 17408) or attention working set alone; the two are charged together
         // (4 x intermediate + 4 x q/k/v width per token, `prefill_act_elems` takes the max of 3 x each).
         let attn = (cfg.num_attention_heads + 2 * cfg.num_key_value_heads) * cfg.head_dim();
-        // Prompts from TITAN_ATTN_FLASH_PREFILL_MIN keys take the flash-prefill kernels (models/qwen3.rs): no mask, no
+        // Prompts from 1024 keys take the flash-prefill kernels (models/qwen3.rs): no mask, no
         // score chunks, the MLP in 4096-token passes. Measured on qwen3-14b, all 40 layers on the GPU, prefix cache
         // off (m4/devmap window 4): 444 / 792 / 1441 / 2063 MiB beyond the weights and the prompt's KV at
         // 3992 / 7992 / 11976 / 16184 tokens, ~128 KiB per token; charged 13.5 x hidden F16 elements (135 KiB at
         // hidden 5120) per token plus 128 MiB. Shorter prompts stay eager: their peak is the eager figure below
         // 1024 keys.
-        let flash = |n: &str| mistralrs_quant::titan_cfg::var(n).map(|v| v != "0").unwrap_or(true);
-        if flash("TITAN_QWEN3_FLASH") && flash("TITAN_ATTN_FLASH_PREFILL") {
+        {
             let s = *max_seq_len;
             let eager_short = super::auto_device_map::prefill_act_elems(
                 s.min(1023),
@@ -3467,17 +3466,8 @@ impl DeviceMappedModelLoader for Qwen3Loader {
                 cfg.num_attention_heads,
             );
             let flash_long = *max_batch_size * s * (27 * cfg.hidden_size / 2) + (64 << 20);
-            return Ok(eager_short.max(flash_long));
+            Ok(eager_short.max(flash_long))
         }
-        Ok(super::auto_device_map::prefill_act_elems(
-            *max_seq_len,
-            *max_batch_size,
-            cfg.hidden_size,
-            (4 * cfg.intermediate_size + 4 * attn).div_ceil(3),
-            attn,
-            1,
-            cfg.num_attention_heads,
-        ))
     }
     fn non_mapped_max_act_size_elems(
         &self,

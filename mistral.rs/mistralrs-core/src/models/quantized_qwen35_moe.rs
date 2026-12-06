@@ -617,7 +617,7 @@ impl FullAttention {
             }
             let past = k.dim(2)? - rows;
             if crate::attention::flash_decode_first_row(q, k, v, past, rows, &self.sdpa_params, None) == 0 {
-                // decode rows past TITAN_ATTN_FLASH_MIN keys: flash-decode reads F8E4M3 (as verify rows do)
+                // decode rows past the flash-decode key threshold: flash-decode reads F8E4M3 (as verify rows do)
                 let (b, h, m, d) = q.dims4()?;
                 return crate::attention::flash_decode_rows(q, k, v, past, &self.sdpa_params)?
                     .reshape((b, m, h, d))?
@@ -815,7 +815,7 @@ impl FullAttention {
             return y.transpose(1, 2)?.reshape((b_sz, n, ()));
         }
         let past = k.dim(2)? - n;
-        // rows from `first` on (their key counts at or above TITAN_ATTN_FLASH_MIN) share one
+        // rows from `first` on (their key counts at or above the flash-decode threshold) share one
         // flash-decode call; each still equals its decode step (the kernel is row-exact)
         // verification is not row-exact: every row on the one flash call, which reads the cache once
         let min_kv = (n > 1).then_some(1);
@@ -1066,9 +1066,6 @@ struct MoeBlock {
 }
 
 impl MoeBlock {
-    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
-        self.forward_lookahead(xs, &[])
-    }
 
     /// `forward_grouped_stock` over a prompt chunk; a big chunk in `prefill_moe_piece` pieces, which keep the
     /// (tokens, k, hidden) temporaries at the piece size.
@@ -1089,10 +1086,9 @@ impl MoeBlock {
         Ok(Some(Tensor::cat(&parts, 1)?))
     }
 
-    /// `forward`, passing later layers' predicted routing to the experts (see `Experts::forward_lookahead`).
-    fn forward_lookahead(&self, xs: &Tensor, preds: &[(&Experts, usize, Tensor)]) -> Result<Tensor> {
+    fn forward(&self, xs: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if preds.is_empty() && xs.dim(0)? == 1 && xs.dim(1)? >= PREFILL_GROUPED_MIN_ROWS {
+        if xs.dim(0)? == 1 && xs.dim(1)? >= PREFILL_GROUPED_MIN_ROWS {
             if let Some(y) = self.forward_grouped_pieces(xs)? {
                 return Ok(y);
             }
@@ -1104,7 +1100,7 @@ impl MoeBlock {
 
         let topk = self.route(&flat)?;
         let piece = moe_piece(xs.device(), num_tokens);
-        if preds.is_empty() && piece > 0 && num_tokens > piece {
+        if piece > 0 && num_tokens > piece {
             // a big prompt chunk: the routed outputs are weighted and summed piece by piece
             let w = &topk.values;
             let routed = self.experts.forward_reduced(
@@ -1115,11 +1111,7 @@ impl MoeBlock {
             )?;
             return (routed + self.shared_out(&flat)?)?.reshape((b, s, hidden))?.to_dtype(dtype);
         }
-        let routed = self.experts.forward_lookahead(
-            &flat.reshape((num_tokens, 1, hidden))?,
-            &topk.indices,
-            preds,
-        )?;
+        let routed = self.experts.forward(&flat.reshape((num_tokens, 1, hidden))?, &topk.indices)?;
         self.combine(&flat, &routed, &topk.values)?
             .reshape((b, s, hidden))?
             .to_dtype(dtype)
@@ -1517,12 +1509,9 @@ pub(crate) fn mtp_draft_len() -> usize {
     })
 }
 
-/// `TITAN_RECURRENT_SLOTS=<n>` (default 2): recurrent state slots the hybrid cache allocates at load (it doubles
-/// when all are taken). Upstream's 9 (its CUDA graph batch range) cost ~1.3 GiB of VRAM on a 48-GDN-layer 27B,
-/// where one sequence needs one slot.
-fn recurrent_slots() -> usize {
-    mistralrs_quant::titan_cfg::var("TITAN_RECURRENT_SLOTS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(2).max(1)
-}
+/// Recurrent state slots the hybrid cache allocates at load (it doubles when all are taken). Upstream's 9 (its CUDA
+/// graph batch range) cost ~1.3 GiB of VRAM on a 48-GDN-layer 27B, where one sequence needs one slot.
+const RECURRENT_SLOTS: usize = 2;
 
 /// `TITAN_PREFILL_CHUNK=<tokens>`: unpaged prompt passes longer than this run as consecutive chunks
 /// of this many tokens (0: never chunk). Bounds the prompt pass's activations, which otherwise grow
@@ -1549,9 +1538,9 @@ const KV_BUCKET_MARGIN: usize = 512 << 20;
 /// Activations a prompt forward allocates per row before its first streamed expert needs the staging ring (qwen4exp's
 /// hyper-connection streams, PLE and GDN workspace took ~280 MiB of a 2048-row chunk).
 const PREFILL_ROW_BYTES: usize = 192 << 10;
-/// Default `TITAN_DECODE_RESERVE_MIB`: VRAM decode-shaped steps keep free next to the experts brought back after a
-/// prompt (verify rows, logits, a KV bucket's per-layer copy).
-const DEFAULT_DECODE_RESERVE_MIB: usize = 1024;
+/// VRAM decode-shaped steps keep free next to the experts brought back after a prompt (verify rows, logits, a KV
+/// bucket's per-layer copy); decode ran with 500 MiB free after load
+const DECODE_RESERVE: usize = 512 << 20;
 /// Fewest experts per layer worth bringing back to the GPU at once (each promotion syncs and uploads).
 const PROMOTE_MIN_PER_LAYER: usize = 4;
 
@@ -1683,27 +1672,23 @@ fn expert_sum(p: &Tensor) -> Result<Tensor> {
     x.squeeze(1)
 }
 
-/// `TITAN_PREFILL_MOE_PIECE=<rows>` (default 512, 0 = off): a prompt chunk of more rows (a big chunk) runs its
-/// MoE layers' down projections and expert sums in pieces of this many rows against one staged copy of the
-/// experts (and the MTP block's experts piece by piece), so its MoE temporaries stay at the size of a
-/// `TITAN_PREFILL_CHUNK` chunk while the expert copies are still amortised over the whole chunk.
-/// Most rows a prompt chunk's MoE piece grows to (`TITAN_PREFILL_MOE_PIECE_MAX`) while VRAM allows: 512-row pieces
-/// gave each of 256 experts ~16 of an MMQ tile's 128 rows (Qwen4-35B-A3B 30k prompt 16.4 -> 14.3 s at 2048).
-const DEFAULT_MOE_PIECE_MAX: usize = 2048;
+/// Most rows a prompt chunk's MoE piece grows to while VRAM allows: 512-row pieces gave each of 256 experts ~16 of
+/// an MMQ tile's 128 rows (Qwen4-35B-A3B 30k prompt 16.4 -> 14.3 s at 2048).
+const MOE_PIECE_MAX: usize = 2048;
+/// A prompt chunk of more rows (a big chunk) runs its MoE layers' down projections and expert sums in pieces of
+/// this many rows against one staged copy of the experts, so its MoE temporaries stay at a prompt chunk's size
+/// while the expert copies are still amortised over the whole chunk.
+const MOE_PIECE: usize = 512;
 /// Device bytes a MoE piece takes per row (f32 routed outputs, their weighted copy, gate/up/act; 8 experts x 2048).
 const MOE_PIECE_ROW_BYTES: usize = 192 << 10;
 /// VRAM left free beside a grown piece's temporaries (attention, GDN and the next layer's workspaces).
 const MOE_PIECE_MARGIN: usize = 512 << 20;
 
-/// `prefill_moe_piece` doubled while the piece's temporaries fit in free VRAM, up to the chunk's rows and
-/// `TITAN_PREFILL_MOE_PIECE_MAX`: a 108k-token prompt's KV left no room for 2048-row pieces.
+/// `MOE_PIECE` doubled while the piece's temporaries fit in free VRAM, up to the chunk's rows and `MOE_PIECE_MAX`
+/// (a 108k-token prompt's KV left no room for 2048-row pieces).
 fn moe_piece(dev: &Device, rows: usize) -> usize {
-    static MAX: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    let max = *MAX.get_or_init(|| {
-        mistralrs_quant::titan_cfg::var("TITAN_PREFILL_MOE_PIECE_MAX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_MOE_PIECE_MAX)
-    });
-    let base = prefill_moe_piece();
-    if base == 0 || rows <= base || max <= base {
+    let (base, max) = (MOE_PIECE, MOE_PIECE_MAX);
+    if rows <= base {
         return base;
     }
     let free = device_free_bytes(dev).unwrap_or(0);
@@ -1714,10 +1699,6 @@ fn moe_piece(dev: &Device, rows: usize) -> usize {
     piece
 }
 
-fn prefill_moe_piece() -> usize {
-    static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *N.get_or_init(|| mistralrs_quant::titan_cfg::var("TITAN_PREFILL_MOE_PIECE").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(512))
-}
 
 /// Rows from which a trunk prompt chunk runs fully resident (stock) experts as grouped MMQ instead of one indexed
 /// matvec per (token, expert): ~45 ms per projection at 512 rows, about half of a qwen4exp prompt chunk.
@@ -1732,11 +1713,10 @@ const MTP_CATCHUP_MAX_ROWS: usize = 8;
 /// Query heads per KV head of the bitmap flash-prefill kernel (`flash_prefill_w8_sel`).
 const FLASH_SEL_REP: usize = 8;
 
-/// `TITAN_PREFILL_BIG_CHUNK=<tokens>` (a multiple of `TITAN_PREFILL_CHUNK`, default 2048; 0 = off): the bulk of a
-/// chunked prompt pass runs in chunks this large, the last stretch still in `TITAN_PREFILL_CHUNK` chunks, so every
-/// boundary, and the resume point saved at the last one, stays on the `TITAN_PREFILL_CHUNK` grid. Big chunks copy
-/// the streamed experts once per 2048 tokens instead of per 512; `prefill_moe_piece` keeps their MoE temporaries
-/// at the 512-row size. Passes ending past `TITAN_PREFILL_BIG_MAX_CTX` tokens (0 = no limit) keep small chunks.
+/// The bulk of a chunked prompt pass runs in `BIG_CHUNK`-token chunks (a multiple of the prompt chunk), the last
+/// stretch still in prompt chunks, so every boundary, and the resume point saved at the last one, stays on the
+/// prompt chunk grid. Big chunks copy the streamed experts once per 2048 tokens instead of per 512; `moe_piece`
+/// keeps their MoE temporaries at the 512-row size.
 fn prefill_big_chunk() -> usize {
     static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
     if crate::titan_swap::small_chunks() {
@@ -1744,7 +1724,7 @@ fn prefill_big_chunk() -> usize {
     }
     *N.get_or_init(|| {
         let c = prefill_chunk_size();
-        let b = mistralrs_quant::titan_cfg::var("TITAN_PREFILL_BIG_CHUNK").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_BIG_CHUNK);
+        let b = BIG_CHUNK;
         if c == 0 || b <= c {
             0
         } else {
@@ -1753,16 +1733,8 @@ fn prefill_big_chunk() -> usize {
     })
 }
 
-const DEFAULT_BIG_CHUNK: usize = 2048;
-const DEFAULT_BIG_MAX_CTX: usize = 0;
+const BIG_CHUNK: usize = 2048;
 
-/// `TITAN_PREFILL_BIG_MAX_CTX`: see `prefill_big_chunk`.
-fn prefill_big_max_ctx() -> usize {
-    static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *N.get_or_init(|| {
-        mistralrs_quant::titan_cfg::var("TITAN_PREFILL_BIG_MAX_CTX").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_BIG_MAX_CTX)
-    })
-}
 
 /// `prefill_chunk_bounds(l, c)` with its chunks before the last one merged into `big`-token chunks as far as
 /// whole ones reach (`prefill_big_chunk`); the rest keeps `c`-token chunks.
@@ -1892,18 +1864,7 @@ fn pool_indices(indices: &Tensor, pool_device: &Device) -> Result<Tensor> {
 }
 
 
-/// `TITAN_TIERED_LOOKAHEAD=N`: predict the next N layers' routing during decode (P1 prefetch), 0 = off.
-fn lookahead_depth() -> usize {
-    static D: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *D.get_or_init(|| {
-        mistralrs_quant::titan_cfg::var("TITAN_TIERED_LOOKAHEAD").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(0).min(4)
-    })
-}
 
-/// `TITAN_DECODE_RESERVE_MIB` in bytes (see `DEFAULT_DECODE_RESERVE_MIB`).
-fn decode_reserve() -> usize {
-    mistralrs_quant::titan_cfg::var("TITAN_DECODE_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_DECODE_RESERVE_MIB) << 20
-}
 
 
 /// Rows the PTQ1_0 mat-vec runs in one launch with each row bit-identical to its single-row result.
@@ -2220,8 +2181,7 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
         // nvcc twin. The rows kernel is gated bit-identical to nvcc's batch-1
         // `mmvq_gguf_*_plain_cuda1`, and it is the copy we can rebuild and tune here (the nvcc twin
         // runs Q3_K at ~370 GB/s against ~660 for Q4_K).
-        // One decision for one knob: `titan_cfg::q3k_rows_enabled` (explicit TITAN_Q3K_ROWS wins,
-        // else the measured route row for this device). This site used to default it off while
+        // One decision: `titan_cfg::q3k_rows_enabled` (the measured route row for this device). This site used to default it off while
         // fast_mmvq defaulted it on; the 2026-10-27 A/B measured +0..3% (within noise at 1k keys,
         // +3% at 8.2k), so the row says on and both sites now agree.
         #[cfg(feature = "cuda")]
@@ -3093,7 +3053,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             },
             gdn_dtype,
             &layer_devices,
-            recurrent_slots(),
+            RECURRENT_SLOTS,
         )?;
 
         let mut model = Self {
@@ -3210,11 +3170,8 @@ impl ModelWeights {
             // each verify width is its own set of captured graphs, and their outputs (the GDN state snapshots of every
             // row, ~2 MiB x 2 per row and layer) stay allocated for good: lookup drafts reach 10 rows, and the widths
             // they brought held ~850 MiB after one long request, so the next long prompt ran out of memory. Only the
-            // MTP widths (TITAN_GRAPH_VERIFY_MAX_ROWS, default MTP + 1) are captured; wider verifies run eager.
-            let graph_rows = mistralrs_quant::titan_cfg::var("TITAN_GRAPH_VERIFY_MAX_ROWS")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(self.dflash.as_ref().map_or(mtp_draft_len(), |d| d.n_draft).max(1) + 1);
+            // MTP widths (drafts + 1) are captured; wider verifies run eager.
+            let graph_rows = self.dflash.as_ref().map_or(mtp_draft_len(), |d| d.n_draft).max(1) + 1;
             // DFlash taps are captured only by the host-KV segments
             let graphable = self.dflash.is_none()
                 && input_ids.dim(0)? == 1
@@ -3300,9 +3257,7 @@ impl ModelWeights {
         {
             return Ok(None);
         }
-        let base0 = ctx.seqlen_offsets().first().copied().unwrap_or(0);
-        let cap = prefill_big_max_ctx();
-        let big = if cap > 0 && base0 + l > cap { 0 } else { prefill_big_chunk() };
+        let big = prefill_big_chunk();
         let bounds = if split.is_empty() {
             prefill_grid_bounds(l, c, big)
         } else {
@@ -3473,11 +3428,10 @@ impl ModelWeights {
 
         let mask = self.trunk_mask(input_ids, ctx, &hybrid_cache)?;
 
-        let look = lookahead_depth();
         // decode: each residual add and the RMSNorm after it as one kernel (titan_add_rmsnorm), the next layer's input
         // norm carried over in `pending`
         #[cfg(feature = "cuda")]
-        // prompt rows too (TITAN_ADD_NORM_PREFILL, default on): the kernel runs one block per row with rmsnorm_f32's
+        // prompt rows too: the kernel runs one block per row with rmsnorm_f32's
         // per-row order, and a prompt chunk's unfused cast_bf16_f32 + badd + rmsnorm + cast_f32_bf16 took ~0.55 ms of
         // each 2048-row layer, twice per layer
         let fuse = x.device().is_cuda()
@@ -3503,10 +3457,8 @@ impl ModelWeights {
             let h = self.run_mixer(layer, i, &h, hybrid_cache.get_mut(i), &recurrent_metadata, &mask.get(h.device()), ctx, conv_carry, None)?;
             if h.dim(1)? == 1 {
             }
-            let decode_row = h.dim(1)? == 1;
-            let lookahead = matches!(layer.ffn, Ffn::Moe(_)) && look > 0 && decode_row;
             #[cfg(feature = "cuda")]
-            if fuse && !lookahead {
+            if fuse {
                 let (x_attn, h) = add_rmsnorm(&h, residual, &layer.post_attention_norm)?;
                 let d = layer.ffn.forward_native(&h)?;
                 if i + 1 < nl {
@@ -3524,13 +3476,7 @@ impl ModelWeights {
                 // mixer (attention / GDN) output, before the FFN: record 1000 + layer
             }
             let h = layer.post_attention_norm.forward(&x_attn)?;
-            let h = match &layer.ffn {
-                Ffn::Moe(moe) if lookahead => {
-                    let preds = self.lookahead_preds(i, &x_attn, look)?;
-                    moe.forward_lookahead(&h, &preds)?
-                }
-                _ => layer.ffn.forward(&h)?,
-            };
+            let h = layer.ffn.forward(&h)?;
             x = (h + x_attn)?;
             if x.dim(1)? == 1 {
             }
@@ -3667,24 +3613,6 @@ impl ModelWeights {
         Ok(mask)
     }
 
-    /// P1: the routing of layers `i + 1 ..= i + depth` predicted from layer `i`'s residual (after its
-    /// mixer), each through that layer's own norm and router.
-    fn lookahead_preds(&self, i: usize, x_attn: &Tensor, depth: usize) -> Result<Vec<(&Experts, usize, Tensor)>> {
-        let mut out = Vec::new();
-        for d in 1..=depth {
-            let Some(next) = self.layers.get(i + d) else {
-                break;
-            };
-            let Ffn::Moe(moe) = &next.ffn else {
-                continue;
-            };
-            let h = next.post_attention_norm.forward(x_attn)?;
-            let hidden = h.dim(D::Minus1)?;
-            let flat = h.reshape(((), hidden))?.to_dtype(DType::F32)?;
-            out.push((&moe.experts, d, moe.route(&flat)?.indices));
-        }
-        Ok(out)
-    }
 
     /// qwen4exp `forward_verify`: a decode step plus its drafts `(1, n)` through the hyper-connection trunk. Attention
     /// rows take the verification path (flash-decode, no QSA mask, as the decode step past the threshold); the QSA
@@ -4342,7 +4270,7 @@ impl ModelWeights {
     }
 
     /// Whether this forward runs as piecewise CUDA graphs: one decode row of one
-    /// sequence, unpaged attention, one device, MoE in every layer, no router lookahead.
+    /// sequence, unpaged attention, one device, MoE in every layer.
     #[cfg(feature = "cuda")]
     fn graphable_decode(&self, input_ids: &Tensor, ctx: &ModelForwardContext<'_>) -> Result<bool> {
         if self.hc_head.is_some() || input_ids.dims2()? != (1, 1) || !self.device.is_cuda() {
@@ -4377,7 +4305,7 @@ impl ModelWeights {
             // (`forward_trunk_graphed_dense`, `forward_verify_graphed_dense`) run every attention eagerly between their
             // segments (append, then the device, split or host attend), so only the MoE paths exclude it
             let host_ok = !crate::titan_hostkv::enabled() || self.all_dense();
-            let ok = one_device && layers_ok && lookahead_depth() == 0 && host_ok;
+            let ok = one_device && layers_ok && host_ok;
             if ok {
                 tracing::info!("titan graphs: piecewise CUDA graphs for batch-1 decode on");
             } else {
@@ -4392,9 +4320,6 @@ impl ModelWeights {
                 if mixers_ok && !self.all_moe() && !self.all_dense() {
                     why.push("mixed MoE and dense layers");
                 }
-                if lookahead_depth() != 0 {
-                    why.push("TITAN_TIERED_LOOKAHEAD is set");
-                }
                 if !host_ok {
                     why.push("host-RAM KV");
                 }
@@ -4404,7 +4329,7 @@ impl ModelWeights {
         })
     }
 
-    /// The previous layer's MoE output added to its residual (`MoeBlock::forward_lookahead` after the
+    /// The previous layer's MoE output added to its residual (`MoeBlock::forward` after the
     /// routed experts, then the trunk's residual add): `carry` = `[x_attn, flat, routed, weights]`, or
     /// `[x]` before the first layer.
     #[cfg(feature = "cuda")]
@@ -4482,7 +4407,7 @@ impl ModelWeights {
             // the routed experts inside the layer's segment when they run on the stream alone (doorbell): one graph per
             // layer instead of a graph, the eager expert launches and another graph
             let in_graph = moe.experts.graph_capturable();
-            // TITAN_GRAPH_RUNS (default on): consecutive GDN layers with captured experts are one segment, so the
+            // consecutive GDN layers with captured experts are one segment, so the
             // layers between two attention layers launch as one graph without the per-segment output and input copies
             if in_graph && matches!(layer.mixer, Mixer::Linear(_)) {
                 let mut j = i + 1;
@@ -4527,7 +4452,7 @@ impl ModelWeights {
                             let r = self.graph_route(k, o.to_dtype(DType::F32)?, &x)?;
                             let (flat, ids) = (&r[1], &r[2]);
                             let (rows, hidden) = flat.dims2()?;
-                            let routed = mk.experts.forward_lookahead(&flat.reshape((rows, 1, hidden))?, ids, &[])?;
+                            let routed = mk.experts.forward(&flat.reshape((rows, 1, hidden))?, ids)?;
                             c = vec![r[0].clone(), flat.clone(), routed, r[3].clone()];
                         }
                         Ok(c)
@@ -4543,7 +4468,7 @@ impl ModelWeights {
                 }
                 let (flat, ids) = (&r[1], &r[2]);
                 let (rows, hidden) = flat.dims2()?;
-                let routed = moe.experts.forward_lookahead(&flat.reshape((rows, 1, hidden))?, ids, &[])?;
+                let routed = moe.experts.forward(&flat.reshape((rows, 1, hidden))?, ids)?;
                 Ok(vec![r[0].clone(), flat.clone(), routed, r[3].clone()])
             };
             let routed_in = match (&layer.mixer, hybrid_cache.get_mut(i)) {
@@ -4606,7 +4531,7 @@ impl ModelWeights {
             let (x_attn, flat, ids, weights) = (&routed_in[0], &routed_in[1], &routed_in[2], &routed_in[3]);
             let hidden = flat.dim(D::Minus1)?;
             let num_tokens = flat.dim(0)?;
-            let routed = moe.experts.forward_lookahead(&flat.reshape((num_tokens, 1, hidden))?, ids, &[])?;
+            let routed = moe.experts.forward(&flat.reshape((num_tokens, 1, hidden))?, ids)?;
             carry = vec![x_attn.clone(), flat.clone(), routed, weights.clone()];
         }
         drop(hybrid_cache);
@@ -5314,7 +5239,6 @@ impl ModelWeights {
                 freed += p.demote_to(n)?;
             }
         }
-        mistralrs_quant::invalidate_captures();
         crate::titan_swap::trim_pool(&self.device);
         Ok(Some((per_layer, freed, kept)))
     }
@@ -5326,7 +5250,7 @@ impl ModelWeights {
             .iter()
             .filter_map(|l| match &l.ffn {
                 Ffn::Moe(m) => match &m.experts {
-                    super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } if gate.can_demote() => Some([gate, up, down]),
+                    super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } => Some([gate, up, down]),
                     _ => None,
                 },
                 _ => None,
@@ -5348,7 +5272,14 @@ impl ModelWeights {
         if layers.is_empty() || layers.iter().all(|l| l[0].resident_count() >= l[0].planned_count()) {
             return Ok(());
         }
-        let reserve = decode_reserve();
+        let t0 = std::time::Instant::now();
+        let reserve = DECODE_RESERVE;
+        // the staging ring and the prompt's pool blocks go back first so one promotion takes all the room
+        if let Device::Cuda(d) = &self.device {
+            mistralrs_quant::titan_before_capture(d)?;
+            mistralrs_quant::titan_static_pool::trim(d);
+        }
+        crate::titan_swap::trim_pool(&self.device);
         let free = device_free_bytes(&self.device).unwrap_or(0);
         let per_layer = free.saturating_sub(reserve) / (Self::slot_bytes(&layers) * layers.len()).max(1);
         if per_layer < PROMOTE_MIN_PER_LAYER {
@@ -5364,11 +5295,11 @@ impl ModelWeights {
             }
             kept = kept.min(l[0].resident_count());
         }
-        mistralrs_quant::invalidate_captures();
         tracing::info!(
-            "titan vram: decode: up to {per_layer} experts per layer back on the GPU ({} MiB, {} MiB were free), {kept} resident",
+            "titan vram: decode: up to {per_layer} experts per layer back on the GPU ({} MiB, {} MiB were free), {kept} resident, {:.1} ms",
             added >> 20,
-            free >> 20
+            free >> 20,
+            t0.elapsed().as_secs_f64() * 1e3
         );
         Ok(())
     }
@@ -5428,7 +5359,7 @@ impl ModelWeights {
         // TITAN_KV_MARGIN_MIB (dense spill models) or the expert reserve
         // decode-shaped steps only keep the decode reserve: the prompt's room would push out experts decode wants
         let reserve = if rows <= MTP_CATCHUP_MAX_ROWS {
-            decode_reserve()
+            DECODE_RESERVE
         } else {
             ["TITAN_KV_MARGIN_MIB", "TITAN_TIERED_RESERVE_MIB"]
                 .iter()
@@ -5485,7 +5416,7 @@ impl ModelWeights {
                 .iter()
                 .filter_map(|l| match &l.ffn {
                     Ffn::Moe(m) => match &m.experts {
-                        super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } if gate.can_demote() => Some([gate, up, down]),
+                        super::quantized_qwen3_moe::Experts::Tiered { gate, up, down } => Some([gate, up, down]),
                         _ => None,
                     },
                     _ => None,

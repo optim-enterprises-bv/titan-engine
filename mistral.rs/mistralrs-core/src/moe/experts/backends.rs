@@ -20,6 +20,8 @@ use super::forward::MoECudaFastPath;
 use super::forward::{MoEForward, MoEForwardConfig};
 
 #[cfg(feature = "cuda")]
+/// Tokens per grouped-MoE prompt piece (transients grow with the prompt: ~0.55 GB per 2048 tokens at REDCELL's shape).
+const GROUPED_PIECE_TOKENS: usize = 2048;
 const GROUPED_PREFILL_MIN_TOKENS: usize = 32;
 /// Grouped unaligned-K prompt forwards whose output was not finite (recomputed on the decode kernels).
 #[cfg(feature = "cuda")]
@@ -1258,13 +1260,6 @@ impl FastExpertsWeights {
             Some(MoECudaFastPath::Decode) => self
                 .forward_decode(forward, config)
                 .map_err(|err| err.context("moe experts fast decode")),
-            Some(MoECudaFastPath::GroupedPrefill)
-                if self.down_k_unaligned() && self.unaligned_prompt_on_decode() =>
-            {
-                self.forward_decode(forward, config).map_err(|err| {
-                    err.context("moe experts fast decode (prompt, unaligned down K)")
-                })
-            }
             Some(MoECudaFastPath::GroupedPrefill) if self.down_k_unaligned() => {
                 let grouped = self
                     .forward_grouped_pieces(forward, config)
@@ -1292,7 +1287,7 @@ impl FastExpertsWeights {
         }
     }
 
-    /// [`Self::forward_grouped`] over pieces of at most `TITAN_MOE_PIECE` (default 2048) tokens, for experts
+    /// [`Self::forward_grouped`] over pieces of at most `GROUPED_PIECE_TOKENS` tokens, for experts
     /// whose down K is not a multiple of 256 (REDCELL-26B: 704). The grouped kernels' transients grow with the
     /// prompt (f32 gate/up and down rows for every routed assignment: ~0.55 GB per 2048 tokens at REDCELL's
     /// shape), so a long prompt runs them piece by piece. `None` (the caller falls back) only if the first
@@ -1304,11 +1299,7 @@ impl FastExpertsWeights {
         config: MoEForwardConfig,
     ) -> Result<Option<Tensor>> {
         let n = forward.shape.num_tokens;
-        let piece = mistralrs_quant::titan_cfg::var("TITAN_MOE_PIECE")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-            .filter(|&p| p >= GROUPED_PREFILL_MIN_TOKENS)
-            .unwrap_or(2048);
+        let piece = GROUPED_PIECE_TOKENS;
         if n <= piece {
             return self.forward_grouped(forward, config);
         }
@@ -1393,23 +1384,9 @@ impl FastExpertsWeights {
         Ok(s.is_finite())
     }
 
-    /// Unaligned-K prompts run the grouped MMQ route ([`Self::forward_grouped_pieces`]) unless
-    /// `TITAN_MOE_UNALIGNED_DECODE` is `1` (every layer on the per-token fused decode kernels, the a7ea678f9
-    /// routing) or `iq4_nl` / `q4_0` (only the layers whose down projection has that format).
-    #[cfg(feature = "cuda")]
-    fn unaligned_prompt_on_decode(&self) -> bool {
-        let dt = self.fused_down_proj.get_qtensor().map(|q| q.dtype());
-        match mistralrs_quant::titan_cfg::var("TITAN_MOE_UNALIGNED_DECODE").as_deref() {
-            Ok("1") => true,
-            Ok("iq4_nl") => dt == Some(candle_core::quantized::GgmlDType::IQ4NL),
-            Ok("q4_0") => dt == Some(candle_core::quantized::GgmlDType::Q4_0),
-            _ => false,
-        }
-    }
 
     /// Experts whose down projection K (the expert FFN width) is not a multiple of 256 (REDCELL-26B: 704):
-    /// prompts run [`Self::forward_grouped_pieces`] (`TITAN_MOE_UNALIGNED_DECODE=1`: the per-token fused decode
-    /// kernels instead, the a7ea678f9 routing). No effect on other shapes.
+    /// prompts run [`Self::forward_grouped_pieces`]. No effect on other shapes.
     #[cfg(feature = "cuda")]
     fn down_k_unaligned(&self) -> bool {
         self.fused_down_proj

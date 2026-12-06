@@ -28,7 +28,7 @@ const HEAD_DIM: usize = 256;
 pub(crate) const CPU_MAX_ROWS: usize = 8;
 /// Keys per CPU work unit; fixed so the split (and the rounding) never depends on the call's other rows.
 const KEY_CHUNK: usize = 1024;
-/// Default `TITAN_KV_HOST_TILE`: cached keys per host-to-device tile of a prompt chunk.
+/// Cached keys per host-to-device tile of a prompt chunk.
 const DEFAULT_TILE: usize = 8192;
 /// e4m3 shifted into an f16 is 2^-8 of its value (exponent bias 7 vs 15).
 const E4M3_AS_F16_SCALE: f32 = 256.0;
@@ -48,10 +48,7 @@ pub(crate) fn enabled() -> bool {
 }
 
 pub(crate) fn tile() -> usize {
-    static N: mistralrs_quant::titan_cfg::GenCell<usize> = mistralrs_quant::titan_cfg::GenCell::new();
-    *N.get_or_init(|| {
-        mistralrs_quant::titan_cfg::var("TITAN_KV_HOST_TILE").ok().and_then(|v| v.parse().ok()).unwrap_or(DEFAULT_TILE)
-    })
+    DEFAULT_TILE
 }
 
 /// Cached keys below which a call runs on the small pool. There a call costs latency (thread wake-up and clock
@@ -59,7 +56,7 @@ pub(crate) fn tile() -> usize {
 /// bandwidth (every core). Q4_K_M 27B decode on the 24-core 285HX, at ~0.3k / 12k / 40k context: 8 threads 41.3 /
 /// 27.8 / 13.6 tok/s, every core 40.1 / 31.5 / 18.0.
 const SMALL_POOL_MAX_KEYS: usize = 4096;
-/// Default `TITAN_HOSTKV_SMALL_THREADS`.
+/// Threads of the small-cache pool.
 const SMALL_POOL_THREADS: usize = 8;
 /// Longest a pre-woken attention thread spins waiting for its call (see `prewarm`).
 const PREWARM_SPIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(5);
@@ -72,16 +69,16 @@ struct Pool {
 
 /// The pool `env` asks for under the current model's settings. Pools are kept per (setting, thread
 /// count), so a model swap that changes the count builds one new pool and one that does not reuses it.
-fn pool(env: &'static str, default: usize, name: &'static str) -> &'static Pool {
+fn pool(threads: usize, name: &'static str) -> &'static Pool {
     static POOLS: std::sync::Mutex<Vec<(&'static str, usize, &'static Pool)>> = std::sync::Mutex::new(Vec::new());
     let cores = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let n = mistralrs_quant::titan_cfg::num(env, default).clamp(1, cores);
+    let n = threads.clamp(1, cores);
     let mut pools = POOLS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&(_, _, p)) = pools.iter().find(|(e, k, _)| *e == env && *k == n) {
+    if let Some(&(_, _, p)) = pools.iter().find(|(e, k, _)| *e == name && *k == n) {
         return p;
     }
     let p: &'static Pool = Box::leak(Box::new(new_pool(n, name)));
-    pools.push((env, n, p));
+    pools.push((name, n, p));
     p
 }
 
@@ -96,16 +93,16 @@ fn new_pool(n: usize, name: &'static str) -> Pool {
     }
 }
 
-/// `TITAN_HOSTKV_THREADS=<n>`: threads for caches of `SMALL_POOL_MAX_KEYS` keys or more (default: every core).
+/// Threads for caches of `SMALL_POOL_MAX_KEYS` keys or more: every core.
 /// Per model (a process-wide LazyLock kept the first model's count).
 fn big_pool() -> &'static Pool {
     static P: mistralrs_quant::titan_cfg::GenCell<&'static Pool> = mistralrs_quant::titan_cfg::GenCell::new();
-    P.get_or_init(|| pool("TITAN_HOSTKV_THREADS", usize::MAX, "titan-hostkv"))
+    P.get_or_init(|| pool(usize::MAX, "titan-hostkv"))
 }
-/// `TITAN_HOSTKV_SMALL_THREADS=<n>`: threads for shorter caches.
+/// Threads for shorter caches.
 fn small_pool() -> &'static Pool {
     static P: mistralrs_quant::titan_cfg::GenCell<&'static Pool> = mistralrs_quant::titan_cfg::GenCell::new();
-    P.get_or_init(|| pool("TITAN_HOSTKV_SMALL_THREADS", SMALL_POOL_THREADS, "titan-hostkv-small"))
+    P.get_or_init(|| pool(SMALL_POOL_THREADS, "titan-hostkv-small"))
 }
 
 fn pool_for(kv_len: usize) -> &'static Pool {

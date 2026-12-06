@@ -256,29 +256,21 @@ fn cuda_arch(_dev: &candle_core::Device) -> &'static str {
 
 /// Whether Q3_K single-row decode matvecs take the in-tree cuda-oxide rows kernel.
 ///
-/// One decision for one knob. This used to be two divergent defaults (`TITAN_Q3K_ROWS` defaulted on
-/// in `gguf::fast_mmvq` and off in the qwen35 MoE path, each with its own recorded measurement).
-/// Order: an explicit `TITAN_Q3K_ROWS` wins; else the measured route row for this device arch; else
-/// the generic path -- never a guess.
+/// The measured route row for this device arch, else the generic path.
 ///
 /// Keyed on compute capability rather than the marketing device name: it is what the row's kernel was
 /// built for and it survives a SKU rename. The row does not depend on key depth, so `keys` only has to
 /// fall inside its range.
 pub fn q3k_rows_enabled(dev: &candle_core::Device) -> bool {
-    match var("TITAN_Q3K_ROWS") {
-        Ok(v) => v != "0",
-        Err(_) => {
-            let key = crate::titan_routes::RouteKey {
-                device: "",
-                arch: cuda_arch(dev),
-                quant: "Q3_K",
-                role: "mmvq_decode_row",
-                m: 1,
-                keys: 8192,
-            };
-            crate::titan_routes::route(&key).is_some_and(|row| row.kernel == "mmvq_rows_q3k")
-        }
-    }
+    let key = crate::titan_routes::RouteKey {
+        device: "",
+        arch: cuda_arch(dev),
+        quant: "Q3_K",
+        role: "mmvq_decode_row",
+        m: 1,
+        keys: 8192,
+    };
+    crate::titan_routes::route(&key).is_some_and(|row| row.kernel == "mmvq_rows_q3k")
 }
 
 #[cfg(test)]

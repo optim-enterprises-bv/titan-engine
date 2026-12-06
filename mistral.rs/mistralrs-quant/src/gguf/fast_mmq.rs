@@ -778,7 +778,7 @@ fn llama_mmq_plain_at(
     let (w_ptr, _w_guard) = w.device_ptr_with_guard(&stream)?;
     let w_ptr = w_ptr as u64 + w_off;
     // bf16 activations, whole tiles, no stream-k fixup: the J = 128 kernel stores bf16 itself (the cast's rounding)
-    let bf16o = input_ty == DType::BF16 && j == 128 && !fallback && !fixup_needed && mmq_bf16o_on();
+    let bf16o = input_ty == DType::BF16 && j == 128 && !fallback && !fixup_needed;
     let mut out = unsafe { dev.alloc::<f32>(if bf16o { 1 } else { nrows * b_size })? };
     let mut out_bf = if bf16o { Some(unsafe { dev.alloc::<half::bf16>(nrows * b_size)? }) } else { None };
     let slot0 = 1000 + 200 * f.fi;
@@ -890,10 +890,6 @@ fn llama_mmq_plain_at(
 /// Cache slot (past `slot0`) of the bf16-out J = 128 instance.
 const MMQ_BF16O_SLOT: usize = 150;
 
-/// `TITAN_MMQ_BF16O` (default on): i-quant prefill MMQ stores bf16 directly when no stream-k fixup runs.
-fn mmq_bf16o_on() -> bool {
-    crate::titan_cfg::flag("TITAN_MMQ_BF16O", true)
-}
 
 /// Whether [`grouped_parts`] covers `dtype` with `k` columns: the K-quant MoE launchers, or the llama.cpp MMQ
 /// port in MoE mode (whole tile iterations only, and not NVFP4 here: [`grouped_stack`] takes it, its tiered callers
@@ -1149,9 +1145,6 @@ pub fn llama_fmt_plain(w: &QTensor, xs: &Tensor) -> Result<Option<Tensor>> {
     let Some(f) = llama_mmq(w.dtype()) else {
         return Ok(None);
     };
-    if !crate::titan_cfg::flag("TITAN_LLAMA_MMQ", true) {
-        return Ok(None);
-    }
     let Device::Cuda(dev) = w.device() else {
         return Ok(None);
     };

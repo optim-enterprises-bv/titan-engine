@@ -60,3 +60,122 @@ pub fn trim(dev: &CudaDevice) {
         }
     }
 }
+
+/// Expert slots at a fixed device address: a virtual range reserved once for the planned slots and backed by
+/// physical chunks only up to the bytes in use, so shrinking and growing it keeps captured kernel arguments valid.
+pub struct FixedSlots {
+    slice: std::mem::ManuallyDrop<CudaSlice<u8>>,
+    va: sys::CUdeviceptr,
+    reserved: usize,
+    gran: usize,
+    chunks: Vec<sys::CUmemGenericAllocationHandle>,
+    ordinal: i32,
+    stream: std::sync::Arc<candle_core::cuda::cudarc::driver::CudaStream>,
+}
+
+unsafe impl Send for FixedSlots {}
+unsafe impl Sync for FixedSlots {}
+
+impl FixedSlots {
+    fn prop(ordinal: i32) -> sys::CUmemAllocationProp {
+        let mut p: sys::CUmemAllocationProp = unsafe { std::mem::zeroed() };
+        p.type_ = sys::CUmemAllocationType::CU_MEM_ALLOCATION_TYPE_PINNED;
+        p.location.type_ = sys::CUmemLocationType::CU_MEM_LOCATION_TYPE_DEVICE;
+        p.location.__bindgen_anon_1.id = ordinal;
+        p
+    }
+
+    /// `bytes` reserved and mapped, zeroed.
+    pub fn new(dev: &CudaDevice, bytes: usize) -> Result<Self> {
+        let stream = dev.cuda_stream();
+        let ctx = stream.context();
+        ctx.bind_to_thread().w()?;
+        let ordinal = ctx.cu_device();
+        let prop = Self::prop(ordinal);
+        let mut gran = 0usize;
+        unsafe {
+            sys::cuMemGetAllocationGranularity(&mut gran, &prop, sys::CUmemAllocationGranularity_flags::CU_MEM_ALLOC_GRANULARITY_MINIMUM)
+        }
+        .result()
+        .w()?;
+        let reserved = bytes.max(1).next_multiple_of(gran);
+        let mut va: sys::CUdeviceptr = 0;
+        unsafe { sys::cuMemAddressReserve(&mut va, reserved, gran, 0, 0) }.result().w()?;
+        let slice = unsafe { stream.upgrade_device_ptr::<u8>(va, bytes.max(1)) };
+        let mut me = Self { slice: std::mem::ManuallyDrop::new(slice), va, reserved, gran, chunks: Vec::new(), ordinal, stream };
+        me.resize(bytes)?;
+        Ok(me)
+    }
+
+    /// Bytes backed by device memory.
+    pub fn mapped(&self) -> usize {
+        self.chunks.len() * self.gran
+    }
+
+    /// Back the first `bytes` (rounded up to the granularity) and release the chunks past them. Chunks mapped here
+    /// are zeroed on the stream; the caller has no work in flight on released ones (they are unmapped after a sync).
+    pub fn resize(&mut self, bytes: usize) -> Result<()> {
+        let want = bytes.min(self.reserved).div_ceil(self.gran);
+        if want < self.chunks.len() {
+            self.stream.synchronize().w()?;
+            while self.chunks.len() > want {
+                let i = self.chunks.len() - 1;
+                let at = self.va + (i * self.gran) as u64;
+                unsafe { sys::cuMemUnmap(at, self.gran) }.result().w()?;
+                unsafe { sys::cuMemRelease(self.chunks.pop().unwrap()) }.result().w()?;
+            }
+            return Ok(());
+        }
+        let prop = Self::prop(self.ordinal);
+        let first = self.chunks.len();
+        while self.chunks.len() < want {
+            let i = self.chunks.len();
+            let at = self.va + (i * self.gran) as u64;
+            let mut h: sys::CUmemGenericAllocationHandle = 0;
+            unsafe { sys::cuMemCreate(&mut h, self.gran, &prop, 0) }.result().w()?;
+            if let Err(e) = unsafe { sys::cuMemMap(at, self.gran, 0, h, 0) }.result() {
+                unsafe { sys::cuMemRelease(h) };
+                return Err(e).w();
+            }
+            self.chunks.push(h);
+        }
+        if want > first {
+            let mut access: sys::CUmemAccessDesc = unsafe { std::mem::zeroed() };
+            access.location = prop.location;
+            access.flags = sys::CUmemAccess_flags::CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+            let (at, len) = (self.va + (first * self.gran) as u64, (want - first) * self.gran);
+            unsafe { sys::cuMemSetAccess(at, len, &access, 1) }.result().w()?;
+            unsafe { sys::cuMemsetD8Async(at, 0, len, self.stream.cu_stream()) }.result().w()?;
+        }
+        Ok(())
+    }
+}
+
+impl std::ops::Deref for FixedSlots {
+    type Target = CudaSlice<u8>;
+    fn deref(&self) -> &CudaSlice<u8> {
+        &self.slice
+    }
+}
+
+impl std::ops::DerefMut for FixedSlots {
+    fn deref_mut(&mut self) -> &mut CudaSlice<u8> {
+        &mut self.slice
+    }
+}
+
+impl Drop for FixedSlots {
+    fn drop(&mut self) {
+        let _ = self.stream.context().bind_to_thread();
+        let _ = self.stream.synchronize();
+        // the range is not the slice's to free
+        let _ = unsafe { std::mem::ManuallyDrop::take(&mut self.slice) }.leak();
+        for (i, h) in self.chunks.drain(..).enumerate() {
+            unsafe {
+                sys::cuMemUnmap(self.va + (i * self.gran) as u64, self.gran);
+                sys::cuMemRelease(h);
+            }
+        }
+        unsafe { sys::cuMemAddressFree(self.va, self.reserved) };
+    }
+}

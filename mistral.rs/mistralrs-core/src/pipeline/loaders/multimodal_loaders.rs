@@ -8654,10 +8654,9 @@ impl DeviceMappedModelLoader for Gemma4Loader {
         Ok((per_layer as f64 / generic.max(1) as f64).min(1.0))
     }
 
-    /// Under `--dtype f32` the cache is F16 (`TITAN_G4_KV16`, default on; gemma4/text.rs `kv16`).
+    /// Under `--dtype f32` the cache is F16 (gemma4/text.rs `kv16`).
     fn kv_cache_dtype(&self, _config: &str, dtype: DType) -> Result<DType> {
-        let kv16 = mistralrs_quant::titan_cfg::flag("TITAN_G4_KV16", true);
-        Ok(if dtype == DType::F32 && kv16 { DType::F16 } else { dtype })
+        Ok(if dtype == DType::F32 { DType::F16 } else { dtype })
     }
 
     fn model_config(&self, config: &str) -> Result<Box<dyn ModelConfigLike>> {

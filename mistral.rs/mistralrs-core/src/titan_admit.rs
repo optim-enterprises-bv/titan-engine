@@ -10,9 +10,8 @@
 //!
 //! `TITAN_ADMIT=1` refuses; `TITAN_ADMIT=log` only logs each verdict (for calibrating the working-set
 //! terms against real runs, e.g. with `TITAN_PREFILL_MEMLOG=1`); unset or `0` is off. Working set:
-//! `TITAN_ADMIT_BASE_MIB` (default 256) + `TITAN_ADMIT_CTX_KIB` (default 10, the PFS ring's measured
-//! long-context attention temporaries) per KV token + `TITAN_ADMIT_CHUNK_KIB` (default 256: 32 KiB per
-//! routed (token, expert) task at top-8, as the PFS ring counts it) per prefill-chunk token. The
+//! 256 MiB + 10 KiB (the PFS ring's measured long-context attention temporaries) per KV token + 256 KiB
+//! (32 KiB per routed (token, expert) task at top-8, as the PFS ring counts it) per prefill-chunk token. The
 //! optional PFS staging ring is not counted: without room it falls back to the CPU twin.
 //! Nothing here runs on the step path, and it never changes the output of a request it admits.
 
@@ -72,13 +71,8 @@ pub(crate) struct WorkingSet {
 }
 
 impl WorkingSet {
-    pub(crate) fn from_env() -> Self {
-        let get = |name: &str, default: usize| mistralrs_quant::titan_cfg::num(name, default);
-        Self {
-            base: get("TITAN_ADMIT_BASE_MIB", 256) << 20,
-            per_kv_token: get("TITAN_ADMIT_CTX_KIB", 10) << 10,
-            per_chunk_token: get("TITAN_ADMIT_CHUNK_KIB", 256) << 10,
-        }
+    pub(crate) fn measured() -> Self {
+        Self { base: 256 << 20, per_kv_token: 10 << 10, per_chunk_token: 256 << 10 }
     }
 }
 
@@ -192,7 +186,7 @@ pub(crate) fn check(
         max_seq_len,
         kv_per_token,
         chunk: crate::models::quantized_qwen35_moe::prefill_chunk_size(),
-        ws: WorkingSet::from_env(),
+        ws: WorkingSet::measured(),
     };
     let n = need(prompt, max_new, &limits);
     // without a KV size from the loader the memory estimate would be meaningless: context only

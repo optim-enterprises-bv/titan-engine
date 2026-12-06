@@ -11,8 +11,7 @@
 //! - `gpt-oss`: `quantized_gpt_oss` (tiered MXFP4 experts)
 //! - `qwen3moe`: `quantized_qwen3_moe` when `TITAN_TIERED=1` (M1 tiering); upstream otherwise
 //!
-//! `TITAN_GGUF_ROUTE=upstream` sends everything to upstream's loader (comparisons). The titan path
-//! runs without PagedAttention (the fork's MTP, hybrid prefix cache and chunked prefill are unpaged).
+//! The titan path runs without PagedAttention (the fork's MTP, hybrid prefix cache and chunked prefill are unpaged).
 
 use crate::pipeline::llg::build_llg_factory;
 use crate::pipeline::text_models_inputs_processor::{InputMetadata, ModelInputs};
@@ -66,9 +65,6 @@ const MAX_VERIFY_ROWS: usize = 8;
 /// The titan architecture of a GGUF file (its `general.architecture`), when it loads through the
 /// fork-local models.
 pub(super) fn titan_arch(paths: &dyn ModelPaths) -> Result<Option<String>> {
-    if mistralrs_quant::titan_cfg::var("TITAN_GGUF_ROUTE").is_ok_and(|v| v == "upstream") {
-        return Ok(None);
-    }
     let Some(first) = paths.get_weight_filenames().first() else {
         return Ok(None);
     };
@@ -226,13 +222,9 @@ fn auto_settings(arch: &str, paths: &dyn ModelPaths, device: &Device, max_seq_le
         put("TITAN_KV_DYNAMIC", "1");
         put("TITAN_TIERED", "1");
         put("TITAN_TIERED_GPU_FRACTION", "auto");
-        // long prompts (262k window) need the pfs staging ring and prompt temporaries next to the preallocated KV:
-        // 1536 left ~900 MiB free at runtime and fell back to CPU-twin prefill; 2560 ran 25k-250k prompts cleanly
-        put("TITAN_TIERED_RESERVE_MIB", "2560");
-        put("TITAN_PFS", "1");
-        put("TITAN_PFS_HEADROOM_MIB", "768");
-        put("TITAN_DOORBELL", "1");
-        put("TITAN_CPU_ONEPASS", "1");
+        // a prompt borrows expert slots for its staging ring and gives them back in place for decode, so the reserve
+        // only covers decode: Qwen4-35B 1024 vs 3072 hit 95.8 vs 89.5%, 109k/129k prompts ran
+        put("TITAN_TIERED_RESERVE_MIB", "1024");
         let dir = first.parent().map(|d| d.to_path_buf()).unwrap_or_default();
         let candidates = [
             std::path::PathBuf::from(format!("{}.expert-profile.txt", first.display())),
@@ -313,7 +305,7 @@ pub(super) fn load(
     in_situ_quant: Option<IsqType>,
     paged_attn_config: Option<PagedAttentionConfig>,
 ) -> Result<Arc<Mutex<dyn Pipeline + Send + Sync>>> {
-    info!("GGUF architecture `{arch_name}`: titan fork-local loader (TITAN_GGUF_ROUTE=upstream for upstream's)");
+    info!("GGUF architecture `{arch_name}`: titan fork-local loader");
     if in_situ_quant.is_some() {
         anyhow::bail!("You are trying to in-situ quantize a GGUF model. This will not do anything.");
     }
@@ -355,12 +347,6 @@ pub(super) fn load(
             .map(|(f, path)| {
                 let m = unsafe { memmap2::Mmap::map(f)? };
                 mistralrs_quant::titan_register_mapped_file(m.as_ptr() as usize, m.len(), path);
-                // TITAN_TIERED_MADV=hugepage|random: whole-file advice (mmap cost experiments)
-                let _ = match mistralrs_quant::titan_cfg::var("TITAN_TIERED_MADV").as_deref() {
-                    Ok("hugepage") => m.advise(memmap2::Advice::HugePage),
-                    Ok("random") => m.advise(memmap2::Advice::Random),
-                    _ => Ok(()),
-                };
                 Ok(Arc::new(m))
             })
             .collect::<Result<Vec<_>>>()?
@@ -1190,7 +1176,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for TitanGGUFPipeline {
             return None;
         }
         // context lookup drafts fill a verification up to the rows one launch takes
-        let width = if crate::titan_lookup::enabled() { (MAX_VERIFY_ROWS / batch_size - 1).max(draft) } else { draft };
+        let width = (MAX_VERIFY_ROWS / batch_size - 1).max(draft);
         Some(crate::speculative::SpeculativeBatchPlan::new(width).without_target_hiddens())
     }
 

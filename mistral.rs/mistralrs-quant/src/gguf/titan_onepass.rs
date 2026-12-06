@@ -1,4 +1,4 @@
-//! `TITAN_CPU_ONEPASS`: a MoE layer's CPU misses as one host pass. For each missed (token, expert) task the CPU runs
+//! A MoE layer's CPU misses as one host pass. For each missed (token, expert) task the CPU runs
 //! gate/up, SwiGLU (candle's formula with the host's `exp`), the q8_1 requantization (the GPU kernel's layout and
 //! rounding) and down, with no GPU round trip between the projections. Only the SiLU's `exp` differs from the GPU,
 //! so an expert's output may move by a rounding step when it moves between the GPU and the CPU (the policy since
@@ -9,16 +9,11 @@
 use candle_core::{Result, Storage, Tensor};
 use rayon::prelude::*;
 
-pub(super) use super::super::titan_onepass_core::{q8_row_bytes, Misses, Out};
+pub(super) use super::super::titan_onepass_core::{q8_row_bytes, Misses};
 use super::super::titan_onepass_core::{self as core, ExpertRows};
-use super::{miss_pool, rows_per_chunk, titan_cpu, titan_pfs, Cache, Format, Policy, TieredExperts, NOT_RESIDENT};
+use super::{miss_pool, titan_cpu, titan_pfs, Cache, Format, TieredExperts, NOT_RESIDENT, ROWS_PER_CPU_CHUNK};
 use crate::utils::slice_ptr;
 
-/// `TITAN_CPU_ONEPASS`: 0 off, 1 row-split passes, 2 one core per missed expert.
-pub(crate) fn mode() -> u32 {
-    static M: crate::titan_cfg::GenCell<u32> = crate::titan_cfg::GenCell::new();
-    *M.get_or_init(|| crate::titan_cfg::var("TITAN_CPU_ONEPASS").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
-}
 
 fn par_for(n: usize, f: &(dyn Fn(usize) + Sync)) {
     match miss_pool() {
@@ -80,21 +75,13 @@ impl ExpertRows for TieredExperts {
 }
 
 impl TieredExperts {
-    /// Gate and up rows of every missed task (two-phase doorbell): row `i` of `g` / `u` belongs to `misses.tasks[i]`.
-    pub(super) fn gate_up_rows<'a>(gate: &TieredExperts, up: &TieredExperts, misses: &Misses, x: &(dyn Fn(usize) -> &'a [u8] + Sync), g: Out, u: Out, _ng: usize) {
-        core::gate_up_rows(gate, up, misses, x, g, u, rows_per_chunk(), &par_for);
-    }
 
-    /// Down rows of every missed task from the q8_1 activation `a(i)` (two-phase doorbell).
-    pub(super) fn down_rows<'a>(down: &TieredExperts, misses: &Misses, a: &(dyn Fn(usize) -> &'a [u8] + Sync), out: Out, _nd: usize) {
-        core::down_rows(down, misses, a, out, rows_per_chunk(), &par_for);
-    }
 
     /// Whether gate, up and down may take the one-pass path: static placement with the same experts resident in all
     /// three (so a task misses all three or none), no fingerprint slots, the down input is the gate/up output.
     pub(crate) fn onepass_ok(gate: &TieredExperts, up: &TieredExperts, down: &TieredExperts) -> bool {
         let projs = [gate, up, down];
-        if projs.iter().any(|p| p.policy != Policy::Static || p.flex > 0) || gate.n != up.n || down.k < gate.n || gate.k != up.k {
+        if gate.n != up.n || down.k < gate.n || gate.k != up.k {
             return false;
         }
         let maps: Vec<std::sync::MutexGuard<'_, Cache>> = projs.iter().map(|p| p.cache.lock().unwrap()).collect();
@@ -128,13 +115,13 @@ impl TieredExperts {
             let r = if input_dim1 == 1 { t / topk } else { t };
             &xq[r * xq_row_bytes..(r + 1) * xq_row_bytes]
         };
-        core::onepass(gate, up, down, misses, &x, out, rows_per_chunk(), mode() == 2, &par_for);
+        core::onepass(gate, up, down, misses, &x, out, ROWS_PER_CPU_CHUNK, false, &par_for);
         crate::titan_monitor::tiered_miss_ns(t_mon.elapsed().as_nanos() as u64);
     }
 }
 
 impl TieredExperts {
-    /// `TITAN_CPU_ONEPASS` without the doorbell: one routing-id sync (plus the input fetch when something misses),
+    /// The one-pass path without the doorbell: one routing-id sync (plus the input fetch when something misses),
     /// every GPU launch of the layer ahead of the CPU pass, then the down rows uploaded over the GPU's zeros.
     #[allow(clippy::type_complexity)]
     pub(super) fn forward_onepass_sync(
@@ -143,7 +130,6 @@ impl TieredExperts {
         down: &TieredExperts,
         xs: &Tensor,
         indices: &Tensor,
-        preds: &[([&TieredExperts; 3], usize, Tensor)],
         act: &dyn Fn(&Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
         let (batch, topk) = indices.dims2()?;
@@ -151,32 +137,14 @@ impl TieredExperts {
             titan_pfs::idle(&gate.dev, batch)?;
         }
         let qx = gate.quantize_input(xs)?;
-        let ids_host = if preds.is_empty() {
-            Self::routing_to_host(indices)?
-        } else {
-            let mut all = vec![indices.flatten_all()?];
-            for (_, _, p) in preds {
-                all.push(p.flatten_all()?);
-            }
-            let mut v = Self::routing_to_host(&Tensor::cat(&all, 0)?)?;
-            let mut rest = v.split_off(indices.elem_count());
-            for (projs, depth, p) in preds {
-                let tail = rest.split_off(p.elem_count());
-                Self::lookahead(projs, *depth, &rest);
-                rest = tail;
-            }
-            v
-        };
+        let ids_host = Self::routing_to_host(indices)?;
         for p in [gate, up, down] {
             p.prefetch(&ids_host);
         }
         let misses = {
-            let mut c = gate.cache.lock().unwrap();
-            if batch == 1 {
-                gate.score_predictions(&c.map, &ids_host);
-            }
+            let c = gate.cache.lock().unwrap();
             let m = Misses::new(&ids_host, |e| c.map[e as usize] == NOT_RESIDENT);
-            gate.touch_and_admit(&mut c, &ids_host, batch)?;
+            gate.count_hits(&c, &ids_host, batch);
             m
         };
         let xq_host = if misses.is_empty() { Vec::new() } else { gate.dev.clone_dtoh(&qx.xq)? };

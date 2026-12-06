@@ -1,4 +1,4 @@
-//! Tensor-core flash attention for CUDA prompt chunks (titan-engine, `TITAN_ATTN_FLASH_PREFILL`).
+//! Tensor-core flash attention for CUDA prompt chunks (titan-engine).
 //!
 //! Causal attention of a chunk's query rows `q` (1, h, s, 256) over the KV cache `k`, `v` (1, kvh, >= past + s,
 //! 256), row `i` seeing keys `< past + i + 1`, in one launch (plus a split merge): no score matrix, no mask
@@ -6,13 +6,9 @@
 //! (`titan-engine/oxide-kernels/flash-prefill`, llama.cpp fattn-mma numerics: f32 scores, bf16 probabilities),
 //! embedded as PTX; regenerate flash_prefill_oxide.ptx with its export_ptx.sh.
 //!
-//! Chunks from `TITAN_ATTN_FLASH_PREFILL_MIN` keys (default 1024, like flash-decode) take it; shorter prompts
-//! keep the eager path and its exact results. `TITAN_ATTN_FLASH_PREFILL=0` turns it off.
-//!
-//! `TITAN_ATTN_FLASH_PREFILL_KERNEL` picks the kernel: `w8` (default: Q in registers, cp.async K/V overlapped
-//! with the MMAs, 8 warps, 16 positions per block), `v2` (the same with 4 warps and v1's split ranges, so v1's
-//! bits exactly), `qg` / `qgw8` (Q fragments from L1), `v1` (the first kernel, synchronous tile loads). With one
-//! split all of them give v1's bits; `w8` splits the keys differently, which moves the f32 rounding only.
+//! Chunks from `MIN_KV` keys (1024, like flash-decode) take it; shorter prompts keep the eager path and its exact
+//! results. Prompts run `w8` (Q in registers, cp.async K/V overlapped with the MMAs, 8 warps, 16 positions per
+//! block); `v2`, `qg`, `qgw8` and `v1` stay in `KERNELS` for the kernel tests.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -45,10 +41,12 @@ const COMBINE: usize = KERNELS.len();
 const R6: usize = 6;
 /// Keys per tile.
 const TILE: usize = 32;
-const DEFAULT_MIN_KV: usize = 1024;
-/// Default `TITAN_ATTN_FLASH_PREFILL_UNITS`: blocks to aim for (split-KV fills in what the positions leave):
-/// ~4 waves at 2 blocks per SM on a 60-SM part.
-const DEFAULT_UNITS: usize = 480;
+/// Keys from which a prompt chunk takes the kernel.
+const MIN_KV: usize = 1024;
+/// Blocks to aim for (split-KV fills in what the positions leave): ~4 waves at 2 blocks per SM on a 60-SM part.
+const UNITS: usize = 480;
+/// The kernel of `KERNELS` prompts run (w8).
+const KERNEL: usize = 0;
 /// Fewest key tiles a split gets.
 const MIN_SPLIT_TILES: usize = 8;
 const MAX_SPLITS: usize = 16;
@@ -56,32 +54,7 @@ const HOST_TILE_SPLITS: usize = 2;
 /// Keys one u32 of a key-selection bitmap covers (32 blocks of 4).
 const SEL_KEYS_PER_WORD: usize = 128;
 
-struct Cfg {
-    on: bool,
-    min_kv: usize,
-    units: usize,
-    /// index into `KERNELS`
-    kernel: usize,
-}
 
-fn cfg() -> &'static Cfg {
-    static C: mistralrs_quant::titan_cfg::GenCell<Cfg> = mistralrs_quant::titan_cfg::GenCell::new();
-    C.get_or_init(|| {
-        let env = |n: &str, d: usize| mistralrs_quant::titan_cfg::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        let on = mistralrs_quant::titan_cfg::flag("TITAN_ATTN_FLASH_PREFILL", true);
-        let min_kv = env("TITAN_ATTN_FLASH_PREFILL_MIN", DEFAULT_MIN_KV).max(1);
-        let units = env("TITAN_ATTN_FLASH_PREFILL_UNITS", DEFAULT_UNITS).max(1);
-        let want = mistralrs_quant::titan_cfg::var("TITAN_ATTN_FLASH_PREFILL_KERNEL").unwrap_or_else(|_| "w8".into());
-        let kernel = KERNELS.iter().position(|k| k.0 == want).unwrap_or(0);
-        tracing::info!(
-            "titan attention: flash-prefill {} from {min_kv} keys, {units} blocks target, kernel {} ({} warps)",
-            if on { "on" } else { "off" },
-            KERNELS[kernel].1,
-            KERNELS[kernel].2
-        );
-        Cfg { on, min_kv, units, kernel }
-    })
-}
 
 type FnCache = Mutex<HashMap<(DeviceId, &'static str), CudaFunction>>;
 static FNS: OnceLock<FnCache> = OnceLock::new();
@@ -104,8 +77,7 @@ fn func_named(dev: &CudaDevice, name: &'static str) -> Result<CudaFunction> {
 /// Whether a prompt chunk of `rows` query rows ending at `kv_len` keys takes the kernel (the model shapes
 /// aside, which `supported` checks per call).
 pub(crate) fn wanted(rows: usize, kv_len: usize) -> bool {
-    let c = cfg();
-    c.on && rows > 1 && kv_len >= c.min_kv
+    rows > 1 && kv_len >= MIN_KV
 }
 
 /// Shape, dtype and layout support: CUDA, batch 1, bf16, head_dim 256, 8 query heads per KV head, contiguous
@@ -178,7 +150,7 @@ pub(crate) fn attend(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams, win: us
     let kvh0 = k.dim(1)?;
     let n_rep = h0 / kvh0;
     // 6 query heads per KV head (Qwen3.8 27B): the r6 kernel packs (position, head) rows without zero heads
-    let r6 = n_rep == R6 && q.dtype() == DType::BF16 && KERNELS[cfg().kernel].0 == "w8" && mistralrs_quant::titan_cfg::flag("TITAN_FLASH_R6", true);
+    let r6 = n_rep == R6 && q.dtype() == DType::BF16;
     if n_rep < N_REP && !r6 {
         // fewer query heads per KV head than the kernel packs (Qwen3.8 27B: 6): zero heads fill each group
         // (heads never mix), their rows are dropped after
@@ -203,12 +175,11 @@ pub(crate) fn attend(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams, win: us
     if (k_ptr | v_ptr | q_ptr) % 16 != 0 {
         candle_core::bail!("flash-prefill: q/K/V not 16-byte aligned");
     }
-    let kernel = cfg().kernel;
+    let kernel = KERNEL;
     let nw = KERNELS[kernel].2;
     let npb = if r6 { s.div_ceil(16 * nw / R6) } else { s.div_ceil(2 * nw) };
     let tiles = (if win > 0 { kv_len.min(win + 2 * nw) } else { kv_len }).div_ceil(TILE);
-    let nsplit = cfg()
-        .units
+    let nsplit = UNITS
         .div_ceil(npb * kvh)
         .min(tiles.div_ceil(MIN_SPLIT_TILES))
         .clamp(1, MAX_SPLITS);
@@ -361,7 +332,7 @@ pub(crate) fn attend_sel(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams, sel
     let (sel_p, sel_ws) = sel_ptr(sel, s, kv_len, &stream)?;
     let nw = 8;
     let npb = s.div_ceil(2 * nw);
-    let nsplit = cfg().units.div_ceil(npb * kvh).min(kv_len.div_ceil(TILE).div_ceil(MIN_SPLIT_TILES)).clamp(1, MAX_SPLITS);
+    let nsplit = UNITS.div_ceil(npb * kvh).min(kv_len.div_ceil(TILE).div_ceil(MIN_SPLIT_TILES)).clamp(1, MAX_SPLITS);
     let out = unsafe { dev.alloc::<half::bf16>(h * s * HEAD_DIM)? };
     let out_ptr = out.device_ptr(&stream).0;
     let (part, ml) = if nsplit > 1 {
@@ -430,8 +401,7 @@ fn attend_tiles(
         candle_core::bail!("flash-prefill host tiles: unsupported q {:?} k {:?} {:?}", q.shape(), k.shape(), k.dtype());
     }
     let n_rep = h0 / kvh;
-    let r6 = d == HEAD_DIM && n_rep == R6 && q.dtype() == DType::BF16 && KERNELS[cfg().kernel].0 == "w8"
-        && mistralrs_quant::titan_cfg::flag("TITAN_FLASH_R6", true);
+    let r6 = d == HEAD_DIM && n_rep == R6 && q.dtype() == DType::BF16;
     let q = if n_rep < N_REP && !r6 {
         let pad = Tensor::zeros((kvh, N_REP - n_rep, s, d), q.dtype(), q.device())?;
         Tensor::cat(&[&q.reshape((kvh, n_rep, s, d))?, &pad], 1)?.reshape((1, kvh * N_REP, s, d))?
@@ -463,7 +433,7 @@ fn attend_tiles(
     } else if r6 {
         (func_named(dev, "flash_prefill_w8_r6")?, 8usize, func_named(dev, "flash_prefill_host_merge")?)
     } else {
-        (func(dev, cfg().kernel)?, KERNELS[cfg().kernel].2, func_named(dev, "flash_prefill_host_merge")?)
+        (func(dev, KERNEL)?, KERNELS[KERNEL].2, func_named(dev, "flash_prefill_host_merge")?)
     };
     let npb = if r6 { s.div_ceil(16 * nw / R6) } else { s.div_ceil(2 * nw) };
     let q_ptr = dptr(&q, &stream)?;
@@ -567,7 +537,7 @@ pub(crate) fn attend_any_workspace_bytes(dtype: DType, head_dim: usize, q_heads:
     let ppb = 16;
     let npb = s.div_ceil(ppb);
     let tiles = (if win > 0 { kv_len.min(win + ppb) } else { kv_len }).div_ceil(TILE);
-    let nsplit = cfg().units.div_ceil((npb * groups * halves).max(1)).min(tiles.div_ceil(MIN_SPLIT_TILES)).clamp(1, MAX_SPLITS);
+    let nsplit = UNITS.div_ceil((npb * groups * halves).max(1)).min(tiles.div_ceil(MIN_SPLIT_TILES)).clamp(1, MAX_SPLITS);
     let part = if nsplit > 1 { nsplit * hp * s * (d + 2) * 4 } else { 0 };
     q_pad + out * 2 + part
 }
@@ -610,7 +580,7 @@ pub(crate) fn supported_any(q: &Tensor, k: &Tensor, v: &Tensor) -> bool {
 /// - head dim 256, f16: 2 per KV head `flash_prefill_r2_w8_f16o32` (f32 out only), else zero-padded to 8 heads per KV
 ///   head on `flash_prefill_w8_f16` / `_f16o32`;
 /// - head dim 512 (multiple of 8 query heads per KV head): `flash_prefill_d512` (bf16), `flash_prefill_d512_f16` /
-///   `_f16o32`; TITAN_ATTN_FLASH_PREFILL_D512_W8=1 takes the 8-warp twins where they exist;
+///   `_f16o32`;
 /// - head dim 128 (qwen3; at most 8 query heads per KV head, zero-padded to 8): `flash_prefill_d128_w8` (bf16), on f16
 ///   `flash_prefill_d128_w8_f16o32` (f32 out only).
 /// Returns (1, h, s, d), f32 when `out32` (f16 inputs only), else bf16.
@@ -643,20 +613,14 @@ pub(crate) fn attend_any(q: &Tensor, k: &Tensor, v: &Tensor, softmax_scale: f32,
         let o = attend_any(&qp, k, v, softmax_scale, win, out32)?;
         return o.reshape((kvh, N_REP, s, d))?.narrow(1, 0, n_rep)?.reshape((1, h, s, d))?.contiguous();
     }
-    let d512_w8 = {
-        static W8: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-        *W8.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_ATTN_FLASH_PREFILL_D512_W8", false))
-    };
-    let (name, nw): (&'static str, usize) = match (d, f16, out32, d512_w8) {
-        (128, false, _, _) => ("flash_prefill_d128_w8", 8),
-        (128, true, _, _) => ("flash_prefill_d128_w8_f16o32", 8),
-        (HEAD_DIM, _, false, _) => ("flash_prefill_w8_f16", 8),
-        (HEAD_DIM, _, true, _) => ("flash_prefill_w8_f16o32", 8),
-        (_, false, _, false) => ("flash_prefill_d512", 4),
-        (_, false, _, true) => ("flash_prefill_d512_w8", 8),
-        (_, true, true, _) => ("flash_prefill_d512_f16o32", 4),
-        (_, true, false, false) => ("flash_prefill_d512_f16", 4),
-        (_, true, false, true) => ("flash_prefill_d512_w8_f16", 8),
+    let (name, nw): (&'static str, usize) = match (d, f16, out32) {
+        (128, false, _) => ("flash_prefill_d128_w8", 8),
+        (128, true, _) => ("flash_prefill_d128_w8_f16o32", 8),
+        (HEAD_DIM, _, false) => ("flash_prefill_w8_f16", 8),
+        (HEAD_DIM, _, true) => ("flash_prefill_w8_f16o32", 8),
+        (_, false, _) => ("flash_prefill_d512", 4),
+        (_, true, true) => ("flash_prefill_d512_f16o32", 4),
+        (_, true, false) => ("flash_prefill_d512_f16", 4),
     };
     launch_named(&q, k, v, softmax_scale, win, name, nw, N_REP, out32)
 }
@@ -683,8 +647,7 @@ fn launch_named(q: &Tensor, k: &Tensor, v: &Tensor, softmax_scale: f32, win: usi
     let ppb = (16 / krep) * nw;
     let npb = s.div_ceil(ppb);
     let tiles = (if win > 0 { kv_len.min(win + ppb) } else { kv_len }).div_ceil(TILE);
-    let nsplit = cfg()
-        .units
+    let nsplit = UNITS
         .div_ceil(npb * groups * halves)
         .min(tiles.div_ceil(MIN_SPLIT_TILES))
         .clamp(1, MAX_SPLITS);

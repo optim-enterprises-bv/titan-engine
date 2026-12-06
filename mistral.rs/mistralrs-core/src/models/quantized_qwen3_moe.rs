@@ -66,7 +66,12 @@ impl Experts {
     /// SiLU-gated routed experts: `xs` is `(num_tokens, 1, hidden)`, `indices` is
     /// `(num_tokens, top_k)`; returns `(num_tokens, top_k, hidden)` (unweighted).
     pub(crate) fn forward(&self, xs: &Tensor, indices: &Tensor) -> Result<Tensor> {
-        self.forward_lookahead(xs, indices, &[])
+        #[cfg(feature = "cuda")]
+        if matches!(self, Experts::Tiered { .. }) {
+            // the CPU twin computes misses with `titan_cpu::silu_mul`: the GPU's SwiGLU must give its bits
+            return self.forward_act_silu(xs, indices, titan_swiglu, true);
+        }
+        self.forward_act_silu(xs, indices, |gate, up| crate::ops::mul_and_act(gate, up, crate::layers::Activation::Silu), true)
     }
 
     /// Whether a batch-1 forward runs entirely on the GPU stream (tiered experts through the doorbell), so a CUDA graph
@@ -80,27 +85,6 @@ impl Experts {
         }
     }
 
-    /// `forward`, first handing the tiered prefetcher each `(experts, depth, predicted ids)` of a later
-    /// layer; the predictions share the routing ids' device sync and never touch this layer's output.
-    pub(crate) fn forward_lookahead(
-        &self,
-        xs: &Tensor,
-        indices: &Tensor,
-        preds: &[(&Experts, usize, Tensor)],
-    ) -> Result<Tensor> {
-        #[cfg(feature = "cuda")]
-        if matches!(self, Experts::Tiered { .. }) {
-            // the CPU twin computes misses with `titan_cpu::silu_mul`: the GPU's SwiGLU must give its bits
-            return self.forward_act_lookahead(xs, indices, preds, titan_swiglu, true);
-        }
-        self.forward_act_lookahead(
-            xs,
-            indices,
-            preds,
-            |gate, up| crate::ops::mul_and_act(gate, up, crate::layers::Activation::Silu),
-            true,
-        )
-    }
 
     /// `forward` with `act(gate, up)` in place of SiLU gating, applied to the assembled
     /// `(num_tokens, top_k, n)` projections (GPU slots and CPU twin rows alike).
@@ -110,7 +94,7 @@ impl Experts {
         indices: &Tensor,
         act: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
-        self.forward_act_lookahead(xs, indices, &[], act, false)
+        self.forward_act_silu(xs, indices, act, false)
     }
 
     /// `forward` with the routed outputs reduced piecewise: `reduce(first_token, y)` maps the `(n, top_k, hidden)`
@@ -137,12 +121,11 @@ impl Experts {
         reduce(0, &self.forward(xs, indices)?)
     }
 
-    /// `forward_lookahead` and `forward_act` combined; `silu`: `act` is SiLU gating (the CPU one-pass path computes it).
-    pub(crate) fn forward_act_lookahead(
+    /// `forward` and `forward_act` combined; `silu`: `act` is SiLU gating (the CPU one-pass path computes it).
+    pub(crate) fn forward_act_silu(
         &self,
         xs: &Tensor,
         indices: &Tensor,
-        preds: &[(&Experts, usize, Tensor)],
         act: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
         silu: bool,
     ) -> Result<Tensor> {
@@ -181,40 +164,14 @@ impl Experts {
                     }
                 }
                 if silu {
-                    let fast: Vec<([&TieredExperts; 3], usize, Tensor)> = preds
-                        .iter()
-                        .filter_map(|(e, d, t)| match e {
-                            Experts::Tiered { gate, up, down } => Some(([gate, up, down], *d, t.clone())),
-                            Experts::Stock { .. } | Experts::Nq { .. } => None,
-                        })
-                        .collect();
-                    if fast.len() == preds.len() {
-                        if let Some(y) = TieredExperts::forward_fast(gate, up, down, xs, indices, &fast, &act)? {
-                            return Ok(y);
-                        }
+                    if let Some(y) = TieredExperts::forward_fast(gate, up, down, xs, indices, &act)? {
+                        return Ok(y);
                     }
                 }
                 // Quantize once for gate and up, then one device sync fetches the routing ids; the
                 // shared input goes to the host only if some routed expert is not GPU-resident.
                 let mut qx = gate.quantize_input(xs)?;
-                let ids_host = if preds.is_empty() {
-                    TieredExperts::routing_to_host(indices)?
-                } else {
-                    let mut all = vec![indices.flatten_all()?];
-                    for (_, _, p) in preds {
-                        all.push(p.flatten_all()?);
-                    }
-                    let mut v = TieredExperts::routing_to_host(&Tensor::cat(&all, 0)?)?;
-                    let mut rest = v.split_off(indices.elem_count());
-                    for (next, depth, p) in preds {
-                        let tail = rest.split_off(p.elem_count());
-                        if let Experts::Tiered { gate, up, down } = next {
-                            TieredExperts::lookahead(&[gate, up, down], *depth, &rest);
-                        }
-                        rest = tail;
-                    }
-                    v
-                };
+                let ids_host = TieredExperts::routing_to_host(indices)?;
                 if gate.any_miss(&ids_host) || up.any_miss(&ids_host) {
                     qx.fetch(gate.device())?;
                 }

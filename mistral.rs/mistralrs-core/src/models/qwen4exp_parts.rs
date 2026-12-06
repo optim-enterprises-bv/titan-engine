@@ -400,11 +400,6 @@ pub(crate) fn hc_init(x: &Tensor, hc: usize) -> Result<Tensor> {
 
 const PAGE_BYTES: usize = 4096;
 
-/// `TITAN_PLE_PREFETCH` (default on): MADV_WILLNEED on all of a pass's table rows before reading any.
-fn ple_prefetch() -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_PLE_PREFETCH", true))
-}
 
 /// `TITAN_PLE_TIMING=1`: log the mean PLE table gather time every 256 calls.
 fn ple_timing() -> bool {
@@ -412,13 +407,10 @@ fn ple_timing() -> bool {
     *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_PLE_TIMING", false))
 }
 
-/// `TITAN_PLE_RANDOM` (default on): MADV_RANDOM over the mapped PLE table. Its rows are read at hashed, scattered
+/// MADV_RANDOM over the mapped PLE table. Its rows are read at hashed, scattered
 /// offsets; with the default read-around a cold row's fault reads ~128 KiB, filling the page cache with unused rows
 /// that push out the tiered experts' host bytes.
 fn advise_random(map: &memmap2::Mmap, off: usize, len: usize) {
-    if !mistralrs_quant::titan_cfg::flag("TITAN_PLE_RANDOM", true) {
-        return;
-    }
     let a = map.as_ptr() as usize + off;
     let a0 = a & !(PAGE_BYTES - 1);
     unsafe { libc::madvise(a0 as *mut libc::c_void, len + (a - a0), libc::MADV_RANDOM) };
@@ -585,7 +577,7 @@ impl Ple {
 
     fn gather_rows(&self, rows: &[u32]) -> Result<Vec<f32>> {
         let row_bytes = self.head_dim / IQ4NL_BLOCK * IQ4NL_BYTES;
-        if ple_prefetch() {
+        {
             // queue every row's page read before the first touch: cold rows fault in parallel, not one by one
             let base = self.table.as_ptr() as usize + self.table_off;
             for &r in rows.iter().filter(|r| (**r as usize) < self.table_rows) {
@@ -693,6 +685,11 @@ impl Ple {
         let keep = ctx_tokens.len().min(n_prev + STATE_REWIND);
         let new_tokens = ctx_tokens[ctx_tokens.len() - keep..].to_vec();
         let all = Tensor::cat(&[&kept, &normed], 0)?;
+        // a rollback deeper than this pass's rows leaves fewer rows: zeros fill the front, past any rewind's reach
+        let all = match keep_rows.checked_sub(all.dim(0)?) {
+            Some(short) if short > 0 => Tensor::cat(&[&Tensor::zeros((short, hd), DType::F32, x.device())?, &all], 0)?,
+            _ => all,
+        };
         let new_hist = all.narrow(0, all.dim(0)? - keep_rows, keep_rows)?.contiguous()?;
         states.insert(slot, PleState { pos: pos + t, tokens: new_tokens, hist: new_hist });
         (x + gated)? + conv
@@ -977,8 +974,7 @@ impl Qsa {
             return Ok(None);
         };
         let l = pos + t;
-        // TITAN_QSA=0: dense causal attention (debug comparison against the selection)
-        if l <= self.dense_keys() || !mistralrs_quant::titan_cfg::flag("TITAN_QSA", true) {
+        if l <= self.dense_keys() {
             return Ok(None);
         }
         let dev = h.device();

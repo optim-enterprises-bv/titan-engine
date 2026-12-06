@@ -42,7 +42,7 @@ impl TieredExperts {
 
     /// `forward_q` for a prefill chunk (`streams`): the slot-map GEMV over the resident slots, then the
     /// same kernel over the staging buffer the non-resident experts were copied into. Experts left out of
-    /// the stream (`TITAN_PFS_SHARE` < 1) go to the CPU twin. Bit-identical to `forward_q`; `None` when
+    /// the stream go to the CPU twin. Bit-identical to `forward_q`; `None` when
     /// no staging buffer could be had.
     pub fn forward_streamed(&self, q: &QInput, ids: &Tensor, ids_host: &[u32]) -> Result<Option<Tensor>> {
         let Some(src) = self.pfs() else {
@@ -68,7 +68,7 @@ impl TieredExperts {
         {
             let (ids_ptr, g1) = slice_ptr(ids_slice, ids_layout.start_offset());
             let (xq_ptr, g2) = slice_ptr(&q.xq, 0);
-            let (w_ptr, g3) = slice_ptr(&cache.slots, 0);
+            let (w_ptr, g3) = slice_ptr(&*cache.slots, 0);
             let (map_ptr, g4) = slice_ptr(&cache.slot_map, 0);
             let (stage_ptr, g5) = slice_ptr(&src.stage_map, 0);
             let (out_ptr, g6) = slice_ptr(&out, 0);
@@ -97,9 +97,9 @@ impl TieredExperts {
         Ok(Some(self.wrap(out, batch, topk)))
     }
 
-    /// Whether streamed forwards of this tensor run the grouped MMQ (`TITAN_PFS_KERNEL=mmq`, K-quants).
+    /// Whether streamed forwards of this tensor run the grouped MMQ (K-quants).
     pub fn streams_mmq(&self) -> bool {
-        titan_pfs::mmq() && crate::gguf::fast_mmq::supports_grouped(self.dtype, self.k)
+        crate::gguf::fast_mmq::supports_grouped(self.dtype, self.k)
     }
 
     /// `forward_streamed` through llama.cpp's grouped MMQ (`streams_mmq`): the dispatch sorts the tasks by
