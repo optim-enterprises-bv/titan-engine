@@ -1,4 +1,4 @@
-//! Chunked gated delta rule prefill on tensor cores (`TITAN_GDN_TC`, default on; `TITAN_GDN_TC_CHECK=1` compares
+//! Chunked gated delta rule prefill on tensor cores (`TITAN_GDN_TC_CHECK=1` compares
 //! against the sequential kernel). Per 16-token chunk from state S0 with in-chunk cumulative decay gamma:
 //! delta = beta v - beta gamma (K S0) - A delta (A[t][i] = beta_t gamma_t/gamma_i k_t.k_i, i < t),
 //! y = gamma (Q S0) + M delta (M[t][i] = gamma_t/gamma_i q_t.k_i, i <= t), S = gamma_C S0 + (K gamma_C/gamma)^T delta.

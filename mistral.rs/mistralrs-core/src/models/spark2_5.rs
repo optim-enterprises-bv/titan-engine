@@ -269,8 +269,7 @@ impl Attention {
         })
     }
 
-    // prompt passes from TITAN_ATTN_FLASH_PREFILL_MIN keys take the flash-prefill kernel (sliding layers with its key
-    // window, TITAN_SPARK_FLASH_SWA=0: the banded eager path, TITAN_SPARK_BANDED=0: the whole mask)
+    // prompt passes from 1024 keys take the flash-prefill kernel (sliding layers with its key window)
     fn attend(
         &self,
         q: &Tensor,

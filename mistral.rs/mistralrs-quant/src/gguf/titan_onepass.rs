@@ -9,7 +9,7 @@
 use candle_core::{Result, Storage, Tensor};
 use rayon::prelude::*;
 
-pub(super) use super::super::titan_onepass_core::{q8_row_bytes, Misses, Out};
+pub(super) use super::super::titan_onepass_core::{q8_row_bytes, Misses};
 use super::super::titan_onepass_core::{self as core, ExpertRows};
 use super::{miss_pool, titan_cpu, titan_pfs, Cache, Format, TieredExperts, NOT_RESIDENT, ROWS_PER_CPU_CHUNK};
 use crate::utils::slice_ptr;

@@ -2193,7 +2193,7 @@ impl PagedAttention {
     /// contiguous (1, kv_heads, keys, head_dim) tensor. The layer's sliding window comes from `SdpaParams` (the kernel's
     /// key window), not from the mask, which for a text prompt is the same causal / sliding mask. Anything the kernels
     /// or this gather cannot take (alibi, sinks, softcap, non-causal multimodal context, windowed block-table views,
-    /// ragged batches, f32, short contexts below `TITAN_ATTN_FLASH_PREFILL_MIN`) returns None: the generic paths.
+    /// ragged batches, f32, short contexts below the flash-prefill key threshold) returns None: the generic paths.
     #[cfg(all(feature = "cuda", target_family = "unix"))]
     fn try_titan_flash_prefill(
         &self,

@@ -1,4 +1,4 @@
-//! Split-K flash-decoding for CUDA decode rows (titan-engine, `TITAN_ATTN_FLASH`).
+//! Split-K flash-decoding for CUDA decode rows (titan-engine).
 //!
 //! One `split` + one `combine` launch per attention layer and step covers every query row of the
 //! step (the decode row, or the MTP verify rows): each KV head's K and V are read once for its
@@ -10,7 +10,7 @@
 //!
 //! Numerics: llama.cpp fattn-vec style (f32 scaled Q, f32 dots and V accumulation, fast-math expf,
 //! combine by max-rescaled sums), not the cuBLASLt path's bf16-rounded scores and probabilities;
-//! hence the threshold `TITAN_ATTN_FLASH_MIN`: shorter contexts keep the existing path and its
+//! hence the threshold `MIN_KV`: shorter contexts keep the existing path and its
 //! exact results.
 //!
 //! The kernels are cuda-oxide (`titan-engine/oxide-kernels/flash-decode`), embedded as PTX and

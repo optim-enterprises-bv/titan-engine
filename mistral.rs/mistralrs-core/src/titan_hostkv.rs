@@ -28,7 +28,7 @@ const HEAD_DIM: usize = 256;
 pub(crate) const CPU_MAX_ROWS: usize = 8;
 /// Keys per CPU work unit; fixed so the split (and the rounding) never depends on the call's other rows.
 const KEY_CHUNK: usize = 1024;
-/// Default `TITAN_KV_HOST_TILE`: cached keys per host-to-device tile of a prompt chunk.
+/// Cached keys per host-to-device tile of a prompt chunk.
 const DEFAULT_TILE: usize = 8192;
 /// e4m3 shifted into an f16 is 2^-8 of its value (exponent bias 7 vs 15).
 const E4M3_AS_F16_SCALE: f32 = 256.0;
@@ -56,7 +56,7 @@ pub(crate) fn tile() -> usize {
 /// bandwidth (every core). Q4_K_M 27B decode on the 24-core 285HX, at ~0.3k / 12k / 40k context: 8 threads 41.3 /
 /// 27.8 / 13.6 tok/s, every core 40.1 / 31.5 / 18.0.
 const SMALL_POOL_MAX_KEYS: usize = 4096;
-/// Default `TITAN_HOSTKV_SMALL_THREADS`.
+/// Threads of the small-cache pool.
 const SMALL_POOL_THREADS: usize = 8;
 /// Longest a pre-woken attention thread spins waiting for its call (see `prewarm`).
 const PREWARM_SPIN_LIMIT: std::time::Duration = std::time::Duration::from_millis(5);

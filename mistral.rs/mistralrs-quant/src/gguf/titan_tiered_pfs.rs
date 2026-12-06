@@ -42,7 +42,7 @@ impl TieredExperts {
 
     /// `forward_q` for a prefill chunk (`streams`): the slot-map GEMV over the resident slots, then the
     /// same kernel over the staging buffer the non-resident experts were copied into. Experts left out of
-    /// the stream (`TITAN_PFS_SHARE` < 1) go to the CPU twin. Bit-identical to `forward_q`; `None` when
+    /// the stream go to the CPU twin. Bit-identical to `forward_q`; `None` when
     /// no staging buffer could be had.
     pub fn forward_streamed(&self, q: &QInput, ids: &Tensor, ids_host: &[u32]) -> Result<Option<Tensor>> {
         let Some(src) = self.pfs() else {

@@ -73,7 +73,7 @@ fn miss_pool() -> Option<&'static super::titan_spin::SpinPool> {
 
 
 /// GPU residency: which expert sits in which slot, and when each slot was last used.
-struct Cache {
+pub(super) struct Cache {
     slots: super::titan_static_pool::FixedSlots,
     slot_map: CudaSlice<u32>,
     /// expert -> slot or NOT_RESIDENT (host mirror of `slot_map`)
@@ -939,7 +939,7 @@ impl TieredExperts {
     }
 
     /// Whether a batch-1 forward of these projections runs entirely on the GPU stream with the doorbell (no host sync),
-    /// so it can be captured into a CUDA graph (`titan_doorbell::record_begin`). `TITAN_GRAPH_MOE=0` turns it off.
+    /// so it can be captured into a CUDA graph (`titan_doorbell::record_begin`).
     pub fn doorbell_capturable(gate: &TieredExperts, up: &TieredExperts, down: &TieredExperts) -> bool {
         trace_path().is_none()
             && !gate.all_resident()

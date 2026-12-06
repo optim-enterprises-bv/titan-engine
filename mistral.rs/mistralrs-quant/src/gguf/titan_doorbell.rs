@@ -272,22 +272,17 @@ impl Doorbell {
         Ok(())
     }
 
-    fn seq_ptr(&self) -> (u64, ()) {
-        (self.seq_dev, ())
-    }
-
     /// Copy `n_ids` ids from `ids_ptr` and `xq_bytes` from `xq_ptr` to the regions at `ids_off` / `xq_off`, then
     /// publish the next sequence number.
     #[allow(clippy::too_many_arguments)]
     fn publish(&self, dev: &CudaDevice, ids_ptr: u64, n_ids: usize, xq_ptr: u64, xq_bytes: usize, xq_off: usize) -> Result<()> {
         let f = dev.get_or_load_custom_func("db_publish", MODULE, PTX)?;
-        let (seq, g) = self.seq_ptr();
+        let seq = self.seq_dev;
         let (n_ids, xq_vec) = (n_ids as u32, (xq_bytes / 16) as u32);
         let (host_ids, host_xq, ctl) = (self.dev_base + self.layout.ids as u64, self.dev_base + xq_off as u64, self.dev_base);
         let mut b = f.builder();
         b.arg(&ids_ptr).arg(&n_ids).arg(&xq_ptr).arg(&xq_vec).arg(&host_ids).arg(&host_xq).arg(&seq).arg(&ctl);
         unsafe { b.launch(LaunchConfig { grid_dim: (1, 1, 1), block_dim: (PUBLISH_THREADS, 1, 1), shared_mem_bytes: 0 }) }.w()?;
-        drop(g);
         Ok(())
     }
 
@@ -296,7 +291,7 @@ impl Doorbell {
     fn collect(&self, dev: &CudaDevice, hdr_off: usize, rows_off: usize, out: &mut CudaSlice<f32>, n: usize, tasks: usize) -> Result<()> {
         let (blocks, threads) = (COLLECT_BLOCKS, COLLECT_THREADS);
         let f = dev.get_or_load_custom_func("db_collect", MODULE, PTX)?;
-        let (seq, g0) = self.seq_ptr();
+        let seq = self.seq_dev;
         let (ctl, timeout) = (self.dev_base, WAIT_TIMEOUT_NS);
         let (hdr, rows) = (self.dev_base + hdr_off as u64, self.dev_base + rows_off as u64);
         let (out_ptr, g) = slice_ptr(out, 0);
@@ -304,10 +299,9 @@ impl Doorbell {
         let mut b = f.builder();
         b.arg(&seq).arg(&ctl).arg(&timeout).arg(&hdr).arg(&rows).arg(&out_ptr).arg(&n_u).arg(&max_rows);
         unsafe { b.launch(LaunchConfig { grid_dim: (blocks, 1, 1), block_dim: (threads, 1, 1), shared_mem_bytes: 0 }) }.w()?;
-        drop((g0, g));
+        drop(g);
         Ok(())
     }
-
 
     fn push(&self, job: Job) {
         self.queue.lock().unwrap().push_back(job);

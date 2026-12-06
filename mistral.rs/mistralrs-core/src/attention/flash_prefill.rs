@@ -1,4 +1,4 @@
-//! Tensor-core flash attention for CUDA prompt chunks (titan-engine, `TITAN_ATTN_FLASH_PREFILL`).
+//! Tensor-core flash attention for CUDA prompt chunks (titan-engine).
 //!
 //! Causal attention of a chunk's query rows `q` (1, h, s, 256) over the KV cache `k`, `v` (1, kvh, >= past + s,
 //! 256), row `i` seeing keys `< past + i + 1`, in one launch (plus a split merge): no score matrix, no mask
@@ -6,13 +6,9 @@
 //! (`titan-engine/oxide-kernels/flash-prefill`, llama.cpp fattn-mma numerics: f32 scores, bf16 probabilities),
 //! embedded as PTX; regenerate flash_prefill_oxide.ptx with its export_ptx.sh.
 //!
-//! Chunks from `TITAN_ATTN_FLASH_PREFILL_MIN` keys (default 1024, like flash-decode) take it; shorter prompts
-//! keep the eager path and its exact results. `TITAN_ATTN_FLASH_PREFILL=0` turns it off.
-//!
-//! `TITAN_ATTN_FLASH_PREFILL_KERNEL` picks the kernel: `w8` (default: Q in registers, cp.async K/V overlapped
-//! with the MMAs, 8 warps, 16 positions per block), `v2` (the same with 4 warps and v1's split ranges, so v1's
-//! bits exactly), `qg` / `qgw8` (Q fragments from L1), `v1` (the first kernel, synchronous tile loads). With one
-//! split all of them give v1's bits; `w8` splits the keys differently, which moves the f32 rounding only.
+//! Chunks from `MIN_KV` keys (1024, like flash-decode) take it; shorter prompts keep the eager path and its exact
+//! results. Prompts run `w8` (Q in registers, cp.async K/V overlapped with the MMAs, 8 warps, 16 positions per
+//! block); `v2`, `qg`, `qgw8` and `v1` stay in `KERNELS` for the kernel tests.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -584,7 +580,7 @@ pub(crate) fn supported_any(q: &Tensor, k: &Tensor, v: &Tensor) -> bool {
 /// - head dim 256, f16: 2 per KV head `flash_prefill_r2_w8_f16o32` (f32 out only), else zero-padded to 8 heads per KV
 ///   head on `flash_prefill_w8_f16` / `_f16o32`;
 /// - head dim 512 (multiple of 8 query heads per KV head): `flash_prefill_d512` (bf16), `flash_prefill_d512_f16` /
-///   `_f16o32`; TITAN_ATTN_FLASH_PREFILL_D512_W8=1 takes the 8-warp twins where they exist;
+///   `_f16o32`;
 /// - head dim 128 (qwen3; at most 8 query heads per KV head, zero-padded to 8): `flash_prefill_d128_w8` (bf16), on f16
 ///   `flash_prefill_d128_w8_f16o32` (f32 out only).
 /// Returns (1, h, s, d), f32 when `out32` (f16 inputs only), else bf16.

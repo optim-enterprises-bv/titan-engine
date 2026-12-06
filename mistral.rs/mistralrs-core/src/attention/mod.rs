@@ -403,7 +403,7 @@ pub(crate) fn titan_dump_rows(layer: usize, t: &Tensor) -> Result<()> {
 }
 
 /// Whether a CUDA prompt chunk of `rows` query rows ending at `kv_len` keys runs the flash-prefill kernel
-/// (`TITAN_ATTN_FLASH_PREFILL`); the model's shapes must also pass `flash_prefill_supported`.
+/// the model's shapes must also pass `flash_prefill_supported`.
 pub(crate) fn flash_prefill_wanted(rows: usize, kv_len: usize) -> bool {
     #[cfg(feature = "cuda")]
     {
@@ -992,7 +992,7 @@ impl Sdpa {
             return gqa_grouped_sdpa(&f(q)?, &f(k)?, &f(v)?, None, sdpa_params)?.to_dtype(q.dtype());
         }
 
-        // titan flash-decode: one decode row at or above TITAN_ATTN_FLASH_MIN keys (it sees them all)
+        // titan flash-decode: one decode row at or above the flash-decode key threshold (it sees them all)
         if mask.is_none() && seq_len == 1 {
             let kv_len = k.dim(2)?;
             if kv_len > 0 && flash_decode_first_row(q, k, v, kv_len - 1, 1, sdpa_params, None) == 0 {

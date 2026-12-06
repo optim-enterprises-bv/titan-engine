@@ -194,17 +194,10 @@ fn dflash_prefix_replay(
     }
 }
 
-/// `TITAN_DFLASH_CTX_WINDOW` (default 0 = unbounded): context rows a full-attention drafter layer attends to, so its
-/// context lives in a fixed ring instead of growing with the sequence.
+/// Context rows a full-attention drafter layer attends to: unbounded (the context grows with the sequence).
 fn full_attention_ctx_window() -> Option<usize> {
-    let w = mistralrs_quant::titan_cfg::var("TITAN_DFLASH_CTX_WINDOW")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_FULL_ATTENTION_CTX_WINDOW);
-    (w > 0).then_some(w)
+    None
 }
-
-const DEFAULT_FULL_ATTENTION_CTX_WINDOW: usize = 0;
 
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct DFlashSpecificConfig {

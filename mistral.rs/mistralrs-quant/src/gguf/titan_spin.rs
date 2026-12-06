@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering:
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-/// How long an idle worker spins before parking (`TITAN_TIERED_SPIN_US`).
+/// How long an idle worker spins before parking.
 const DEFAULT_SPIN_US: u64 = 2000;
 
 struct Job<'a> {

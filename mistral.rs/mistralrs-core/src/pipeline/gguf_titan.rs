@@ -1176,7 +1176,7 @@ impl crate::speculative::driver::SpeculativePipelineExt for TitanGGUFPipeline {
             return None;
         }
         // context lookup drafts fill a verification up to the rows one launch takes
-        let width = if crate::titan_lookup::enabled() { (MAX_VERIFY_ROWS / batch_size - 1).max(draft) } else { draft };
+        let width = (MAX_VERIFY_ROWS / batch_size - 1).max(draft);
         Some(crate::speculative::SpeculativeBatchPlan::new(width).without_target_hiddens())
     }
 

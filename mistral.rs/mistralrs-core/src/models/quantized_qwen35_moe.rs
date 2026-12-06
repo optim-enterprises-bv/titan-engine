@@ -617,7 +617,7 @@ impl FullAttention {
             }
             let past = k.dim(2)? - rows;
             if crate::attention::flash_decode_first_row(q, k, v, past, rows, &self.sdpa_params, None) == 0 {
-                // decode rows past TITAN_ATTN_FLASH_MIN keys: flash-decode reads F8E4M3 (as verify rows do)
+                // decode rows past the flash-decode key threshold: flash-decode reads F8E4M3 (as verify rows do)
                 let (b, h, m, d) = q.dims4()?;
                 return crate::attention::flash_decode_rows(q, k, v, past, &self.sdpa_params)?
                     .reshape((b, m, h, d))?
@@ -815,7 +815,7 @@ impl FullAttention {
             return y.transpose(1, 2)?.reshape((b_sz, n, ()));
         }
         let past = k.dim(2)? - n;
-        // rows from `first` on (their key counts at or above TITAN_ATTN_FLASH_MIN) share one
+        // rows from `first` on (their key counts at or above the flash-decode threshold) share one
         // flash-decode call; each still equals its decode step (the kernel is row-exact)
         // verification is not row-exact: every row on the one flash call, which reads the cache once
         let min_kv = (n > 1).then_some(1);
@@ -1672,15 +1672,12 @@ fn expert_sum(p: &Tensor) -> Result<Tensor> {
     x.squeeze(1)
 }
 
-/// `TITAN_PREFILL_MOE_PIECE=<rows>` (default 512, 0 = off): a prompt chunk of more rows (a big chunk) runs its
-/// MoE layers' down projections and expert sums in pieces of this many rows against one staged copy of the
-/// experts (and the MTP block's experts piece by piece), so its MoE temporaries stay at the size of a
-/// `TITAN_PREFILL_CHUNK` chunk while the expert copies are still amortised over the whole chunk.
-/// Most rows a prompt chunk's MoE piece grows to (`TITAN_PREFILL_MOE_PIECE_MAX`) while VRAM allows: 512-row pieces
-/// gave each of 256 experts ~16 of an MMQ tile's 128 rows (Qwen4-35B-A3B 30k prompt 16.4 -> 14.3 s at 2048).
-/// Largest MoE piece of a prompt chunk.
+/// Most rows a prompt chunk's MoE piece grows to while VRAM allows: 512-row pieces gave each of 256 experts ~16 of
+/// an MMQ tile's 128 rows (Qwen4-35B-A3B 30k prompt 16.4 -> 14.3 s at 2048).
 const MOE_PIECE_MAX: usize = 2048;
-/// MoE rows a prompt chunk runs at once before `moe_piece` grows it.
+/// A prompt chunk of more rows (a big chunk) runs its MoE layers' down projections and expert sums in pieces of
+/// this many rows against one staged copy of the experts, so its MoE temporaries stay at a prompt chunk's size
+/// while the expert copies are still amortised over the whole chunk.
 const MOE_PIECE: usize = 512;
 /// Device bytes a MoE piece takes per row (f32 routed outputs, their weighted copy, gate/up/act; 8 experts x 2048).
 const MOE_PIECE_ROW_BYTES: usize = 192 << 10;
@@ -2184,8 +2181,7 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
         // nvcc twin. The rows kernel is gated bit-identical to nvcc's batch-1
         // `mmvq_gguf_*_plain_cuda1`, and it is the copy we can rebuild and tune here (the nvcc twin
         // runs Q3_K at ~370 GB/s against ~660 for Q4_K).
-        // One decision for one knob: `titan_cfg::q3k_rows_enabled` (explicit TITAN_Q3K_ROWS wins,
-        // else the measured route row for this device). This site used to default it off while
+        // One decision: `titan_cfg::q3k_rows_enabled` (the measured route row for this device). This site used to default it off while
         // fast_mmvq defaulted it on; the 2026-10-27 A/B measured +0..3% (within noise at 1k keys,
         // +3% at 8.2k), so the row says on and both sites now agree.
         #[cfg(feature = "cuda")]
@@ -3261,7 +3257,6 @@ impl ModelWeights {
         {
             return Ok(None);
         }
-        let base0 = ctx.seqlen_offsets().first().copied().unwrap_or(0);
         let big = prefill_big_chunk();
         let bounds = if split.is_empty() {
             prefill_grid_bounds(l, c, big)
@@ -3436,7 +3431,7 @@ impl ModelWeights {
         // decode: each residual add and the RMSNorm after it as one kernel (titan_add_rmsnorm), the next layer's input
         // norm carried over in `pending`
         #[cfg(feature = "cuda")]
-        // prompt rows too (TITAN_ADD_NORM_PREFILL, default on): the kernel runs one block per row with rmsnorm_f32's
+        // prompt rows too: the kernel runs one block per row with rmsnorm_f32's
         // per-row order, and a prompt chunk's unfused cast_bf16_f32 + badd + rmsnorm + cast_f32_bf16 took ~0.55 ms of
         // each 2048-row layer, twice per layer
         let fuse = x.device().is_cuda()
@@ -4412,7 +4407,7 @@ impl ModelWeights {
             // the routed experts inside the layer's segment when they run on the stream alone (doorbell): one graph per
             // layer instead of a graph, the eager expert launches and another graph
             let in_graph = moe.experts.graph_capturable();
-            // TITAN_GRAPH_RUNS (default on): consecutive GDN layers with captured experts are one segment, so the
+            // consecutive GDN layers with captured experts are one segment, so the
             // layers between two attention layers launch as one graph without the per-segment output and input copies
             if in_graph && matches!(layer.mixer, Mixer::Linear(_)) {
                 let mut j = i + 1;

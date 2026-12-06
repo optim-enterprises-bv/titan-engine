@@ -1386,8 +1386,7 @@ impl FastExpertsWeights {
 
 
     /// Experts whose down projection K (the expert FFN width) is not a multiple of 256 (REDCELL-26B: 704):
-    /// prompts run [`Self::forward_grouped_pieces`] (`TITAN_MOE_UNALIGNED_DECODE=1`: the per-token fused decode
-    /// kernels instead, the a7ea678f9 routing). No effect on other shapes.
+    /// prompts run [`Self::forward_grouped_pieces`]. No effect on other shapes.
     #[cfg(feature = "cuda")]
     fn down_k_unaligned(&self) -> bool {
         self.fused_down_proj

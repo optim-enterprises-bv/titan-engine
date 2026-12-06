@@ -256,8 +256,6 @@ fn cuda_arch(_dev: &candle_core::Device) -> &'static str {
 
 /// Whether Q3_K single-row decode matvecs take the in-tree cuda-oxide rows kernel.
 ///
-/// One decision for one knob. This used to be two divergent defaults (`TITAN_Q3K_ROWS` defaulted on
-/// in `gguf::fast_mmvq` and off in the qwen35 MoE path, each with its own recorded measurement).
 /// The measured route row for this device arch, else the generic path.
 ///
 /// Keyed on compute capability rather than the marketing device name: it is what the row's kernel was
