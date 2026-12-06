@@ -26,6 +26,19 @@ use crate::utils::slice_ptr;
 /// oxide-kernels/titan-doorbell (cuda-oxide).
 const PTX: &str = include_str!("titan_doorbell_oxide.ptx");
 const MODULE: &str = "titan_doorbell_oxide";
+/// Threads per block of `db_put_u32`.
+const PUT_THREADS: u32 = 128;
+
+/// `*addrs[i] = vals[i]` (u32) for the `n` pairs at host-pinned `addrs` / `vals`, on `dev`'s stream.
+pub(super) fn put_u32(dev: &CudaDevice, addrs: u64, vals: u64, n: usize) -> Result<()> {
+    let f = dev.get_or_load_custom_func("db_put_u32", MODULE, PTX)?;
+    let n_u = n as u32;
+    let mut b = f.builder();
+    b.arg(&addrs).arg(&vals).arg(&n_u);
+    unsafe { b.launch(LaunchConfig { grid_dim: (n_u.div_ceil(PUT_THREADS), 1, 1), block_dim: (PUT_THREADS, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+    Ok(())
+}
+
 /// Largest forward (tokens) the doorbell takes; larger ones run the synchronous path.
 pub(super) const MAX_ROWS: usize = 64;
 /// Word offsets in the control block (oxide-kernels/titan-doorbell), each on its own cache line.
