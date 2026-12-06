@@ -141,7 +141,7 @@ mod kernels {
 use kdiff::{Arg, Harness, Rng, Tally, as_bytes, contiguous, layout_info};
 
 fn main() {
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let h = Harness::new(&format!("{root}/reference/candle/affine.ptx"), &format!("{root}/candle-affine/candle_affine.ptx"));
     let mut t = Tally::default();
     let mut rng = Rng(0xAFF1);

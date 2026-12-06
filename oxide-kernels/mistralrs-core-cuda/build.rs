@@ -2,8 +2,14 @@
 //! --use_fast_math, sm_120a, --default-stream per-thread) so the gate can call each extern "C"
 //! launcher from C and from Rust on identical inputs.
 fn main() {
-    let home = std::env::var("HOME").unwrap();
-    let dir = format!("{home}/titan-engine/oxide-kernels/reference/mistralrs-core");
+    let refs = concat!(env!("CARGO_MANIFEST_DIR"), "/../reference");
+    let dir = format!("{refs}/mistralrs-core");
+    println!("cargo:rerun-if-changed=build.rs");
+    let lib = format!("{dir}/libmistralrscuda.a");
+    if !std::path::Path::new(&lib).exists() {
+        println!("cargo:warning=no {lib}: reference gate not linked");
+        return;
+    }
     println!("cargo:rustc-link-search=native={dir}");
     println!("cargo:rustc-link-lib=static=mistralrscuda");
     println!("cargo:rustc-link-search=native=/usr/local/cuda/lib64");
@@ -13,7 +19,7 @@ fn main() {
     // v0.9.4 graph / input-packing launchers (cuda_graph_copy_2d_bytes, pad_decode_input_u32, pack_completion_input_u32):
     // the nvcc objects of the v0.9.4 build (reference/mistralrs-core-094), every exported C symbol renamed v094_<name>
     // (graph.o also defines the old cuda_graph_copy_bytes, which libmistralrscuda.a already has).
-    let d094 = format!("{home}/titan-engine/oxide-kernels/reference/mistralrs-core-094");
+    let d094 = format!("{refs}/mistralrs-core-094");
     let out = std::env::var("OUT_DIR").unwrap();
     let mut objs = Vec::new();
     for stem in ["graph", "input_packing"] {

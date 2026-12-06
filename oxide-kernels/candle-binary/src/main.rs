@@ -843,7 +843,7 @@ fn span(dims: &[usize], strides: &[usize]) -> usize {
 }
 
 fn main() {
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let h = Harness::new(&format!("{root}/reference/candle/binary.ptx"), &format!("{root}/candle-binary/candle_binary.ptx"));
     let mut t = Tally::default();
     let mut rng = Rng(0xB1_4A_27);

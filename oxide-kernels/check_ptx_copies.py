@@ -21,7 +21,7 @@ BLOCK_START = re.compile(r"^(\.visible |\.extern |\.weak )?(\.entry|\.func|\.glo
 # branch labels carry the function's position in the file (`$L__BB<fn>_<n>`), which follows the unstable order
 LABEL = re.compile(r"\$L__BB\d+_")
 # shared-memory symbols are numbered in emission order too
-SHARED = re.compile(r"__shared_mem_\d+")
+SHARED = re.compile(r"__shared_mem_[0-9a-f_]+")
 # Rust v0 mangling embeds the crate's disambiguator hash (`Cs<hash>_`), which changes with the build path
 CRATE_HASH = re.compile(r"Cs[0-9A-Za-z]{6,}_")
 

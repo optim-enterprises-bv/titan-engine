@@ -24,3 +24,5 @@ mistralrs-paged-attn-b/ref094/reduced/*.ptx
 mistralrs-paged-attn-b/ref094/reduced/*.cu
 reference/mistralrs-core-094
 mistralrs-core-cuda/ref094/out/
+.*.oxide-pipeline.lock
+*.public-api

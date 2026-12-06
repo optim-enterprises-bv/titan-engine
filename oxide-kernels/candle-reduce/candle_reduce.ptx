@@ -7,8 +7,7 @@
 .address_size 64
 
 	// .globl	fast_argmax_bf16        // -- Begin function fast_argmax_bf16
-.visible .shared .align 8 .b8 __shared_mem_0[12288];
-.global .align 1 .b8 _$_str[11] = {95, 95, 67, 85, 68, 65, 95, 70, 84, 90};
+.visible .shared .align 8 .b8 __shared_mem_0b0c428b4e45e9fd_353e227550b09fed[12288];
                                         // @fast_argmax_bf16
 .visible .entry fast_argmax_bf16(
 	.param .u64 fast_argmax_bf16_param_0,
@@ -165,7 +164,7 @@ $L__BB0_18:                             // %bb14.i
 	bra.uni 	$L__BB0_19;
 $L__BB0_19:                             // %bb15.i
 	shl.b64 	%rd40, %rd5, 1;
-	mov.b64 	%rd41, __shared_mem_0;
+	mov.b64 	%rd41, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd41, %rd40;
 	st.shared.b16 	[%rd12], %rs3;
 	add.s64 	%rd13, %rd12, %rd40;
@@ -215,12 +214,12 @@ $L__BB0_25:                             // %bb27.i
 $L__BB0_26:                             // %bb28.i
 	shl.b64 	%rd45, %rd6, 2;
 	add.s64 	%rd15, %rd3, %rd45;
-	ld.shared.b32 	%r21, [__shared_mem_0+8192];
+	ld.shared.b32 	%r21, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd15], %r21;
 	bra.uni 	$L__BB0_28;
 $L__BB0_27:                             // %bb35.i
 	trap;
-$L__BB0_28:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argtNCNvB2_65cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_bf160EB4_.exit
+$L__BB0_28:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argtNCNvB2_65cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_bf160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -376,7 +375,7 @@ $L__BB1_18:                             // %bb14.i
 	bra.uni 	$L__BB1_19;
 $L__BB1_19:                             // %bb15.i
 	shl.b64 	%rd40, %rd5, 1;
-	mov.b64 	%rd41, __shared_mem_0;
+	mov.b64 	%rd41, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd41, %rd40;
 	st.shared.b16 	[%rd12], %rs4;
 	add.s64 	%rd13, %rd12, %rd40;
@@ -423,12 +422,12 @@ $L__BB1_25:                             // %bb27.i
 $L__BB1_26:                             // %bb28.i
 	shl.b64 	%rd45, %rd6, 2;
 	add.s64 	%rd15, %rd3, %rd45;
-	ld.shared.b32 	%r13, [__shared_mem_0+8192];
+	ld.shared.b32 	%r13, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd15], %r13;
 	bra.uni 	$L__BB1_28;
 $L__BB1_27:                             // %bb35.i
 	trap;
-$L__BB1_28:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argtNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_f160EB4_.exit
+$L__BB1_28:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argtNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_f160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -581,7 +580,7 @@ $L__BB2_17:                             // %bb14.i
 	bra.uni 	$L__BB2_18;
 $L__BB2_18:                             // %bb15.i
 	shl.b64 	%rd39, %rd5, 2;
-	mov.b64 	%rd40, __shared_mem_0;
+	mov.b64 	%rd40, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd40, %rd39;
 	st.shared.b32 	[%rd12], %r18;
 	st.shared.b32 	[%rd12+8192], %r17;
@@ -624,12 +623,12 @@ $L__BB2_24:                             // %bb27.i
 $L__BB2_25:                             // %bb28.i
 	shl.b64 	%rd42, %rd6, 2;
 	add.s64 	%rd14, %rd3, %rd42;
-	ld.shared.b32 	%r15, [__shared_mem_0+8192];
+	ld.shared.b32 	%r15, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd14], %r15;
 	bra.uni 	$L__BB2_27;
 $L__BB2_26:                             // %bb35.i
 	trap;
-$L__BB2_27:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argfNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_f320EB4_.exit
+$L__BB2_27:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argfNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_f320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -782,7 +781,7 @@ $L__BB3_17:                             // %bb14.i
 	bra.uni 	$L__BB3_18;
 $L__BB3_18:                             // %bb15.i
 	shl.b64 	%rd42, %rd5, 3;
-	mov.b64 	%rd43, __shared_mem_0;
+	mov.b64 	%rd43, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd13, %rd43, %rd42;
 	st.shared.b64 	[%rd13], %rd51;
 	shl.b64 	%rd44, %rd5, 2;
@@ -830,12 +829,12 @@ $L__BB3_24:                             // %bb27.i
 $L__BB3_25:                             // %bb28.i
 	shl.b64 	%rd49, %rd6, 2;
 	add.s64 	%rd17, %rd3, %rd49;
-	ld.shared.b32 	%r13, [__shared_mem_0+8192];
+	ld.shared.b32 	%r13, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd17], %r13;
 	bra.uni 	$L__BB3_27;
 $L__BB3_26:                             // %bb35.i
 	trap;
-$L__BB3_27:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argdNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_f640EB4_.exit
+$L__BB3_27:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argdNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_f640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -988,7 +987,7 @@ $L__BB4_17:                             // %bb14.i
 	bra.uni 	$L__BB4_18;
 $L__BB4_18:                             // %bb15.i
 	shl.b64 	%rd42, %rd5, 3;
-	mov.b64 	%rd43, __shared_mem_0;
+	mov.b64 	%rd43, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd13, %rd43, %rd42;
 	st.shared.b64 	[%rd13], %rd51;
 	shl.b64 	%rd44, %rd5, 2;
@@ -1036,12 +1035,12 @@ $L__BB4_24:                             // %bb27.i
 $L__BB4_25:                             // %bb28.i
 	shl.b64 	%rd49, %rd6, 2;
 	add.s64 	%rd17, %rd3, %rd49;
-	ld.shared.b32 	%r13, [__shared_mem_0+8192];
+	ld.shared.b32 	%r13, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd17], %r13;
 	bra.uni 	$L__BB4_27;
 $L__BB4_26:                             // %bb35.i
 	trap;
-$L__BB4_27:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argxNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_i640EB4_.exit
+$L__BB4_27:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argxNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_i640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -1194,7 +1193,7 @@ $L__BB5_17:                             // %bb14.i
 	bra.uni 	$L__BB5_18;
 $L__BB5_18:                             // %bb15.i
 	shl.b64 	%rd39, %rd5, 2;
-	mov.b64 	%rd40, __shared_mem_0;
+	mov.b64 	%rd40, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd40, %rd39;
 	st.shared.b32 	[%rd12], %r18;
 	st.shared.b32 	[%rd12+8192], %r17;
@@ -1237,12 +1236,12 @@ $L__BB5_24:                             // %bb27.i
 $L__BB5_25:                             // %bb28.i
 	shl.b64 	%rd42, %rd6, 2;
 	add.s64 	%rd14, %rd3, %rd42;
-	ld.shared.b32 	%r15, [__shared_mem_0+8192];
+	ld.shared.b32 	%r15, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd14], %r15;
 	bra.uni 	$L__BB5_27;
 $L__BB5_26:                             // %bb35.i
 	trap;
-$L__BB5_27:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argmNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_u320EB4_.exit
+$L__BB5_27:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argmNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_u320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -1395,7 +1394,7 @@ $L__BB6_17:                             // %bb14.i
 	@%p11 bra 	$L__BB6_2;
 	bra.uni 	$L__BB6_18;
 $L__BB6_18:                             // %bb15.i
-	mov.b64 	%rd39, __shared_mem_0;
+	mov.b64 	%rd39, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd39, %rd5;
 	st.shared.b8 	[%rd12], %rs5;
 	mad.lo.s64 	%rd13, %rd5, 3, %rd12;
@@ -1442,12 +1441,12 @@ $L__BB6_24:                             // %bb27.i
 $L__BB6_25:                             // %bb28.i
 	shl.b64 	%rd43, %rd6, 2;
 	add.s64 	%rd15, %rd3, %rd43;
-	ld.shared.b32 	%r13, [__shared_mem_0+8192];
+	ld.shared.b32 	%r13, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd15], %r13;
 	bra.uni 	$L__BB6_27;
 $L__BB6_26:                             // %bb35.i
 	trap;
-$L__BB6_27:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_arghNCNvB2_63cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_u80EB4_.exit
+$L__BB6_27:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_arghNCNvB2_63cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmax_u80EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -1607,7 +1606,7 @@ $L__BB7_18:                             // %bb14.i
 	bra.uni 	$L__BB7_19;
 $L__BB7_19:                             // %bb15.i
 	shl.b64 	%rd40, %rd5, 1;
-	mov.b64 	%rd41, __shared_mem_0;
+	mov.b64 	%rd41, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd41, %rd40;
 	st.shared.b16 	[%rd12], %rs3;
 	add.s64 	%rd13, %rd12, %rd40;
@@ -1657,12 +1656,12 @@ $L__BB7_25:                             // %bb27.i
 $L__BB7_26:                             // %bb28.i
 	shl.b64 	%rd45, %rd6, 2;
 	add.s64 	%rd15, %rd3, %rd45;
-	ld.shared.b32 	%r21, [__shared_mem_0+8192];
+	ld.shared.b32 	%r21, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd15], %r21;
 	bra.uni 	$L__BB7_28;
 $L__BB7_27:                             // %bb35.i
 	trap;
-$L__BB7_28:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argtNCNvB2_65cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_bf160EB4_.exit
+$L__BB7_28:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argtNCNvB2_65cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_bf160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -1818,7 +1817,7 @@ $L__BB8_18:                             // %bb14.i
 	bra.uni 	$L__BB8_19;
 $L__BB8_19:                             // %bb15.i
 	shl.b64 	%rd40, %rd5, 1;
-	mov.b64 	%rd41, __shared_mem_0;
+	mov.b64 	%rd41, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd41, %rd40;
 	st.shared.b16 	[%rd12], %rs4;
 	add.s64 	%rd13, %rd12, %rd40;
@@ -1865,12 +1864,12 @@ $L__BB8_25:                             // %bb27.i
 $L__BB8_26:                             // %bb28.i
 	shl.b64 	%rd45, %rd6, 2;
 	add.s64 	%rd15, %rd3, %rd45;
-	ld.shared.b32 	%r13, [__shared_mem_0+8192];
+	ld.shared.b32 	%r13, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd15], %r13;
 	bra.uni 	$L__BB8_28;
 $L__BB8_27:                             // %bb35.i
 	trap;
-$L__BB8_28:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argtNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_f160EB4_.exit
+$L__BB8_28:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argtNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_f160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -2023,7 +2022,7 @@ $L__BB9_17:                             // %bb14.i
 	bra.uni 	$L__BB9_18;
 $L__BB9_18:                             // %bb15.i
 	shl.b64 	%rd39, %rd5, 2;
-	mov.b64 	%rd40, __shared_mem_0;
+	mov.b64 	%rd40, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd40, %rd39;
 	st.shared.b32 	[%rd12], %r18;
 	st.shared.b32 	[%rd12+8192], %r17;
@@ -2066,12 +2065,12 @@ $L__BB9_24:                             // %bb27.i
 $L__BB9_25:                             // %bb28.i
 	shl.b64 	%rd42, %rd6, 2;
 	add.s64 	%rd14, %rd3, %rd42;
-	ld.shared.b32 	%r15, [__shared_mem_0+8192];
+	ld.shared.b32 	%r15, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd14], %r15;
 	bra.uni 	$L__BB9_27;
 $L__BB9_26:                             // %bb35.i
 	trap;
-$L__BB9_27:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argfNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_f320EB4_.exit
+$L__BB9_27:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argfNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_f320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -2224,7 +2223,7 @@ $L__BB10_17:                            // %bb14.i
 	bra.uni 	$L__BB10_18;
 $L__BB10_18:                            // %bb15.i
 	shl.b64 	%rd42, %rd5, 3;
-	mov.b64 	%rd43, __shared_mem_0;
+	mov.b64 	%rd43, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd13, %rd43, %rd42;
 	st.shared.b64 	[%rd13], %rd51;
 	shl.b64 	%rd44, %rd5, 2;
@@ -2272,12 +2271,12 @@ $L__BB10_24:                            // %bb27.i
 $L__BB10_25:                            // %bb28.i
 	shl.b64 	%rd49, %rd6, 2;
 	add.s64 	%rd17, %rd3, %rd49;
-	ld.shared.b32 	%r13, [__shared_mem_0+8192];
+	ld.shared.b32 	%r13, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd17], %r13;
 	bra.uni 	$L__BB10_27;
 $L__BB10_26:                            // %bb35.i
 	trap;
-$L__BB10_27:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argdNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_f640EB4_.exit
+$L__BB10_27:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argdNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_f640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -2430,7 +2429,7 @@ $L__BB11_17:                            // %bb14.i
 	bra.uni 	$L__BB11_18;
 $L__BB11_18:                            // %bb15.i
 	shl.b64 	%rd42, %rd5, 3;
-	mov.b64 	%rd43, __shared_mem_0;
+	mov.b64 	%rd43, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd13, %rd43, %rd42;
 	st.shared.b64 	[%rd13], %rd51;
 	shl.b64 	%rd44, %rd5, 2;
@@ -2478,12 +2477,12 @@ $L__BB11_24:                            // %bb27.i
 $L__BB11_25:                            // %bb28.i
 	shl.b64 	%rd49, %rd6, 2;
 	add.s64 	%rd17, %rd3, %rd49;
-	ld.shared.b32 	%r13, [__shared_mem_0+8192];
+	ld.shared.b32 	%r13, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd17], %r13;
 	bra.uni 	$L__BB11_27;
 $L__BB11_26:                            // %bb35.i
 	trap;
-$L__BB11_27:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argxNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_i640EB4_.exit
+$L__BB11_27:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argxNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_i640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -2636,7 +2635,7 @@ $L__BB12_17:                            // %bb14.i
 	bra.uni 	$L__BB12_18;
 $L__BB12_18:                            // %bb15.i
 	shl.b64 	%rd39, %rd5, 2;
-	mov.b64 	%rd40, __shared_mem_0;
+	mov.b64 	%rd40, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd40, %rd39;
 	st.shared.b32 	[%rd12], %r18;
 	st.shared.b32 	[%rd12+8192], %r17;
@@ -2679,12 +2678,12 @@ $L__BB12_24:                            // %bb27.i
 $L__BB12_25:                            // %bb28.i
 	shl.b64 	%rd42, %rd6, 2;
 	add.s64 	%rd14, %rd3, %rd42;
-	ld.shared.b32 	%r15, [__shared_mem_0+8192];
+	ld.shared.b32 	%r15, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd14], %r15;
 	bra.uni 	$L__BB12_27;
 $L__BB12_26:                            // %bb35.i
 	trap;
-$L__BB12_27:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_argmNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_u320EB4_.exit
+$L__BB12_27:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_argmNCNvB2_64cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_u320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -2837,7 +2836,7 @@ $L__BB13_17:                            // %bb14.i
 	@%p11 bra 	$L__BB13_2;
 	bra.uni 	$L__BB13_18;
 $L__BB13_18:                            // %bb15.i
-	mov.b64 	%rd39, __shared_mem_0;
+	mov.b64 	%rd39, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd12, %rd39, %rd5;
 	st.shared.b8 	[%rd12], %rs5;
 	mad.lo.s64 	%rd13, %rd5, 3, %rd12;
@@ -2884,12 +2883,12 @@ $L__BB13_24:                            // %bb27.i
 $L__BB13_25:                            // %bb28.i
 	shl.b64 	%rd43, %rd6, 2;
 	add.s64 	%rd15, %rd3, %rd43;
-	ld.shared.b32 	%r13, [__shared_mem_0+8192];
+	ld.shared.b32 	%r13, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed+8192];
 	st.global.b32 	[%rd15], %r13;
 	bra.uni 	$L__BB13_27;
 $L__BB13_26:                            // %bb35.i
 	trap;
-$L__BB13_27:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8fast_arghNCNvB2_63cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_u80EB4_.exit
+$L__BB13_27:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8fast_arghNCNvB2_63cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_argmin_u80EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -3010,7 +3009,7 @@ $L__BB14_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB14_12;
 $L__BB14_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 1;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b16 	[%rd11], %rs6;
 	shr.u32 	%r11, %r3, 1;
@@ -3048,9 +3047,9 @@ $L__BB14_17:                            // %bb17.i
 $L__BB14_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 1;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b16 	%rs5, [__shared_mem_0];
+	ld.shared.b16 	%rs5, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b16 	[%rd13], %rs5;
-$L__BB14_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducetNCNvB2_62cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_bf160EB4_.exit
+$L__BB14_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducetNCNvB2_62cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_bf160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -3171,7 +3170,7 @@ $L__BB15_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB15_12;
 $L__BB15_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 1;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b16 	[%rd11], %rs6;
 	shr.u32 	%r11, %r3, 1;
@@ -3209,9 +3208,9 @@ $L__BB15_17:                            // %bb17.i
 $L__BB15_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 1;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b16 	%rs5, [__shared_mem_0];
+	ld.shared.b16 	%rs5, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b16 	[%rd13], %rs5;
-$L__BB15_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducetNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_f160EB4_.exit
+$L__BB15_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducetNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_f160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -3331,7 +3330,7 @@ $L__BB16_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB16_12;
 $L__BB16_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 2;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b32 	[%rd11], %r14;
 	shr.u32 	%r17, %r3, 1;
@@ -3369,9 +3368,9 @@ $L__BB16_17:                            // %bb17.i
 $L__BB16_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 2;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b32 	%r12, [__shared_mem_0];
+	ld.shared.b32 	%r12, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b32 	[%rd13], %r12;
-$L__BB16_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducefNvB2_5max32EB4_.exit
+$L__BB16_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducefNvB2_5max32EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -3491,7 +3490,7 @@ $L__BB17_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB17_12;
 $L__BB17_12:                            // %bb8.i
 	shl.b64 	%rd37, %rd5, 3;
-	mov.b64 	%rd38, __shared_mem_0;
+	mov.b64 	%rd38, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd38, %rd37;
 	st.shared.b64 	[%rd11], %rd46;
 	shr.u32 	%r11, %r3, 1;
@@ -3529,9 +3528,9 @@ $L__BB17_17:                            // %bb17.i
 $L__BB17_18:                            // %bb18.i
 	shl.b64 	%rd43, %rd6, 3;
 	add.s64 	%rd13, %rd3, %rd43;
-	ld.shared.b64 	%rd44, [__shared_mem_0];
+	ld.shared.b64 	%rd44, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b64 	[%rd13], %rd44;
-$L__BB17_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducedNvB2_5max64EB4_.exit
+$L__BB17_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducedNvB2_5max64EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -3649,7 +3648,7 @@ $L__BB18_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB18_12;
 $L__BB18_12:                            // %bb8.i
 	shl.b64 	%rd37, %rd5, 3;
-	mov.b64 	%rd38, __shared_mem_0;
+	mov.b64 	%rd38, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd38, %rd37;
 	st.shared.b64 	[%rd11], %rd46;
 	shr.u32 	%r11, %r3, 1;
@@ -3685,9 +3684,9 @@ $L__BB18_17:                            // %bb17.i
 $L__BB18_18:                            // %bb18.i
 	shl.b64 	%rd43, %rd6, 3;
 	add.s64 	%rd13, %rd3, %rd43;
-	ld.shared.b64 	%rd44, [__shared_mem_0];
+	ld.shared.b64 	%rd44, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b64 	[%rd13], %rd44;
-$L__BB18_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducexNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_i640EB4_.exit
+$L__BB18_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducexNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_i640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -3805,7 +3804,7 @@ $L__BB19_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB19_12;
 $L__BB19_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 2;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b32 	[%rd11], %r14;
 	shr.u32 	%r17, %r3, 1;
@@ -3841,9 +3840,9 @@ $L__BB19_17:                            // %bb17.i
 $L__BB19_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 2;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b32 	%r12, [__shared_mem_0];
+	ld.shared.b32 	%r12, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b32 	[%rd13], %r12;
-$L__BB19_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducemNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_u320EB4_.exit
+$L__BB19_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducemNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_u320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -3961,7 +3960,7 @@ $L__BB20_11:                            // %candle_reduce__kernels__get_strided_
 	@%p6 bra 	$L__BB20_2;
 	bra.uni 	$L__BB20_12;
 $L__BB20_12:                            // %bb8.i
-	mov.b64 	%rd35, __shared_mem_0;
+	mov.b64 	%rd35, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd35, %rd5;
 	st.shared.b8 	[%rd11], %rs7;
 	shr.u32 	%r11, %r3, 1;
@@ -3996,9 +3995,9 @@ $L__BB20_17:                            // %bb17.i
 	bra.uni 	$L__BB20_18;
 $L__BB20_18:                            // %bb18.i
 	add.s64 	%rd13, %rd3, %rd6;
-	ld.shared.b8 	%rs6, [__shared_mem_0];
+	ld.shared.b8 	%rs6, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b8 	[%rd13], %rs6;
-$L__BB20_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducehNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_u80EB4_.exit
+$L__BB20_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducehNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_max_u80EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -4119,7 +4118,7 @@ $L__BB21_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB21_12;
 $L__BB21_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 1;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b16 	[%rd11], %rs6;
 	shr.u32 	%r11, %r3, 1;
@@ -4157,9 +4156,9 @@ $L__BB21_17:                            // %bb17.i
 $L__BB21_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 1;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b16 	%rs5, [__shared_mem_0];
+	ld.shared.b16 	%rs5, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b16 	[%rd13], %rs5;
-$L__BB21_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducetNCNvB2_62cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_bf160EB4_.exit
+$L__BB21_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducetNCNvB2_62cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_bf160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -4280,7 +4279,7 @@ $L__BB22_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB22_12;
 $L__BB22_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 1;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b16 	[%rd11], %rs6;
 	shr.u32 	%r11, %r3, 1;
@@ -4318,9 +4317,9 @@ $L__BB22_17:                            // %bb17.i
 $L__BB22_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 1;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b16 	%rs5, [__shared_mem_0];
+	ld.shared.b16 	%rs5, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b16 	[%rd13], %rs5;
-$L__BB22_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducetNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_f160EB4_.exit
+$L__BB22_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducetNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_f160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -4440,7 +4439,7 @@ $L__BB23_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB23_12;
 $L__BB23_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 2;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b32 	[%rd11], %r14;
 	shr.u32 	%r17, %r3, 1;
@@ -4478,9 +4477,9 @@ $L__BB23_17:                            // %bb17.i
 $L__BB23_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 2;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b32 	%r12, [__shared_mem_0];
+	ld.shared.b32 	%r12, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b32 	[%rd13], %r12;
-$L__BB23_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducefNvB2_5min32EB4_.exit
+$L__BB23_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducefNvB2_5min32EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -4600,7 +4599,7 @@ $L__BB24_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB24_12;
 $L__BB24_12:                            // %bb8.i
 	shl.b64 	%rd37, %rd5, 3;
-	mov.b64 	%rd38, __shared_mem_0;
+	mov.b64 	%rd38, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd38, %rd37;
 	st.shared.b64 	[%rd11], %rd46;
 	shr.u32 	%r11, %r3, 1;
@@ -4638,9 +4637,9 @@ $L__BB24_17:                            // %bb17.i
 $L__BB24_18:                            // %bb18.i
 	shl.b64 	%rd43, %rd6, 3;
 	add.s64 	%rd13, %rd3, %rd43;
-	ld.shared.b64 	%rd44, [__shared_mem_0];
+	ld.shared.b64 	%rd44, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b64 	[%rd13], %rd44;
-$L__BB24_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducedNvB2_5min64EB4_.exit
+$L__BB24_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducedNvB2_5min64EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -4758,7 +4757,7 @@ $L__BB25_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB25_12;
 $L__BB25_12:                            // %bb8.i
 	shl.b64 	%rd37, %rd5, 3;
-	mov.b64 	%rd38, __shared_mem_0;
+	mov.b64 	%rd38, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd38, %rd37;
 	st.shared.b64 	[%rd11], %rd46;
 	shr.u32 	%r11, %r3, 1;
@@ -4794,9 +4793,9 @@ $L__BB25_17:                            // %bb17.i
 $L__BB25_18:                            // %bb18.i
 	shl.b64 	%rd43, %rd6, 3;
 	add.s64 	%rd13, %rd3, %rd43;
-	ld.shared.b64 	%rd44, [__shared_mem_0];
+	ld.shared.b64 	%rd44, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b64 	[%rd13], %rd44;
-$L__BB25_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducexNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_i640EB4_.exit
+$L__BB25_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducexNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_i640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -4914,7 +4913,7 @@ $L__BB26_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB26_12;
 $L__BB26_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 2;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b32 	[%rd11], %r14;
 	shr.u32 	%r17, %r3, 1;
@@ -4950,9 +4949,9 @@ $L__BB26_17:                            // %bb17.i
 $L__BB26_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 2;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b32 	%r12, [__shared_mem_0];
+	ld.shared.b32 	%r12, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b32 	[%rd13], %r12;
-$L__BB26_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducemNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_u320EB4_.exit
+$L__BB26_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducemNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_u320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -5070,7 +5069,7 @@ $L__BB27_11:                            // %candle_reduce__kernels__get_strided_
 	@%p6 bra 	$L__BB27_2;
 	bra.uni 	$L__BB27_12;
 $L__BB27_12:                            // %bb8.i
-	mov.b64 	%rd35, __shared_mem_0;
+	mov.b64 	%rd35, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd35, %rd5;
 	st.shared.b8 	[%rd11], %rs7;
 	shr.u32 	%r11, %r3, 1;
@@ -5105,9 +5104,9 @@ $L__BB27_17:                            // %bb17.i
 	bra.uni 	$L__BB27_18;
 $L__BB27_18:                            // %bb18.i
 	add.s64 	%rd13, %rd3, %rd6;
-	ld.shared.b8 	%rs6, [__shared_mem_0];
+	ld.shared.b8 	%rs6, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b8 	[%rd13], %rs6;
-$L__BB27_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducehNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_u80EB4_.exit
+$L__BB27_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducehNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_min_u80EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -5231,7 +5230,7 @@ $L__BB28_12:                            // %bb8.i.loopexit
 	cvt.u16.u32 	%rs2, %r14;
 $L__BB28_13:                            // %bb8.i
 	shl.b64 	%rd35, %rd5, 1;
-	mov.b64 	%rd36, __shared_mem_0;
+	mov.b64 	%rd36, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd36, %rd35;
 	st.shared.b16 	[%rd11], %rs2;
 	shr.u32 	%r17, %r3, 1;
@@ -5269,9 +5268,9 @@ $L__BB28_18:                            // %bb17.i
 $L__BB28_19:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 1;
 	add.s64 	%rd12, %rd3, %rd39;
-	ld.shared.b16 	%rs1, [__shared_mem_0];
+	ld.shared.b16 	%rs1, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b16 	[%rd12], %rs1;
-$L__BB28_20:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducetNvB2_6bf_addEB4_.exit
+$L__BB28_20:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducetNvB2_6bf_addEB4_.exit
 	ret;
                                         // -- End function
 }
@@ -5395,7 +5394,7 @@ $L__BB29_12:                            // %bb8.i.loopexit
 	cvt.u16.u32 	%rs2, %r14;
 $L__BB29_13:                            // %bb8.i
 	shl.b64 	%rd35, %rd5, 1;
-	mov.b64 	%rd36, __shared_mem_0;
+	mov.b64 	%rd36, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd36, %rd35;
 	st.shared.b16 	[%rd11], %rs2;
 	shr.u32 	%r17, %r3, 1;
@@ -5433,9 +5432,9 @@ $L__BB29_18:                            // %bb17.i
 $L__BB29_19:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 1;
 	add.s64 	%rd12, %rd3, %rd39;
-	ld.shared.b16 	%rs1, [__shared_mem_0];
+	ld.shared.b16 	%rs1, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b16 	[%rd12], %rs1;
-$L__BB29_20:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducetNvB2_6hf_addEB4_.exit
+$L__BB29_20:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducetNvB2_6hf_addEB4_.exit
 	ret;
                                         // -- End function
 }
@@ -5553,7 +5552,7 @@ $L__BB30_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB30_12;
 $L__BB30_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 2;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b32 	[%rd11], %r14;
 	shr.u32 	%r17, %r3, 1;
@@ -5589,9 +5588,9 @@ $L__BB30_17:                            // %bb17.i
 $L__BB30_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 2;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b32 	%r12, [__shared_mem_0];
+	ld.shared.b32 	%r12, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b32 	[%rd13], %r12;
-$L__BB30_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducefNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_f320EB4_.exit
+$L__BB30_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducefNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_f320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -5714,7 +5713,7 @@ $L__BB31_12:                            // %bb2.i
 $L__BB31_13:                            // %bb3.i
                                         //   in Loop: Header=BB31_2 Depth=1
 	add.f64 	%rd9, %rd9, %rd12;
-$L__BB31_14:                            // %_RNCNvNtCsadWKbe8IPF_13candle_reduce7kernels61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_f640B5_.exit
+$L__BB31_14:                            // %_RNCNvNtCsWO4EikaCjp_13candle_reduce7kernels61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_f640B5_.exit
                                         //   in Loop: Header=BB31_2 Depth=1
 	add.s64 	%rd45, %rd45, %rd7;
 	setp.lt.u64 	%p9, %rd45, %rd8;
@@ -5722,7 +5721,7 @@ $L__BB31_14:                            // %_RNCNvNtCsadWKbe8IPF_13candle_reduce
 	bra.uni 	$L__BB31_15;
 $L__BB31_15:                            // %bb8.i
 	shl.b64 	%rd38, %rd5, 3;
-	mov.b64 	%rd39, __shared_mem_0;
+	mov.b64 	%rd39, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd13, %rd39, %rd38;
 	st.shared.b64 	[%rd13], %rd9;
 	shr.u32 	%r11, %r3, 1;
@@ -5755,7 +5754,7 @@ $L__BB31_19:                            // %bb2.i6
 $L__BB31_20:                            // %bb3.i12
                                         //   in Loop: Header=BB31_17 Depth=1
 	add.f64 	%rd50, %rd40, %rd14;
-$L__BB31_21:                            // %_RNCNvNtCsadWKbe8IPF_13candle_reduce7kernels61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_f640B5_.exit14
+$L__BB31_21:                            // %_RNCNvNtCsWO4EikaCjp_13candle_reduce7kernels61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_f640B5_.exit14
                                         //   in Loop: Header=BB31_17 Depth=1
 	st.shared.b64 	[%rd13], %rd50;
 $L__BB31_22:                            // %bb16.i
@@ -5771,9 +5770,9 @@ $L__BB31_23:                            // %bb17.i
 $L__BB31_24:                            // %bb18.i
 	shl.b64 	%rd43, %rd6, 3;
 	add.s64 	%rd15, %rd3, %rd43;
-	ld.shared.b64 	%rd44, [__shared_mem_0];
+	ld.shared.b64 	%rd44, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b64 	[%rd15], %rd44;
-$L__BB31_25:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducedNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_f640EB4_.exit
+$L__BB31_25:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducedNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_f640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -5892,7 +5891,7 @@ $L__BB32_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB32_12;
 $L__BB32_12:                            // %bb8.i
 	shl.b64 	%rd38, %rd5, 3;
-	mov.b64 	%rd39, __shared_mem_0;
+	mov.b64 	%rd39, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd39, %rd38;
 	st.shared.b64 	[%rd11], %rd47;
 	shr.u32 	%r11, %r3, 1;
@@ -5928,9 +5927,9 @@ $L__BB32_17:                            // %bb17.i
 $L__BB32_18:                            // %bb18.i
 	shl.b64 	%rd44, %rd6, 3;
 	add.s64 	%rd13, %rd3, %rd44;
-	ld.shared.b64 	%rd45, [__shared_mem_0];
+	ld.shared.b64 	%rd45, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b64 	[%rd13], %rd45;
-$L__BB32_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducexNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_i640EB4_.exit
+$L__BB32_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducexNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_i640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -6048,7 +6047,7 @@ $L__BB33_11:                            // %candle_reduce__kernels__get_strided_
 	bra.uni 	$L__BB33_12;
 $L__BB33_12:                            // %bb8.i
 	shl.b64 	%rd36, %rd5, 2;
-	mov.b64 	%rd37, __shared_mem_0;
+	mov.b64 	%rd37, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd37, %rd36;
 	st.shared.b32 	[%rd11], %r14;
 	shr.u32 	%r17, %r3, 1;
@@ -6084,9 +6083,9 @@ $L__BB33_17:                            // %bb17.i
 $L__BB33_18:                            // %bb18.i
 	shl.b64 	%rd39, %rd6, 2;
 	add.s64 	%rd13, %rd3, %rd39;
-	ld.shared.b32 	%r12, [__shared_mem_0];
+	ld.shared.b32 	%r12, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b32 	[%rd13], %r12;
-$L__BB33_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducemNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_u320EB4_.exit
+$L__BB33_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducemNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_u320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -6203,7 +6202,7 @@ $L__BB34_11:                            // %candle_reduce__kernels__get_strided_
 	@%p6 bra 	$L__BB34_2;
 	bra.uni 	$L__BB34_12;
 $L__BB34_12:                            // %bb8.i
-	mov.b64 	%rd35, __shared_mem_0;
+	mov.b64 	%rd35, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	add.s64 	%rd11, %rd35, %rd5;
 	st.shared.b8 	[%rd11], %rs6;
 	shr.u32 	%r11, %r3, 1;
@@ -6238,9 +6237,9 @@ $L__BB34_17:                            // %bb17.i
 	bra.uni 	$L__BB34_18;
 $L__BB34_18:                            // %bb18.i
 	add.s64 	%rd13, %rd3, %rd6;
-	ld.shared.b8 	%rs5, [__shared_mem_0];
+	ld.shared.b8 	%rs5, [__shared_mem_0b0c428b4e45e9fd_353e227550b09fed];
 	st.global.b8 	[%rd13], %rs5;
-$L__BB34_19:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels11fast_reducehNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_u80EB4_.exit
+$L__BB34_19:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels11fast_reducehNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_fast_sum_u80EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -6328,7 +6327,7 @@ $L__BB35_4:                             // %bb12.i
 	mov.u32 	%r33, %tid.x;
 	and.b32 	%r3, %r33, 31;
 	setp.ne.b32 	%p4, %r3, 0;
-	mov.b64 	%rd13, __shared_mem_0;
+	mov.b64 	%rd13, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	@%p4 bra 	$L__BB35_6;
 	bra.uni 	$L__BB35_5;
 $L__BB35_5:                             // %bb15.i
@@ -6501,7 +6500,7 @@ $L__BB35_21:                            // %bb49.i
 	setp.lt.s32 	%p12, %r1, %r5;
 	@%p12 bra 	$L__BB35_21;
 	bra.uni 	$L__BB35_22;
-$L__BB35_22:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels9layernormtNvB2_4bf2fNvB2_4f2bfEB4_.exit
+$L__BB35_22:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels9layernormtNvB2_4bf2fNvB2_4f2bfEB4_.exit
 	ret;
                                         // -- End function
 }
@@ -6589,7 +6588,7 @@ $L__BB36_4:                             // %bb12.i
 	mov.u32 	%r31, %tid.x;
 	and.b32 	%r3, %r31, 31;
 	setp.ne.b32 	%p4, %r3, 0;
-	mov.b64 	%rd13, __shared_mem_0;
+	mov.b64 	%rd13, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	@%p4 bra 	$L__BB36_6;
 	bra.uni 	$L__BB36_5;
 $L__BB36_5:                             // %bb15.i
@@ -6758,7 +6757,7 @@ $L__BB36_21:                            // %bb49.i
 	setp.lt.s32 	%p12, %r1, %r5;
 	@%p12 bra 	$L__BB36_21;
 	bra.uni 	$L__BB36_22;
-$L__BB36_22:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels9layernormtNvB2_4hf2fNvB2_4f2hfEB4_.exit
+$L__BB36_22:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels9layernormtNvB2_4hf2fNvB2_4f2hfEB4_.exit
 	ret;
                                         // -- End function
 }
@@ -6845,7 +6844,7 @@ $L__BB37_4:                             // %bb12.i
 	mov.u32 	%r32, %tid.x;
 	and.b32 	%r3, %r32, 31;
 	setp.ne.b32 	%p4, %r3, 0;
-	mov.b64 	%rd13, __shared_mem_0;
+	mov.b64 	%rd13, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	@%p4 bra 	$L__BB37_6;
 	bra.uni 	$L__BB37_5;
 $L__BB37_5:                             // %bb15.i
@@ -6994,7 +6993,7 @@ $L__BB37_21:                            // %bb49.i
 	setp.lt.s32 	%p12, %r1, %r5;
 	@%p12 bra 	$L__BB37_21;
 	bra.uni 	$L__BB37_22;
-$L__BB37_22:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels9layernormfNCNvB2_62cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_layernorm_f320NCBR_s_0EB4_.exit
+$L__BB37_22:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels9layernormfNCNvB2_62cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_layernorm_f320NCBR_s_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -7082,7 +7081,7 @@ $L__BB38_4:                             // %bb12.i
 	mov.u32 	%r32, %tid.x;
 	and.b32 	%r3, %r32, 31;
 	setp.ne.b32 	%p4, %r3, 0;
-	mov.b64 	%rd14, __shared_mem_0;
+	mov.b64 	%rd14, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	@%p4 bra 	$L__BB38_6;
 	bra.uni 	$L__BB38_5;
 $L__BB38_5:                             // %bb15.i
@@ -7243,7 +7242,7 @@ $L__BB38_21:                            // %bb49.i
 	setp.lt.s32 	%p12, %r1, %r5;
 	@%p12 bra 	$L__BB38_21;
 	bra.uni 	$L__BB38_22;
-$L__BB38_22:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels9layernormdNCNvB2_62cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_layernorm_f640NCBR_s_0EB4_.exit
+$L__BB38_22:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels9layernormdNCNvB2_62cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_layernorm_f640NCBR_s_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -7315,7 +7314,7 @@ $L__BB39_4:                             // %bb10.i
 	mov.u32 	%r22, %tid.x;
 	and.b32 	%r2, %r22, 31;
 	setp.ne.b32 	%p4, %r2, 0;
-	mov.b64 	%rd11, __shared_mem_0;
+	mov.b64 	%rd11, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	@%p4 bra 	$L__BB39_6;
 	bra.uni 	$L__BB39_5;
 $L__BB39_5:                             // %bb13.i
@@ -7399,7 +7398,7 @@ $L__BB39_13:                            // %bb27.i
 	setp.lt.s32 	%p6, %r56, %r3;
 	@%p6 bra 	$L__BB39_13;
 	bra.uni 	$L__BB39_14;
-$L__BB39_14:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels7rmsnormtNvB2_4bf2fNvB2_4f2bfEB4_.exit
+$L__BB39_14:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels7rmsnormtNvB2_4bf2fNvB2_4f2bfEB4_.exit
 	ret;
                                         // -- End function
 }
@@ -7471,7 +7470,7 @@ $L__BB40_4:                             // %bb10.i
 	mov.u32 	%r20, %tid.x;
 	and.b32 	%r2, %r20, 31;
 	setp.ne.b32 	%p4, %r2, 0;
-	mov.b64 	%rd11, __shared_mem_0;
+	mov.b64 	%rd11, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	@%p4 bra 	$L__BB40_6;
 	bra.uni 	$L__BB40_5;
 $L__BB40_5:                             // %bb13.i
@@ -7555,7 +7554,7 @@ $L__BB40_13:                            // %bb27.i
 	setp.lt.s32 	%p6, %r51, %r3;
 	@%p6 bra 	$L__BB40_13;
 	bra.uni 	$L__BB40_14;
-$L__BB40_14:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels7rmsnormtNvB2_4hf2fNvB2_4f2hfEB4_.exit
+$L__BB40_14:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels7rmsnormtNvB2_4hf2fNvB2_4f2hfEB4_.exit
 	ret;
                                         // -- End function
 }
@@ -7626,7 +7625,7 @@ $L__BB41_4:                             // %bb10.i
 	mov.u32 	%r21, %tid.x;
 	and.b32 	%r2, %r21, 31;
 	setp.ne.b32 	%p4, %r2, 0;
-	mov.b64 	%rd11, __shared_mem_0;
+	mov.b64 	%rd11, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	@%p4 bra 	$L__BB41_6;
 	bra.uni 	$L__BB41_5;
 $L__BB41_5:                             // %bb13.i
@@ -7699,7 +7698,7 @@ $L__BB41_13:                            // %bb27.i
 	setp.lt.s32 	%p6, %r48, %r3;
 	@%p6 bra 	$L__BB41_13;
 	bra.uni 	$L__BB41_14;
-$L__BB41_14:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels7rmsnormfNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rmsnorm_f320NCBP_s_0EB4_.exit
+$L__BB41_14:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels7rmsnormfNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rmsnorm_f320NCBP_s_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -7771,7 +7770,7 @@ $L__BB42_4:                             // %bb10.i
 	mov.u32 	%r21, %tid.x;
 	and.b32 	%r2, %r21, 31;
 	setp.ne.b32 	%p4, %r2, 0;
-	mov.b64 	%rd12, __shared_mem_0;
+	mov.b64 	%rd12, __shared_mem_0b0c428b4e45e9fd_353e227550b09fed;
 	@%p4 bra 	$L__BB42_6;
 	bra.uni 	$L__BB42_5;
 $L__BB42_5:                             // %bb13.i
@@ -7849,7 +7848,7 @@ $L__BB42_13:                            // %bb27.i
 	setp.lt.s32 	%p6, %r48, %r3;
 	@%p6 bra 	$L__BB42_13;
 	bra.uni 	$L__BB42_14;
-$L__BB42_14:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels7rmsnormdNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rmsnorm_f640NCBP_s_0EB4_.exit
+$L__BB42_14:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels7rmsnormdNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rmsnorm_f640NCBP_s_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -7956,7 +7955,7 @@ $L__BB43_6:                             // %bb18.i
 	trap;
 $L__BB43_7:                             // %bb19.i
 	trap;
-$L__BB43_8:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels4ropetNvB2_6bf_mulNvB2_6bf_fmaNvB2_5neg16EB4_.exit
+$L__BB43_8:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels4ropetNvB2_6bf_mulNvB2_6bf_fmaNvB2_5neg16EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8063,7 +8062,7 @@ $L__BB44_6:                             // %bb18.i
 	trap;
 $L__BB44_7:                             // %bb19.i
 	trap;
-$L__BB44_8:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels4ropetNvB2_6hf_mulNvB2_6hf_fmaNvB2_5neg16EB4_.exit
+$L__BB44_8:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels4ropetNvB2_6hf_mulNvB2_6hf_fmaNvB2_5neg16EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8160,7 +8159,7 @@ $L__BB45_6:                             // %bb18.i
 	trap;
 $L__BB45_7:                             // %bb19.i
 	trap;
-$L__BB45_8:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels4ropefNCNvB2_57cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_f320NCBM_s_0NCBM_s0_0EB4_.exit
+$L__BB45_8:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels4ropefNCNvB2_57cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_f320NCBM_s_0NCBM_s0_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8257,7 +8256,7 @@ $L__BB46_6:                             // %bb18.i
 	trap;
 $L__BB46_7:                             // %bb19.i
 	trap;
-$L__BB46_8:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels4ropedNCNvB2_57cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_f640NCBM_s_0NCBM_s0_0EB4_.exit
+$L__BB46_8:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels4ropedNCNvB2_57cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_f640NCBM_s_0NCBM_s0_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8343,7 +8342,7 @@ $L__BB47_4:                             // %bb8.i
 	bra.uni 	$L__BB47_6;
 $L__BB47_5:                             // %bb16.i
 	trap;
-$L__BB47_6:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels5ropeitNvB2_6bf_mulNvB2_6bf_fmaNvB2_5neg16EB4_.exit
+$L__BB47_6:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels5ropeitNvB2_6bf_mulNvB2_6bf_fmaNvB2_5neg16EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8429,7 +8428,7 @@ $L__BB48_4:                             // %bb8.i
 	bra.uni 	$L__BB48_6;
 $L__BB48_5:                             // %bb16.i
 	trap;
-$L__BB48_6:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels5ropeitNvB2_6hf_mulNvB2_6hf_fmaNvB2_5neg16EB4_.exit
+$L__BB48_6:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels5ropeitNvB2_6hf_mulNvB2_6hf_fmaNvB2_5neg16EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8505,7 +8504,7 @@ $L__BB49_4:                             // %bb8.i
 	bra.uni 	$L__BB49_6;
 $L__BB49_5:                             // %bb16.i
 	trap;
-$L__BB49_6:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels5ropeifNCNvB2_59cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_i_f320NCBN_s_0NCBN_s0_0EB4_.exit
+$L__BB49_6:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels5ropeifNCNvB2_59cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_i_f320NCBN_s_0NCBN_s0_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8581,7 +8580,7 @@ $L__BB50_4:                             // %bb8.i
 	bra.uni 	$L__BB50_6;
 $L__BB50_5:                             // %bb16.i
 	trap;
-$L__BB50_6:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels5ropeidNCNvB2_59cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_i_f640NCBN_s_0NCBN_s0_0EB4_.exit
+$L__BB50_6:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels5ropeidNCNvB2_59cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_i_f640NCBN_s_0NCBN_s0_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8598,14 +8597,14 @@ $L__BB50_6:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 	.param .u32 rope_thd_bf16_param_8
 )                                       // @rope_thd_bf16
 {
-	.reg .pred 	%p<6>;
+	.reg .pred 	%p<7>;
 	.reg .b32 	%r<38>;
 	.reg .b64 	%rd<18>;
 
 // %bb.0:                               // %entry
-	ld.param.b32 	%r12, [rope_thd_bf16_param_7];
-	ld.param.b32 	%r11, [rope_thd_bf16_param_6];
-	ld.param.b32 	%r10, [rope_thd_bf16_param_5];
+	ld.param.b32 	%r10, [rope_thd_bf16_param_7];
+	ld.param.b32 	%r9, [rope_thd_bf16_param_6];
+	ld.param.b32 	%r8, [rope_thd_bf16_param_5];
 	ld.param.b64 	%rd5, [rope_thd_bf16_param_0];
 	ld.param.b64 	%rd6, [rope_thd_bf16_param_1];
 	cvta.to.global.u64 	%rd1, %rd6;
@@ -8614,58 +8613,56 @@ $L__BB50_6:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 	cvta.to.global.u64 	%rd3, %rd5;
 	ld.param.b64 	%rd8, [rope_thd_bf16_param_3];
 	cvta.to.global.u64 	%rd4, %rd8;
-	ld.param.b32 	%r14, [rope_thd_bf16_param_4];
-	mov.u32 	%r15, %ctaid.x;
-	mov.u32 	%r16, %ntid.x;
-	mov.u32 	%r17, %tid.x;
-	mad.lo.s32 	%r1, %r15, %r16, %r17;
+	ld.param.b32 	%r12, [rope_thd_bf16_param_4];
+	mov.u32 	%r13, %ctaid.x;
+	mov.u32 	%r14, %ntid.x;
+	mov.u32 	%r15, %tid.x;
+	mad.lo.s32 	%r1, %r13, %r14, %r15;
 	shl.b32 	%r2, %r1, 1;
-	mul.lo.s32 	%r3, %r12, %r10;
-	mul.lo.s32 	%r18, %r3, %r14;
-	mul.lo.s32 	%r19, %r18, %r11;
-	setp.ge.u32 	%p1, %r2, %r19;
-	@%p1 bra 	$L__BB51_10;
+	mul.lo.s32 	%r3, %r10, %r8;
+	mul.lo.s32 	%r16, %r3, %r12;
+	mul.lo.s32 	%r17, %r16, %r9;
+	setp.ge.u32 	%p1, %r2, %r17;
+	@%p1 bra 	$L__BB51_8;
 	bra.uni 	$L__BB51_1;
 $L__BB51_1:                             // %bb2.i
-	shr.u32 	%r4, %r12, 1;
+	shr.u32 	%r4, %r10, 1;
 	setp.eq.b32 	%p2, %r4, 0;
-	@%p2 bra 	$L__BB51_7;
+	@%p2 bra 	$L__BB51_6;
 	bra.uni 	$L__BB51_2;
 $L__BB51_2:                             // %bb4.i
-	setp.eq.b32 	%p3, %r11, 0;
-	@%p3 bra 	$L__BB51_8;
+	setp.eq.b32 	%p3, %r9, 0;
+	setp.eq.b32 	%p4, %r8, 0;
+	or.pred 	%p5, %p4, %p3;
+	@%p5 bra 	$L__BB51_7;
 	bra.uni 	$L__BB51_3;
-$L__BB51_3:                             // %bb6.i
-	setp.eq.b32 	%p4, %r10, 0;
-	@%p4 bra 	$L__BB51_9;
+$L__BB51_3:                             // %bb8.i
+	ld.param.b32 	%r11, [rope_thd_bf16_param_8];
+	div.u32 	%r18, %r1, %r4;
+	mul.lo.s32 	%r19, %r18, %r4;
+	sub.s32 	%r20, %r1, %r19;
+	div.u32 	%r21, %r18, %r9;
+	rem.u32 	%r22, %r21, %r8;
+	mad.lo.s32 	%r5, %r18, %r10, %r20;
+	add.s32 	%r6, %r5, %r4;
+	mad.lo.s32 	%r37, %r22, %r4, %r20;
+	setp.eq.b32 	%p6, %r11, 0;
+	@%p6 bra 	$L__BB51_5;
 	bra.uni 	$L__BB51_4;
-$L__BB51_4:                             // %bb8.i
-	ld.param.b32 	%r13, [rope_thd_bf16_param_8];
-	div.u32 	%r5, %r1, %r4;
-	mul.lo.s32 	%r20, %r5, %r4;
-	sub.s32 	%r6, %r1, %r20;
-	div.u32 	%r21, %r5, %r11;
-	rem.u32 	%r22, %r21, %r10;
-	mad.lo.s32 	%r7, %r5, %r12, %r6;
-	add.s32 	%r8, %r7, %r4;
-	mad.lo.s32 	%r37, %r22, %r4, %r6;
-	setp.eq.b32 	%p5, %r13, 0;
-	@%p5 bra 	$L__BB51_6;
-	bra.uni 	$L__BB51_5;
-$L__BB51_5:                             // %bb11.i
-	shr.u32 	%r9, %r3, 1;
-	div.u32 	%r23, %r2, %r13;
-	mad.lo.s32 	%r37, %r23, %r9, %r37;
-$L__BB51_6:                             // %bb12.i
+$L__BB51_4:                             // %bb11.i
+	shr.u32 	%r7, %r3, 1;
+	div.u32 	%r23, %r2, %r11;
+	mad.lo.s32 	%r37, %r23, %r7, %r37;
+$L__BB51_5:                             // %bb12.i
 	mul.wide.u32 	%rd9, %r37, 2;
 	add.s64 	%rd10, %rd1, %rd9;
 	ld.global.b16 	%r28, [%rd10];
 	add.s64 	%rd11, %rd2, %rd9;
 	ld.global.b16 	%r25, [%rd11];
-	mul.wide.u32 	%rd12, %r7, 2;
+	mul.wide.u32 	%rd12, %r5, 2;
 	add.s64 	%rd13, %rd3, %rd12;
 	ld.global.b16 	%r29, [%rd13];
-	mul.wide.u32 	%rd14, %r8, 2;
+	mul.wide.u32 	%rd14, %r6, 2;
 	add.s64 	%rd15, %rd3, %rd14;
 	ld.global.b16 	%r26, [%rd15];
 	// begin inline asm
@@ -8689,14 +8686,12 @@ $L__BB51_6:                             // %bb12.i
 	// end inline asm
 	add.s64 	%rd17, %rd4, %rd14;
 	st.global.b16 	[%rd17], %r33;
-	bra.uni 	$L__BB51_10;
-$L__BB51_7:                             // %bb20.i
+	bra.uni 	$L__BB51_8;
+$L__BB51_6:                             // %bb20.i
 	trap;
-$L__BB51_8:                             // %bb21.i
+$L__BB51_7:                             // %bb21.i
 	trap;
-$L__BB51_9:                             // %bb22.i
-	trap;
-$L__BB51_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8rope_thdtNvB2_6bf_mulNvB2_6bf_fmaNvB2_5neg16EB4_.exit
+$L__BB51_8:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8rope_thdtNvB2_6bf_mulNvB2_6bf_fmaNvB2_5neg16EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8713,14 +8708,14 @@ $L__BB51_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 	.param .u32 rope_thd_f16_param_8
 )                                       // @rope_thd_f16
 {
-	.reg .pred 	%p<6>;
+	.reg .pred 	%p<7>;
 	.reg .b32 	%r<38>;
 	.reg .b64 	%rd<18>;
 
 // %bb.0:                               // %entry
-	ld.param.b32 	%r12, [rope_thd_f16_param_7];
-	ld.param.b32 	%r11, [rope_thd_f16_param_6];
-	ld.param.b32 	%r10, [rope_thd_f16_param_5];
+	ld.param.b32 	%r10, [rope_thd_f16_param_7];
+	ld.param.b32 	%r9, [rope_thd_f16_param_6];
+	ld.param.b32 	%r8, [rope_thd_f16_param_5];
 	ld.param.b64 	%rd5, [rope_thd_f16_param_0];
 	ld.param.b64 	%rd6, [rope_thd_f16_param_1];
 	cvta.to.global.u64 	%rd1, %rd6;
@@ -8729,58 +8724,56 @@ $L__BB51_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 	cvta.to.global.u64 	%rd3, %rd5;
 	ld.param.b64 	%rd8, [rope_thd_f16_param_3];
 	cvta.to.global.u64 	%rd4, %rd8;
-	ld.param.b32 	%r14, [rope_thd_f16_param_4];
-	mov.u32 	%r15, %ctaid.x;
-	mov.u32 	%r16, %ntid.x;
-	mov.u32 	%r17, %tid.x;
-	mad.lo.s32 	%r1, %r15, %r16, %r17;
+	ld.param.b32 	%r12, [rope_thd_f16_param_4];
+	mov.u32 	%r13, %ctaid.x;
+	mov.u32 	%r14, %ntid.x;
+	mov.u32 	%r15, %tid.x;
+	mad.lo.s32 	%r1, %r13, %r14, %r15;
 	shl.b32 	%r2, %r1, 1;
-	mul.lo.s32 	%r3, %r12, %r10;
-	mul.lo.s32 	%r18, %r3, %r14;
-	mul.lo.s32 	%r19, %r18, %r11;
-	setp.ge.u32 	%p1, %r2, %r19;
-	@%p1 bra 	$L__BB52_10;
+	mul.lo.s32 	%r3, %r10, %r8;
+	mul.lo.s32 	%r16, %r3, %r12;
+	mul.lo.s32 	%r17, %r16, %r9;
+	setp.ge.u32 	%p1, %r2, %r17;
+	@%p1 bra 	$L__BB52_8;
 	bra.uni 	$L__BB52_1;
 $L__BB52_1:                             // %bb2.i
-	shr.u32 	%r4, %r12, 1;
+	shr.u32 	%r4, %r10, 1;
 	setp.eq.b32 	%p2, %r4, 0;
-	@%p2 bra 	$L__BB52_7;
+	@%p2 bra 	$L__BB52_6;
 	bra.uni 	$L__BB52_2;
 $L__BB52_2:                             // %bb4.i
-	setp.eq.b32 	%p3, %r11, 0;
-	@%p3 bra 	$L__BB52_8;
+	setp.eq.b32 	%p3, %r9, 0;
+	setp.eq.b32 	%p4, %r8, 0;
+	or.pred 	%p5, %p4, %p3;
+	@%p5 bra 	$L__BB52_7;
 	bra.uni 	$L__BB52_3;
-$L__BB52_3:                             // %bb6.i
-	setp.eq.b32 	%p4, %r10, 0;
-	@%p4 bra 	$L__BB52_9;
+$L__BB52_3:                             // %bb8.i
+	ld.param.b32 	%r11, [rope_thd_f16_param_8];
+	div.u32 	%r18, %r1, %r4;
+	mul.lo.s32 	%r19, %r18, %r4;
+	sub.s32 	%r20, %r1, %r19;
+	div.u32 	%r21, %r18, %r9;
+	rem.u32 	%r22, %r21, %r8;
+	mad.lo.s32 	%r5, %r18, %r10, %r20;
+	add.s32 	%r6, %r5, %r4;
+	mad.lo.s32 	%r37, %r22, %r4, %r20;
+	setp.eq.b32 	%p6, %r11, 0;
+	@%p6 bra 	$L__BB52_5;
 	bra.uni 	$L__BB52_4;
-$L__BB52_4:                             // %bb8.i
-	ld.param.b32 	%r13, [rope_thd_f16_param_8];
-	div.u32 	%r5, %r1, %r4;
-	mul.lo.s32 	%r20, %r5, %r4;
-	sub.s32 	%r6, %r1, %r20;
-	div.u32 	%r21, %r5, %r11;
-	rem.u32 	%r22, %r21, %r10;
-	mad.lo.s32 	%r7, %r5, %r12, %r6;
-	add.s32 	%r8, %r7, %r4;
-	mad.lo.s32 	%r37, %r22, %r4, %r6;
-	setp.eq.b32 	%p5, %r13, 0;
-	@%p5 bra 	$L__BB52_6;
-	bra.uni 	$L__BB52_5;
-$L__BB52_5:                             // %bb11.i
-	shr.u32 	%r9, %r3, 1;
-	div.u32 	%r23, %r2, %r13;
-	mad.lo.s32 	%r37, %r23, %r9, %r37;
-$L__BB52_6:                             // %bb12.i
+$L__BB52_4:                             // %bb11.i
+	shr.u32 	%r7, %r3, 1;
+	div.u32 	%r23, %r2, %r11;
+	mad.lo.s32 	%r37, %r23, %r7, %r37;
+$L__BB52_5:                             // %bb12.i
 	mul.wide.u32 	%rd9, %r37, 2;
 	add.s64 	%rd10, %rd1, %rd9;
 	ld.global.b16 	%r28, [%rd10];
 	add.s64 	%rd11, %rd2, %rd9;
 	ld.global.b16 	%r25, [%rd11];
-	mul.wide.u32 	%rd12, %r7, 2;
+	mul.wide.u32 	%rd12, %r5, 2;
 	add.s64 	%rd13, %rd3, %rd12;
 	ld.global.b16 	%r29, [%rd13];
-	mul.wide.u32 	%rd14, %r8, 2;
+	mul.wide.u32 	%rd14, %r6, 2;
 	add.s64 	%rd15, %rd3, %rd14;
 	ld.global.b16 	%r26, [%rd15];
 	// begin inline asm
@@ -8804,14 +8797,12 @@ $L__BB52_6:                             // %bb12.i
 	// end inline asm
 	add.s64 	%rd17, %rd4, %rd14;
 	st.global.b16 	[%rd17], %r33;
-	bra.uni 	$L__BB52_10;
-$L__BB52_7:                             // %bb20.i
+	bra.uni 	$L__BB52_8;
+$L__BB52_6:                             // %bb20.i
 	trap;
-$L__BB52_8:                             // %bb21.i
+$L__BB52_7:                             // %bb21.i
 	trap;
-$L__BB52_9:                             // %bb22.i
-	trap;
-$L__BB52_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8rope_thdtNvB2_6hf_mulNvB2_6hf_fmaNvB2_5neg16EB4_.exit
+$L__BB52_8:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8rope_thdtNvB2_6hf_mulNvB2_6hf_fmaNvB2_5neg16EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8828,14 +8819,14 @@ $L__BB52_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 	.param .u32 rope_thd_f32_param_8
 )                                       // @rope_thd_f32
 {
-	.reg .pred 	%p<6>;
+	.reg .pred 	%p<7>;
 	.reg .b32 	%r<36>;
 	.reg .b64 	%rd<18>;
 
 // %bb.0:                               // %entry
-	ld.param.b32 	%r12, [rope_thd_f32_param_7];
-	ld.param.b32 	%r11, [rope_thd_f32_param_6];
-	ld.param.b32 	%r10, [rope_thd_f32_param_5];
+	ld.param.b32 	%r10, [rope_thd_f32_param_7];
+	ld.param.b32 	%r9, [rope_thd_f32_param_6];
+	ld.param.b32 	%r8, [rope_thd_f32_param_5];
 	ld.param.b64 	%rd5, [rope_thd_f32_param_0];
 	ld.param.b64 	%rd6, [rope_thd_f32_param_1];
 	cvta.to.global.u64 	%rd1, %rd6;
@@ -8844,58 +8835,56 @@ $L__BB52_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 	cvta.to.global.u64 	%rd3, %rd5;
 	ld.param.b64 	%rd8, [rope_thd_f32_param_3];
 	cvta.to.global.u64 	%rd4, %rd8;
-	ld.param.b32 	%r14, [rope_thd_f32_param_4];
-	mov.u32 	%r15, %ctaid.x;
-	mov.u32 	%r16, %ntid.x;
-	mov.u32 	%r17, %tid.x;
-	mad.lo.s32 	%r1, %r15, %r16, %r17;
+	ld.param.b32 	%r12, [rope_thd_f32_param_4];
+	mov.u32 	%r13, %ctaid.x;
+	mov.u32 	%r14, %ntid.x;
+	mov.u32 	%r15, %tid.x;
+	mad.lo.s32 	%r1, %r13, %r14, %r15;
 	shl.b32 	%r2, %r1, 1;
-	mul.lo.s32 	%r3, %r12, %r10;
-	mul.lo.s32 	%r18, %r3, %r14;
-	mul.lo.s32 	%r19, %r18, %r11;
-	setp.ge.u32 	%p1, %r2, %r19;
-	@%p1 bra 	$L__BB53_10;
+	mul.lo.s32 	%r3, %r10, %r8;
+	mul.lo.s32 	%r16, %r3, %r12;
+	mul.lo.s32 	%r17, %r16, %r9;
+	setp.ge.u32 	%p1, %r2, %r17;
+	@%p1 bra 	$L__BB53_8;
 	bra.uni 	$L__BB53_1;
 $L__BB53_1:                             // %bb2.i
-	shr.u32 	%r4, %r12, 1;
+	shr.u32 	%r4, %r10, 1;
 	setp.eq.b32 	%p2, %r4, 0;
-	@%p2 bra 	$L__BB53_7;
+	@%p2 bra 	$L__BB53_6;
 	bra.uni 	$L__BB53_2;
 $L__BB53_2:                             // %bb4.i
-	setp.eq.b32 	%p3, %r11, 0;
-	@%p3 bra 	$L__BB53_8;
+	setp.eq.b32 	%p3, %r9, 0;
+	setp.eq.b32 	%p4, %r8, 0;
+	or.pred 	%p5, %p4, %p3;
+	@%p5 bra 	$L__BB53_7;
 	bra.uni 	$L__BB53_3;
-$L__BB53_3:                             // %bb6.i
-	setp.eq.b32 	%p4, %r10, 0;
-	@%p4 bra 	$L__BB53_9;
+$L__BB53_3:                             // %bb8.i
+	ld.param.b32 	%r11, [rope_thd_f32_param_8];
+	div.u32 	%r18, %r1, %r4;
+	mul.lo.s32 	%r19, %r18, %r4;
+	sub.s32 	%r20, %r1, %r19;
+	div.u32 	%r21, %r18, %r9;
+	rem.u32 	%r22, %r21, %r8;
+	mad.lo.s32 	%r5, %r18, %r10, %r20;
+	add.s32 	%r6, %r5, %r4;
+	mad.lo.s32 	%r35, %r22, %r4, %r20;
+	setp.eq.b32 	%p6, %r11, 0;
+	@%p6 bra 	$L__BB53_5;
 	bra.uni 	$L__BB53_4;
-$L__BB53_4:                             // %bb8.i
-	ld.param.b32 	%r13, [rope_thd_f32_param_8];
-	div.u32 	%r5, %r1, %r4;
-	mul.lo.s32 	%r20, %r5, %r4;
-	sub.s32 	%r6, %r1, %r20;
-	div.u32 	%r21, %r5, %r11;
-	rem.u32 	%r22, %r21, %r10;
-	mad.lo.s32 	%r7, %r5, %r12, %r6;
-	add.s32 	%r8, %r7, %r4;
-	mad.lo.s32 	%r35, %r22, %r4, %r6;
-	setp.eq.b32 	%p5, %r13, 0;
-	@%p5 bra 	$L__BB53_6;
-	bra.uni 	$L__BB53_5;
-$L__BB53_5:                             // %bb11.i
-	shr.u32 	%r9, %r3, 1;
-	div.u32 	%r23, %r2, %r13;
-	mad.lo.s32 	%r35, %r23, %r9, %r35;
-$L__BB53_6:                             // %bb12.i
+$L__BB53_4:                             // %bb11.i
+	shr.u32 	%r7, %r3, 1;
+	div.u32 	%r23, %r2, %r11;
+	mad.lo.s32 	%r35, %r23, %r7, %r35;
+$L__BB53_5:                             // %bb12.i
 	mul.wide.u32 	%rd9, %r35, 4;
 	add.s64 	%rd10, %rd1, %rd9;
 	ld.global.b32 	%r24, [%rd10];
 	add.s64 	%rd11, %rd2, %rd9;
 	ld.global.b32 	%r25, [%rd11];
-	mul.wide.u32 	%rd12, %r7, 4;
+	mul.wide.u32 	%rd12, %r5, 4;
 	add.s64 	%rd13, %rd3, %rd12;
 	ld.global.b32 	%r26, [%rd13];
-	mul.wide.u32 	%rd14, %r8, 4;
+	mul.wide.u32 	%rd14, %r6, 4;
 	add.s64 	%rd15, %rd3, %rd14;
 	ld.global.b32 	%r27, [%rd15];
 	mul.rn.f32 	%r28, %r25, %r27;
@@ -8909,14 +8898,12 @@ $L__BB53_6:                             // %bb12.i
 	fma.rn.f32 	%r34, %r25, %r31, %r33;
 	add.s64 	%rd17, %rd4, %rd14;
 	st.global.b32 	[%rd17], %r34;
-	bra.uni 	$L__BB53_10;
-$L__BB53_7:                             // %bb20.i
+	bra.uni 	$L__BB53_8;
+$L__BB53_6:                             // %bb20.i
 	trap;
-$L__BB53_8:                             // %bb21.i
+$L__BB53_7:                             // %bb21.i
 	trap;
-$L__BB53_9:                             // %bb22.i
-	trap;
-$L__BB53_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8rope_thdfNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_thd_f320NCBQ_s_0NCBQ_s0_0EB4_.exit
+$L__BB53_8:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8rope_thdfNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_thd_f320NCBQ_s_0NCBQ_s0_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -8933,14 +8920,14 @@ $L__BB53_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 	.param .u32 rope_thd_f64_param_8
 )                                       // @rope_thd_f64
 {
-	.reg .pred 	%p<6>;
+	.reg .pred 	%p<7>;
 	.reg .b32 	%r<25>;
 	.reg .b64 	%rd<29>;
 
 // %bb.0:                               // %entry
-	ld.param.b32 	%r12, [rope_thd_f64_param_7];
-	ld.param.b32 	%r11, [rope_thd_f64_param_6];
-	ld.param.b32 	%r10, [rope_thd_f64_param_5];
+	ld.param.b32 	%r10, [rope_thd_f64_param_7];
+	ld.param.b32 	%r9, [rope_thd_f64_param_6];
+	ld.param.b32 	%r8, [rope_thd_f64_param_5];
 	ld.param.b64 	%rd5, [rope_thd_f64_param_0];
 	ld.param.b64 	%rd6, [rope_thd_f64_param_1];
 	cvta.to.global.u64 	%rd1, %rd6;
@@ -8949,58 +8936,56 @@ $L__BB53_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 	cvta.to.global.u64 	%rd3, %rd5;
 	ld.param.b64 	%rd8, [rope_thd_f64_param_3];
 	cvta.to.global.u64 	%rd4, %rd8;
-	ld.param.b32 	%r14, [rope_thd_f64_param_4];
-	mov.u32 	%r15, %ctaid.x;
-	mov.u32 	%r16, %ntid.x;
-	mov.u32 	%r17, %tid.x;
-	mad.lo.s32 	%r1, %r15, %r16, %r17;
+	ld.param.b32 	%r12, [rope_thd_f64_param_4];
+	mov.u32 	%r13, %ctaid.x;
+	mov.u32 	%r14, %ntid.x;
+	mov.u32 	%r15, %tid.x;
+	mad.lo.s32 	%r1, %r13, %r14, %r15;
 	shl.b32 	%r2, %r1, 1;
-	mul.lo.s32 	%r3, %r12, %r10;
-	mul.lo.s32 	%r18, %r3, %r14;
-	mul.lo.s32 	%r19, %r18, %r11;
-	setp.ge.u32 	%p1, %r2, %r19;
-	@%p1 bra 	$L__BB54_10;
+	mul.lo.s32 	%r3, %r10, %r8;
+	mul.lo.s32 	%r16, %r3, %r12;
+	mul.lo.s32 	%r17, %r16, %r9;
+	setp.ge.u32 	%p1, %r2, %r17;
+	@%p1 bra 	$L__BB54_8;
 	bra.uni 	$L__BB54_1;
 $L__BB54_1:                             // %bb2.i
-	shr.u32 	%r4, %r12, 1;
+	shr.u32 	%r4, %r10, 1;
 	setp.eq.b32 	%p2, %r4, 0;
-	@%p2 bra 	$L__BB54_7;
+	@%p2 bra 	$L__BB54_6;
 	bra.uni 	$L__BB54_2;
 $L__BB54_2:                             // %bb4.i
-	setp.eq.b32 	%p3, %r11, 0;
-	@%p3 bra 	$L__BB54_8;
+	setp.eq.b32 	%p3, %r9, 0;
+	setp.eq.b32 	%p4, %r8, 0;
+	or.pred 	%p5, %p4, %p3;
+	@%p5 bra 	$L__BB54_7;
 	bra.uni 	$L__BB54_3;
-$L__BB54_3:                             // %bb6.i
-	setp.eq.b32 	%p4, %r10, 0;
-	@%p4 bra 	$L__BB54_9;
+$L__BB54_3:                             // %bb8.i
+	ld.param.b32 	%r11, [rope_thd_f64_param_8];
+	div.u32 	%r18, %r1, %r4;
+	mul.lo.s32 	%r19, %r18, %r4;
+	sub.s32 	%r20, %r1, %r19;
+	div.u32 	%r21, %r18, %r9;
+	rem.u32 	%r22, %r21, %r8;
+	mad.lo.s32 	%r5, %r18, %r10, %r20;
+	add.s32 	%r6, %r5, %r4;
+	mad.lo.s32 	%r24, %r22, %r4, %r20;
+	setp.eq.b32 	%p6, %r11, 0;
+	@%p6 bra 	$L__BB54_5;
 	bra.uni 	$L__BB54_4;
-$L__BB54_4:                             // %bb8.i
-	ld.param.b32 	%r13, [rope_thd_f64_param_8];
-	div.u32 	%r5, %r1, %r4;
-	mul.lo.s32 	%r20, %r5, %r4;
-	sub.s32 	%r6, %r1, %r20;
-	div.u32 	%r21, %r5, %r11;
-	rem.u32 	%r22, %r21, %r10;
-	mad.lo.s32 	%r7, %r5, %r12, %r6;
-	add.s32 	%r8, %r7, %r4;
-	mad.lo.s32 	%r24, %r22, %r4, %r6;
-	setp.eq.b32 	%p5, %r13, 0;
-	@%p5 bra 	$L__BB54_6;
-	bra.uni 	$L__BB54_5;
-$L__BB54_5:                             // %bb11.i
-	shr.u32 	%r9, %r3, 1;
-	div.u32 	%r23, %r2, %r13;
-	mad.lo.s32 	%r24, %r23, %r9, %r24;
-$L__BB54_6:                             // %bb12.i
+$L__BB54_4:                             // %bb11.i
+	shr.u32 	%r7, %r3, 1;
+	div.u32 	%r23, %r2, %r11;
+	mad.lo.s32 	%r24, %r23, %r7, %r24;
+$L__BB54_5:                             // %bb12.i
 	mul.wide.u32 	%rd9, %r24, 8;
 	add.s64 	%rd10, %rd1, %rd9;
 	ld.global.b64 	%rd11, [%rd10];
 	add.s64 	%rd12, %rd2, %rd9;
 	ld.global.b64 	%rd13, [%rd12];
-	mul.wide.u32 	%rd14, %r7, 8;
+	mul.wide.u32 	%rd14, %r5, 8;
 	add.s64 	%rd15, %rd3, %rd14;
 	ld.global.b64 	%rd16, [%rd15];
-	mul.wide.u32 	%rd17, %r8, 8;
+	mul.wide.u32 	%rd17, %r6, 8;
 	add.s64 	%rd18, %rd3, %rd17;
 	ld.global.b64 	%rd19, [%rd18];
 	mul.rn.f64 	%rd20, %rd13, %rd19;
@@ -9014,14 +8999,12 @@ $L__BB54_6:                             // %bb12.i
 	fma.rn.f64 	%rd27, %rd13, %rd24, %rd26;
 	add.s64 	%rd28, %rd4, %rd17;
 	st.global.b64 	[%rd28], %rd27;
-	bra.uni 	$L__BB54_10;
-$L__BB54_7:                             // %bb20.i
+	bra.uni 	$L__BB54_8;
+$L__BB54_6:                             // %bb20.i
 	trap;
-$L__BB54_8:                             // %bb21.i
+$L__BB54_7:                             // %bb21.i
 	trap;
-$L__BB54_9:                             // %bb22.i
-	trap;
-$L__BB54_10:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels8rope_thddNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_thd_f640NCBQ_s_0NCBQ_s0_0EB4_.exit
+$L__BB54_8:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels8rope_thddNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_rope_thd_f640NCBQ_s_0NCBQ_s0_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -9176,7 +9159,7 @@ $L__BB55_8:                             // %bb34.i
 	setp.lt.s32 	%p4, %r55, %r3;
 	@%p4 bra 	$L__BB55_8;
 	bra.uni 	$L__BB55_9;
-$L__BB55_9:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels7softmaxtftNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_bf160NvB2_6shfl16NCBR_s_0NCBR_s0_0NvB2_6shfl32NCBR_s1_0NCBR_s2_0NvB2_6bf_mulEB4_.exit
+$L__BB55_9:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels7softmaxtftNCNvB2_61cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_bf160NvB2_6shfl16NCBR_s_0NCBR_s0_0NvB2_6shfl32NCBR_s1_0NCBR_s2_0NvB2_6bf_mulEB4_.exit
 	ret;
                                         // -- End function
 }
@@ -9324,7 +9307,7 @@ $L__BB56_8:                             // %bb34.i
 	setp.lt.s32 	%p4, %r48, %r3;
 	@%p4 bra 	$L__BB56_8;
 	bra.uni 	$L__BB56_9;
-$L__BB56_9:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels7softmaxtftNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f160NvB2_6shfl16NCBR_s_0NCBR_s0_0NvB2_6shfl32NCBR_s1_0NCBR_s2_0NvB2_6hf_mulEB4_.exit
+$L__BB56_9:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels7softmaxtftNCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f160NvB2_6shfl16NCBR_s_0NCBR_s0_0NvB2_6shfl32NCBR_s1_0NCBR_s2_0NvB2_6hf_mulEB4_.exit
 	ret;
                                         // -- End function
 }
@@ -9359,7 +9342,7 @@ $L__BB56_9:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7
 $L__BB57_1:                             // %bb7.i.preheader
 	mov.b32 	%r50, 0fFF800000;
 	mov.b32 	%r49, %r53;
-	bra.uni 	$L__BB57_3;
+	bra.uni 	$L__BB57_4;
 $L__BB57_2:                             // %bb10.i.preheader
 	shfl.sync.bfly.b32 	%r11, %r50, 16, 31, -1;
 	// begin inline asm
@@ -9382,9 +9365,13 @@ $L__BB57_2:                             // %bb10.i.preheader
 	max.f32 %r18, %r19, %r20;
 	// end inline asm
 	mov.b32 	%r52, 0f00000000;
-	@!%p1 bra 	$L__BB57_4;
-	bra.uni 	$L__BB57_5;
-$L__BB57_3:                             // %bb7.i
+	@%p1 bra 	$L__BB57_5;
+	bra.uni 	$L__BB57_3;
+$L__BB57_3:                             // %bb23.i.preheader
+	mov.b32 	%r52, 0f00000000;
+	mov.b32 	%r51, %r53;
+	bra.uni 	$L__BB57_7;
+$L__BB57_4:                             // %bb7.i
                                         // =>This Inner Loop Header: Depth=1
 	add.s32 	%r10, %r2, %r49;
 	mul.wide.s32 	%rd5, %r10, 4;
@@ -9395,12 +9382,8 @@ $L__BB57_3:                             // %bb7.i
 	// end inline asm
 	add.s32 	%r49, %r49, %r1;
 	setp.lt.s32 	%p2, %r49, %r4;
-	@%p2 bra 	$L__BB57_3;
+	@%p2 bra 	$L__BB57_4;
 	bra.uni 	$L__BB57_2;
-$L__BB57_4:                             // %bb23.i.lr.ph
-	mov.b32 	%r52, 0f00000000;
-	mov.b32 	%r51, %r53;
-	bra.uni 	$L__BB57_7;
 $L__BB57_5:                             // %bb27.i.preheader
 	shfl.sync.bfly.b32 	%r36, %r52, 16, 31, -1;
 	add.rn.f32 	%r37, %r52, %r36;
@@ -9454,7 +9437,7 @@ $L__BB57_8:                             // %bb34.i
 	setp.lt.s32 	%p4, %r53, %r4;
 	@%p4 bra 	$L__BB57_8;
 	bra.uni 	$L__BB57_9;
-$L__BB57_9:                             // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels7softmaxfffNvB2_5max32NvB2_6shfl32NCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f320NCB1e_s_0B10_NCB1e_s0_0NCB1e_s1_0NCB1e_s2_0EB4_.exit
+$L__BB57_9:                             // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels7softmaxfffNvB2_5max32NvB2_6shfl32NCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f320NCB1e_s_0B10_NCB1e_s0_0NCB1e_s1_0NCB1e_s2_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -9677,7 +9660,7 @@ $L__BB58_13:                            //   in Loop: Header=BB58_8 Depth=1
 	mov.b32 	%r35, 0;
 	mov.b64 	%rd48, {%r35, %r34};
 	mul.f64 	%rd86, %rd48, %rd47;
-$L__BB58_14:                            // %_RNCNvNtCsadWKbe8IPF_13candle_reduce7kernels60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f640B5_.exit
+$L__BB58_14:                            // %_RNCNvNtCsWO4EikaCjp_13candle_reduce7kernels60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f640B5_.exit
                                         //   in Loop: Header=BB58_8 Depth=1
 	and.b64 	%rd49, %rd84, 1;
 	setp.ne.b64 	%p10, %rd49, 0;
@@ -9690,7 +9673,7 @@ $L__BB58_15:                            // %bb1.i
 	or.pred 	%p12, %p27, %p28;
 	@%p12 bra 	$L__BB58_18;
 	bra.uni 	$L__BB58_17;
-$L__BB58_16:                            // %bb2.i7
+$L__BB58_16:                            // %bb2.i8
                                         //   in Loop: Header=BB58_8 Depth=1
 	or.pred 	%p11, %p28, %p27;
 	@%p11 bra 	$L__BB58_20;
@@ -9699,7 +9682,7 @@ $L__BB58_17:                            // %bb5.i
                                         //   in Loop: Header=BB58_8 Depth=1
 	or.b64 	%rd87, %rd87, 2251799813685248;
 	bra.uni 	$L__BB58_21;
-$L__BB58_18:                            // %bb6.i18
+$L__BB58_18:                            // %bb6.i17
                                         //   in Loop: Header=BB58_8 Depth=1
 	add.f64 	%rd87, %rd87, %rd86;
 	bra.uni 	$L__BB58_21;
@@ -9707,10 +9690,10 @@ $L__BB58_19:                            // %bb9.i
                                         //   in Loop: Header=BB58_8 Depth=1
 	or.b64 	%rd87, %rd86, 2251799813685248;
 	bra.uni 	$L__BB58_21;
-$L__BB58_20:                            // %bb10.i14
+$L__BB58_20:                            // %bb10.i13
                                         //   in Loop: Header=BB58_8 Depth=1
 	add.f64 	%rd87, %rd87, %rd86;
-$L__BB58_21:                            // %_RNCNvNtCsadWKbe8IPF_13candle_reduce7kernels60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f64s_0B5_.exit
+$L__BB58_21:                            // %_RNCNvNtCsWO4EikaCjp_13candle_reduce7kernels60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f64s_0B5_.exit
                                         //   in Loop: Header=BB58_8 Depth=1
 	cvt.s64.s32 	%rd6, %r23;
 	shl.b64 	%rd50, %rd6, 3;
@@ -9746,7 +9729,7 @@ $L__BB58_23:                            // %bb34.i
 	setp.lt.s32 	%p26, %r39, %r7;
 	@%p26 bra 	$L__BB58_23;
 	bra.uni 	$L__BB58_24;
-$L__BB58_24:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels7softmaxdddNvB2_5max64NvB2_6shfl64NCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f640NCB1e_s_0B10_NCB1e_s0_0NCB1e_s1_0NCB1e_s2_0EB4_.exit
+$L__BB58_24:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels7softmaxdddNvB2_5max64NvB2_6shfl64NCNvB2_60cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_softmax_f640NCB1e_s_0B10_NCB1e_s0_0NCB1e_s1_0NCB1e_s2_0EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -9971,7 +9954,7 @@ $L__BB59_27:                            // %bb29.i
 	trap;
 $L__BB59_28:                            // %bb31.i
 	trap;
-$L__BB59_29:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels6sum_optNCNvB2_57cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_bf160EB4_.exit
+$L__BB59_29:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels6sum_optNCNvB2_57cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_bf160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -10196,7 +10179,7 @@ $L__BB60_27:                            // %bb29.i
 	trap;
 $L__BB60_28:                            // %bb31.i
 	trap;
-$L__BB60_29:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels6sum_optNCNvB2_56cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_f160EB4_.exit
+$L__BB60_29:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels6sum_optNCNvB2_56cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_f160EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -10420,7 +10403,7 @@ $L__BB61_27:                            // %bb29.i
 	trap;
 $L__BB61_28:                            // %bb31.i
 	trap;
-$L__BB61_29:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels6sum_opfNCNvB2_56cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_f320EB4_.exit
+$L__BB61_29:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels6sum_opfNCNvB2_56cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_f320EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -10644,7 +10627,7 @@ $L__BB62_27:                            // %bb29.i
 	trap;
 $L__BB62_28:                            // %bb31.i
 	trap;
-$L__BB62_29:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels6sum_opdNCNvB2_56cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_f640EB4_.exit
+$L__BB62_29:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels6sum_opdNCNvB2_56cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_f640EB4_.exit
 	ret;
                                         // -- End function
 }
@@ -10868,7 +10851,7 @@ $L__BB63_27:                            // %bb29.i
 	trap;
 $L__BB63_28:                            // %bb31.i
 	trap;
-$L__BB63_29:                            // %_RINvNtCsadWKbe8IPF_13candle_reduce7kernels6sum_opmNCNvB2_56cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_u320EB4_.exit
+$L__BB63_29:                            // %_RINvNtCsWO4EikaCjp_13candle_reduce7kernels6sum_opmNCNvB2_56cuda_oxide_codegen_v1_cuda_oxide_kernel_246e25db_sum_u320EB4_.exit
 	ret;
                                         // -- End function
 }

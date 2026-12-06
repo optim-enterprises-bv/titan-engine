@@ -10,8 +10,13 @@ const OBJECTS: [&str; 11] = [
 ];
 
 fn main() {
-    let home = std::env::var("HOME").unwrap();
-    let archive = format!("{home}/titan-engine/oxide-kernels/reference/mistralrs-quant/libmistralrsquant.a");
+    let refs = concat!(env!("CARGO_MANIFEST_DIR"), "/../reference");
+    let archive = format!("{refs}/mistralrs-quant/libmistralrsquant.a");
+    println!("cargo:rerun-if-changed=build.rs");
+    if !std::path::Path::new(&archive).exists() {
+        println!("cargo:warning=no {archive}: reference gate not linked");
+        return;
+    }
     let out = std::env::var("OUT_DIR").unwrap();
     let list = Command::new("ar").arg("t").arg(&archive).output().expect("ar t");
     let members: Vec<String> = String::from_utf8(list.stdout).unwrap().lines().map(|s| s.to_string()).collect();

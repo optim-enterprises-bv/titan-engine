@@ -811,7 +811,7 @@ fn gptq(g: &mut G) -> bool {
 /// Kernel-level kdiff for the q_gemm.cubin instances no launcher reaches (shuffle / make_sequential).
 fn gptq_kernels(g: &mut G) -> bool {
     use kdiff::{Arg, Harness};
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let h = Harness::from_files(&format!("{root}/reference/mistralrs-quant/q_gemm.cubin"), &format!("{root}/mistralrs-quant-b/mistralrs_quant_b.ptx"));
     let mut kt = Tally::default();
     for &bit in &[2i32, 3, 4, 8] {
@@ -1061,7 +1061,7 @@ fn marlin(g: &mut G) -> bool {
     // Kernel level: gptq_marlin_repack_kernel<256, bits, has_perm = false> is compiled but no
     // launcher reaches it (the C launcher hard-wires has_perm = true); kdiff it against the cubin.
     use kdiff::{Arg, Harness};
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let ptx = std::env::var("MISTRALRS_QUANT_B_MARLIN_PTX").unwrap_or(format!("{root}/mistralrs-quant-b/marlin-kernels/marlin_kernels.ptx"));
     let h = Harness::from_files(&format!("{root}/reference/mistralrs-quant/marlin_repack.cubin"), &ptx);
     let mut kt = Tally::default();
@@ -1105,7 +1105,7 @@ fn marlin_kernels(g: &mut G, root: &str, ptx: &str) -> bool {
         for (fname, m) in [(rname, &h.reference), (oname, &h.oxide)] {
             let f = m.load_function(fname).unwrap_or_else(|e| panic!("{fname}: {e:?}"));
             unsafe {
-                cuda_core::sys::cuFuncSetAttribute(f.cu_function(), cuda_core::sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 96 * 1024);
+                cuda_core::sys::cuFuncSetAttribute(f.cu_function() as _, cuda_core::sys::CUfunction_attribute_enum_CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 96 * 1024);
             }
         }
         let t = if bf16 { 2 } else { 1 };

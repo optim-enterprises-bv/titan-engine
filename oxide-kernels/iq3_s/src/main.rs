@@ -167,7 +167,7 @@ mod kernels {
         let signs = *x.add(SIGNS + 4 * ib + il);
         let mut j = 0usize;
         while j < 4 {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let s0 = if signs & KMASK[j] != 0 { -1.0f32 } else { 1.0f32 };
             let m1 = if MUT == 1 { KMASK[j] } else { KMASK[j + 4] };
             let s1 = if signs & m1 != 0 { -1.0f32 } else { 1.0f32 };
@@ -230,7 +230,7 @@ mod kernels {
         let mut g = [0u32; 8];
         let mut l0 = 0usize;
         while l0 < 8 {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             g[l0] = *gt.add(((qs[l0] | ((qh << ((if MUT == 1 { 7 } else { 8 }) - l0 as u32)) & 0x100)) & 511) as usize);
             g[l0 + 1] = *gt.add(((qs[l0 + 1] | ((qh << (7 - l0 as u32)) & 0x100)) & 511) as usize);
             l0 += 2;
@@ -242,7 +242,7 @@ mod kernels {
             // (g ^ m) + t is the bytewise negation the reference's __vsub4(g ^ m, m) computes
             let mut l = 0u32;
             while l < 4 {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let t0 = (((sp >> (8 * l)) & 0xF).wrapping_mul(0x0020_4081)) & 0x0101_0101;
                 let t1 = (((sp >> (8 * l + 4)) & 0xF).wrapping_mul(0x0020_4081)) & 0x0101_0101;
                 let gl = (g[2 * l as usize] ^ t0.wrapping_mul(0xFF)).wrapping_add(t0);
@@ -252,17 +252,19 @@ mod kernels {
                 l += 1;
             }
         }
-        let mut l0 = 0usize;
-        while MUT != 0 && l0 < 8 {
-            cuda_device::thread::__unroll_config::<0>();
-            let s8 = (sp >> (8 * (l0 as u32 / 2))) & 0xFF;
-            let s0 = vcmpne4_zero(((s8 & 0x03) << 7) | ((s8 & 0x0C) << 21));
-            let s1 = vcmpne4_zero(((s8 & 0x30) << 3) | ((s8 & 0xC0) << (if MUT == 2 { 16 } else { 17 })));
-            let gl = vsub4(g[l0] ^ s0, s0);
-            let gh = vsub4(g[l0 + 1] ^ s1, s1);
-            sumi = dp4a(gl, y8[l0], sumi);
-            sumi = dp4a(gh, y8[l0 + 1], sumi);
-            l0 += 2;
+        if MUT != 0 {
+            let mut l0 = 0usize;
+            while l0 < 8 {
+                cuda_device::thread::__unroll_config(0);
+                let s8 = (sp >> (8 * (l0 as u32 / 2))) & 0xFF;
+                let s0 = vcmpne4_zero(((s8 & 0x03) << 7) | ((s8 & 0x0C) << 21));
+                let s1 = vcmpne4_zero(((s8 & 0x30) << 3) | ((s8 & 0xC0) << (if MUT == 2 { 16 } else { 17 })));
+                let gl = vsub4(g[l0] ^ s0, s0);
+                let gh = vsub4(g[l0 + 1] ^ s1, s1);
+                sumi = dp4a(gl, y8[l0], sumi);
+                sumi = dp4a(gh, y8[l0 + 1], sumi);
+                l0 += 2;
+            }
         }
         let sc = (scb >> (((iqs as u32) << 1) & (if MUT == 3 { 0x02 } else { 0x04 }))) & 0x0F;
         let sumi = sumi.wrapping_mul(1 + 2 * sc as i32);

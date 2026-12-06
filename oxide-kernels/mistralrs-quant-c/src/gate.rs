@@ -748,7 +748,7 @@ fn mmvq_quant_suite(g: &mut G) {
 
 /// Every kernel entry of the reference cubins, as the key `crate::launch` records for its twin.
 fn reference_instances() -> Vec<(String, String)> {
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let mut files = vec!["mmvq_gguf".to_string(), "mmq_quantize".to_string()];
     for t in rs::types() {
         files.push(format!("mmq_instance_{t}"));

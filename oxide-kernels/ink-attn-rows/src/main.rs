@@ -154,13 +154,13 @@ mod kernels {
         let mut a = [[0f32; 4]; RG];
         let mut i = 0usize;
         while i < ROWS {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let ti = r0 + i as i32;
             live[i] = ti < T;
             p[i] = start + ti;
             let mut g = 0usize;
             while g < G {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let x = i * G + g;
                 if live[i] {
                     let h = hk * G as i32 + g as i32;
@@ -183,7 +183,7 @@ mod kernels {
             let mut any = false;
             let mut i = 0usize;
             while i < ROWS {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 ok[i] = live[i] & !(kp > p[i] || (swa != 0 && p[i] - kp >= n_swa));
                 any |= ok[i];
                 i += 1;
@@ -193,13 +193,13 @@ mod kernels {
                 let vf = kv4(v, hk as i64 * vh + j as i64 * vj + lane as i64 * 4, fp8);
                 let mut i = 0usize;
                 while i < ROWS {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     if ok[i] {
                         let dist = p[i] - kp;
                         let idx = if dist < ext { dist } else { ext };
                         let mut g = 0usize;
                         while g < G {
-                            cuda_device::thread::__unroll_config::<0>();
+                            cuda_device::thread::__unroll_config(0);
                             let x = i * G + g;
                             let mut dot = mul(qv[x][1], kf[1]);
                             dot = fma(qv[x][0], kf[0], dot);
@@ -227,7 +227,7 @@ mod kernels {
 
         let mut x = 0usize;
         while x < RG {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             if lane == 0 {
                 *sm.add(warp_id as usize * RG + x) = m[x];
                 *ss.add(warp_id as usize * RG + x) = s[x];
@@ -243,7 +243,7 @@ mod kernels {
         let d = tid as usize;
         let mut x = 0usize;
         while x < RG {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let i = x / G;
             if live[i] {
                 let mut big = fmax(*sm.add(x), f32::from_bits(0xFF7F_FFFF));
@@ -254,7 +254,7 @@ mod kernels {
                 let mut acc = 0f32;
                 let mut w = 0usize;
                 while w < 4 {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     let mw = *sm.add(w * RG + x);
                     let c = if gt_floor(mw) { expf(sub(mw, big)) } else { 0.0 };
                     s2 = fma(c, *ss.add(w * RG + x), s2);

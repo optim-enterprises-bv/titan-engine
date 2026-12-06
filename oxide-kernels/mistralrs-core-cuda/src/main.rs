@@ -271,7 +271,7 @@ mod kernels {
             let mut s = [0f32; KD];
             let mut j = 0usize;
             while j < KD {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 s[j] = *off(state_bh, (j as i32).wrapping_mul(v_dim).wrapping_add(v_idx));
                 j += 1;
             }
@@ -281,7 +281,7 @@ mod kernels {
                 // iterations for any tid >= 0), fully unrolled like the reference's.
                 let mut c = 0usize;
                 while c < GK::<KD>::NLD {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     let j = tid.wrapping_add((c as i32) * BV);
                     if j < KD as i32 {
                         *k_buf.offset(j as isize) = *off(k_bh, t.wrapping_mul(kd).wrapping_add(j));
@@ -295,7 +295,7 @@ mod kernels {
                 let mut kv_mem = 0f32;
                 let mut j = 0usize;
                 while j < KD {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     s[j] = mulf(s[j], decay);
                     kv_mem = fmaf(s[j], *k_buf.add(j), kv_mem);
                     j += 1;
@@ -305,7 +305,7 @@ mod kernels {
                 // iterations for any tid >= 0), fully unrolled like the reference's.
                 let mut c = 0usize;
                 while c < GK::<KD>::NLD {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     let j = tid.wrapping_add((c as i32) * BV);
                     if j < KD as i32 {
                         *q_buf.offset(j as isize) = *off(q_bh, t.wrapping_mul(kd).wrapping_add(j));
@@ -316,7 +316,7 @@ mod kernels {
                 let mut y = 0f32;
                 let mut j = 0usize;
                 while j < KD {
-                    cuda_device::thread::__unroll_config::<0>();
+                    cuda_device::thread::__unroll_config(0);
                     s[j] = fmaf(*k_buf.add(j), delta, s[j]);
                     y = fmaf(s[j], *q_buf.add(j), y);
                     j += 1;
@@ -327,7 +327,7 @@ mod kernels {
             }
             let mut j = 0usize;
             while j < KD {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 *offm(state_bh, (j as i32).wrapping_mul(v_dim).wrapping_add(v_idx)) = s[j];
                 j += 1;
             }
@@ -1009,7 +1009,7 @@ mod kernels {
             let mut s = [0f32; KD];
             let mut j = 0usize;
             while j < KD {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 s[j] = mulf(*offm(state_bh, (j as i32).wrapping_mul(head_v_dim).wrapping_add(v_idx)), decay_t);
                 j += 1;
             }
@@ -1017,7 +1017,7 @@ mod kernels {
             let mut kv_mem = 0f32;
             let mut j = 0usize;
             while j < KD {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 kv_mem = fmaf(s[j], *k_buf.add(j), kv_mem);
                 j += 1;
             }
@@ -1025,14 +1025,14 @@ mod kernels {
             let mut y = 0f32;
             let mut j = 0usize;
             while j < KD {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 s[j] = fmaf(*k_buf.add(j), delta, s[j]);
                 y = fmaf(s[j], *q_buf.add(j), y);
                 j += 1;
             }
             let mut j = 0usize;
             while j < KD {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 *offm(state_bh, (j as i32).wrapping_mul(head_v_dim).wrapping_add(v_idx)) = s[j];
                 j += 1;
             }
@@ -2806,7 +2806,7 @@ mod kernels {
         let mut mx = f32::NEG_INFINITY;
         let mut i = 0usize;
         while i < RK::<NE>::VPT {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let idx = lane + (i as i32) * 32;
             if !use_limit || idx < limit {
                 mx = maxf(mx, vals[i]);
@@ -2817,7 +2817,7 @@ mod kernels {
         let mut sum = 0f32;
         let mut i = 0usize;
         while i < RK::<NE>::VPT {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let idx = lane + (i as i32) * 32;
             if !use_limit || idx < limit {
                 vals[i] = expf(subf(vals[i], mx));
@@ -2831,7 +2831,7 @@ mod kernels {
         let inv = rcp(sum);
         let mut i = 0usize;
         while i < RK::<NE>::VPT {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let idx = lane + (i as i32) * 32;
             if !use_limit || idx < limit {
                 vals[i] = mulf(vals[i], inv);
@@ -2861,7 +2861,7 @@ mod kernels {
         let mut oid = [0u32; 18];
         let mut i = 0usize;
         while i < RK::<NE>::VPT {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let expert = lane + (i as i32) * 32;
             let mut value = if NE % 32 == 0 || expert < ne { (*off(logits, expert)).af() } else { f32::NEG_INFINITY };
             if clamp_logits && expert < ne {
@@ -2880,14 +2880,14 @@ mod kernels {
         } else if score_mode == 2 {
             let mut i = 0usize;
             while i < RK::<NE>::VPT {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 score[i] = rcp(addf(ex2(mulf(score[i], -LOG2E)), 1.0));
                 i += 1;
             }
         }
         let mut i = 0usize;
         while i < RK::<NE>::VPT {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let expert = lane + (i as i32) * 32;
             sel[i] = score[i];
             if HB && expert < ne {
@@ -2906,7 +2906,7 @@ mod kernels {
             let mut bex = lane;
             let mut i = 1usize;
             while i < RK::<NE>::VPT {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 let expert = lane + (i as i32) * 32;
                 if (NE % 32 == 0 || expert < ne) & gt(sel[i], bsel) {
                     bsel = sel[i];
@@ -2944,7 +2944,7 @@ mod kernels {
             let sslot = if (bex & 31) == lane { (bex / 32) as usize } else { usize::MAX };
             let mut i = 0usize;
             while i < RK::<NE>::VPT {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 if wslot == i {
                     ow[i] = out;
                     oid[i] = bex as u32;
@@ -2963,7 +2963,7 @@ mod kernels {
             let mut sum = 0f32;
             let mut i = 0usize;
             while i < RK::<NE>::VPT {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 if lane + (i as i32) * 32 < top_k {
                     sum = addf(sum, ow[i]);
                 }
@@ -2974,14 +2974,14 @@ mod kernels {
             let inv = rcp(sum);
             let mut i = 0usize;
             while i < RK::<NE>::VPT {
-                cuda_device::thread::__unroll_config::<0>();
+                cuda_device::thread::__unroll_config(0);
                 ow[i] = mulf(ow[i], inv);
                 i += 1;
             }
         }
         let mut i = 0usize;
         while i < RK::<NE>::VPT {
-            cuda_device::thread::__unroll_config::<0>();
+            cuda_device::thread::__unroll_config(0);
             let idx = lane + (i as i32) * 32;
             if idx < top_k {
                 let mut sc = output_scale;

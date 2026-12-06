@@ -1391,7 +1391,7 @@ pub fn run() -> bool {
     if want("moe_grouped") { moe_grouped(&mut g); }
     if want("exit") { exit_cases(&mut g); }
 
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let mut kt = Tally::default();
     if want("hqq") { hqq_kernels(&root, &mut kt); }
     let kok = kt.finish("kernel-level kdiff (instances no launcher reaches)");

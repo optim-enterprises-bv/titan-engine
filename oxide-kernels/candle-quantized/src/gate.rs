@@ -397,7 +397,7 @@ pub fn run_iq_block() -> bool {
 /// Gate entry point for the i-quant MoE families only (separate reference module).
 pub fn run_iq_moe() -> bool {
     // OXIDE_ROOT: a worktree of oxide-kernels (default ~/titan-engine/oxide-kernels).
-    let root = std::env::var("OXIDE_ROOT").unwrap_or_else(|_| format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap()));
+    let root = std::env::var("OXIDE_ROOT").unwrap_or_else(|_| concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string());
     let refp = format!("{root}/reference/iq_moe/iq_moe_ref.ptx");
     // OXIDE_PTX: gate another crate's indexed_moe_forward_* entries (e.g. mistralrs-quant-a) against the same oracle.
     let oxp = std::env::var("OXIDE_PTX").unwrap_or_else(|_| format!("{root}/candle-quantized/candle_quantized.ptx"));

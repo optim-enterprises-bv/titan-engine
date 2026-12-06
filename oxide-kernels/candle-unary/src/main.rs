@@ -1500,7 +1500,7 @@ fn exhaustive(h: &Harness, entries: &[String], only: Option<&str>) -> bool {
 }
 
 fn main() {
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let ref_ptx = format!("{root}/reference/candle/unary.ptx");
     let h = Harness::new(&ref_ptx, &format!("{root}/candle-unary/candle_unary.ptx"));
     let entries: Vec<String> = std::fs::read_to_string(&ref_ptx).unwrap().lines()

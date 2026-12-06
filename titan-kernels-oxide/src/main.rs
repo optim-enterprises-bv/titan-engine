@@ -1121,7 +1121,7 @@ mod kernels {
 unsafe fn launch(module: &Arc<CudaModule>, name: &str, grid: (u32, u32, u32), block: (u32, u32, u32),
                  stream: &cuda_core::CudaStream, args: &mut [*mut c_void]) {
     let f = module.load_function(name).expect(name);
-    cuda_core::simt::launch_kernel_on_stream(&f, grid, block, 0, stream, args).expect(name);
+    cuda_core::launch_kernel_on_stream(&f, grid, block, 0, stream, args).expect(name);
 }
 
 /// Deterministic pseudo-random stream.

@@ -1,8 +1,8 @@
 //! Links the REAL candle-kernels host launchers + kernels (libmoe.a, nvcc -O3 sm_120a) so the gate
 //! can call `launch_mmvq_gguf_*` from C and from Rust on identical inputs.
 fn main() {
-    let home = std::env::var("HOME").unwrap();
-    let refdir = format!("{home}/titan-engine/oxide-kernels/reference/candle-ffi");
+    let refs = concat!(env!("CARGO_MANIFEST_DIR"), "/../reference");
+    let refdir = format!("{refs}/candle-ffi");
     println!("cargo:rustc-link-search=native={refdir}");
     println!("cargo:rustc-link-lib=static=moe");
     println!("cargo:rustc-link-search=native=/usr/local/cuda/lib64");

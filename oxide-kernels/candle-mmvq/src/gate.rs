@@ -478,7 +478,7 @@ pub fn run() -> bool {
     }
 
     // ---- kernel level: every one of the 243 entries against the cubin by name (kdiff).
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let h = Harness::from_files(&format!("{root}/reference/candle-ffi/mmvq_gguf.cubin"), &format!("{root}/candle-mmvq/candle_mmvq.ptx"));
     let mut kt = Tally::default();
     let mut r = Rng(0x51DE);

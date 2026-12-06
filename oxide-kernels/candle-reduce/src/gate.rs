@@ -363,7 +363,7 @@ fn rope_ops(h: &Harness, t: &mut Tally, rng: &mut Rng) {
 }
 
 pub fn run() -> bool {
-    let root = format!("{}/titan-engine/oxide-kernels", std::env::var("HOME").unwrap());
+    let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..").to_string();
     let reference = format!("{root}/reference/candle/reduce.ptx");
     let h = Harness::new(&reference, &format!("{root}/candle-reduce/candle_reduce.ptx"));
     // Every reference entry must exist in the port.
