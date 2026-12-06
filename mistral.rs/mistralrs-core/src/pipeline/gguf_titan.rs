@@ -58,8 +58,8 @@ use tokenizers::Tokenizer;
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
-/// Default VRAM the tiered auto plan leaves for CUDA graph memory when `TITAN_CUDA_GRAPHS=1`.
-const TITAN_CUDA_GRAPHS_RESERVE_MIB: usize = 256;
+/// VRAM the tiered auto plan leaves for CUDA graph memory (measured 64 MiB on the qwen35 MoE segments).
+const TITAN_CUDA_GRAPHS_RESERVE_MIB: usize = 64;
 /// Rows of a batched verification the row-exact matmul takes in one launch (`mmvq_rows::MAX_ROWS`).
 const MAX_VERIFY_ROWS: usize = 8;
 
@@ -249,22 +249,12 @@ fn auto_settings(arch: &str, paths: &dyn ModelPaths, device: &Device, max_seq_le
             put("TITAN_TIERED_RESERVE_MIB", "3584");
         }
     }
-    if arch == "qwen35moe" {
-        // MTP verification rows computed exactly as the decode steps they replace (row-exact matvecs, no bf16 narrowing):
-        // MTP's output equals plain decode's, and it measured faster (Qwen3.6-35B-A3B: 112 vs 107 tok/s)
-        put("TITAN_VERIFY_MMQ", "0");
-        put("TITAN_DENSE_BF16_MATVEC", "0");
-    }
     if matches!(arch, "inkling2" | "inkling2_loop") {
         // 8 full-attention visits x 8 KV heads x (128 + 128) = 32 KiB/token in BF16: a 128k window (4 GiB) does not fit
         // next to the 12.4 GB weights of Inkling 2 Mini on a 16 GB card, and Inkling cannot offload layers. F8E4M3 halves
         // it, allocated once so a long prompt does not grow the cache through reallocations.
         put("TITAN_KV_FP8", "1");
         put("TITAN_KV_PREALLOC", "1");
-    }
-    if matches!(arch, "qwen35moe" | "qwen35" | "qwen3next") {
-        put("TITAN_CUDA_GRAPHS", "1");
-        put("TITAN_CUDA_GRAPHS_RESERVE_MIB", "64");
     }
 
     // MTP when the file carries the head and its experts have a kernel (candle's indexed MoE has none for MXFP4)
@@ -490,16 +480,8 @@ pub(super) fn load(
                 * (cfg.k_head_dim() + cfg.v_head_dim())
                 * kv_dtype.size_in_bytes();
             let kv = (per_layer as f64 * cfg.num_layers() as f64 * frac).ceil() as usize;
-            // TITAN_CUDA_GRAPHS=1: graph memory (captured decode segments) comes from its own pool
-            let graphs = if mistralrs_quant::titan_cfg::flag("TITAN_CUDA_GRAPHS", false) {
-                mistralrs_quant::titan_cfg::var("TITAN_CUDA_GRAPHS_RESERVE_MIB")
-                    .ok()
-                    .and_then(|v| v.parse::<usize>().ok())
-                    .unwrap_or(TITAN_CUDA_GRAPHS_RESERVE_MIB)
-                    << 20
-            } else {
-                0
-            };
+            // graph memory (captured decode segments) comes from its own pool
+            let graphs = TITAN_CUDA_GRAPHS_RESERVE_MIB << 20;
             mistralrs_quant::TieredExperts::set_auto_extra_reserve(kv + graphs);
         }
         let layer_sizes_in_bytes =

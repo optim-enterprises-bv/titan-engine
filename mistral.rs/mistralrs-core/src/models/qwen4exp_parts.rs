@@ -39,23 +39,10 @@ impl Proj {
     fn forward(&self, x: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
         if let Some(y) = fused::q8_0_matvec(&self.q, x)? {
-            if titan_fused_check_on() {
-                let exact = x.broadcast_matmul(&self.q.dequantize(x.device())?.to_dtype(DType::F32)?.t()?)?;
-                let rel = |a: &Tensor| -> Result<f32> {
-                    Ok((((a - &exact)?.sqr()?.sum_all()?.to_scalar::<f32>()?) / exact.sqr()?.sum_all()?.to_scalar::<f32>()?).sqrt())
-                };
-                let stock = self.m.forward(x)?.to_dtype(DType::F32)?;
-                tracing::info!("{ARCH} q8_0 matvec check {:?}: relative L2 vs f32 exact: split-K {:.2e}, stock {:.2e}", x.dims(), rel(&y)?, rel(&stock)?);
-            }
             return Ok(y);
         }
         self.m.forward(x)?.to_dtype(DType::F32)
     }
-}
-
-#[cfg(feature = "cuda")]
-fn titan_fused_check_on() -> bool {
-    crate::models::quantized_qwen35_moe::titan_fused_check()
 }
 
 fn linear(q: candle_core::quantized::QTensor) -> Result<Arc<dyn QuantMethod>> {
@@ -87,7 +74,7 @@ pub(crate) fn pow2_sum(x: &Tensor, dim: usize) -> Result<Tensor> {
 }
 
 /// The hyper-connection ops as single `titan_fused` launches (f32 on CUDA), each the same f32 operations in the same
-/// order as the candle ops it replaces; `TITAN_FUSED=0` keeps the ops, `TITAN_FUSED_CHECK=1` runs both and compares.
+/// order as the candle ops it replaces.
 #[cfg(feature = "cuda")]
 mod fused {
     use super::*;
@@ -95,7 +82,7 @@ mod fused {
     use candle_core::cuda::CudaStorage;
     use candle_core::Storage;
 
-    use crate::models::quantized_qwen35_moe::{titan_fused_check, titan_fused_on, TITAN_FUSED_PTX};
+    use crate::models::quantized_qwen35_moe::TITAN_FUSED_PTX;
 
     const BLOCK: u32 = 256;
     /// fast_sum's widest block.
@@ -104,7 +91,7 @@ mod fused {
     const MAX_HC: usize = 32;
 
     pub(super) fn usable(ts: &[&Tensor]) -> bool {
-        titan_fused_on() && ts.iter().all(|t| t.device().is_cuda() && t.dtype() == DType::F32)
+        ts.iter().all(|t| t.device().is_cuda() && t.dtype() == DType::F32)
     }
 
     fn dev(t: &Tensor) -> Result<candle_core::cuda::CudaDevice> {
@@ -137,37 +124,8 @@ mod fused {
         LaunchConfig { grid_dim: (n.div_ceil(BLOCK as usize) as u32, 1, 1), block_dim: (BLOCK, 1, 1), shared_mem_bytes: 0 }
     }
 
-    /// With `TITAN_FUSED_CHECK=1` outside a graph capture, warn when `got` differs in any bit from `reference()`.
-    fn check(name: &str, got: &Tensor, reference: impl FnOnce() -> Result<Tensor>) -> Result<()> {
-        if !titan_fused_check() {
-            return Ok(());
-        }
-        let capturing = !matches!(
-            dev(got)?.cuda_stream().capture_status(),
-            Ok(candle_core::cuda::cudarc::driver::sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE)
-        );
-        if capturing {
-            return Ok(());
-        }
-        let bits = |t: &Tensor| -> Result<Vec<u32>> { Ok(t.flatten_all()?.to_vec1::<f32>()?.iter().map(|v| v.to_bits()).collect()) };
-        let (a, b) = (bits(got)?, bits(&reference()?)?);
-        let n = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-        if n > 0 || a.len() != b.len() {
-            let first = a.iter().zip(&b).position(|(x, y)| x != y).unwrap_or(0);
-            let (x, y) = (a.get(first).map(|v| f32::from_bits(*v)), b.get(first).map(|v| f32::from_bits(*v)));
-            tracing::warn!("{ARCH} fused check: {name} {n} of {} differ, first at {first}: {x:?} vs {y:?}", a.len());
-        }
-        Ok(())
-    }
-
     /// Threads of `titan_kth_desc_f32` (one per radix bin).
     const KTH_BLOCK: u32 = 256;
-
-    /// `TITAN_QSA_KTH` (default on): `kth_desc`.
-    fn kth_on() -> bool {
-        static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-        *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_QSA_KTH", true))
-    }
 
     /// Per row `i` of `scores` `(r, n)` f32, its value at descending rank min((pos + i + 1) / ratio, top).max(1) - 1,
     /// `(r, 1)`: what a full sort and a gather give, by radix select. `None` when the kernel does not apply.
@@ -176,9 +134,8 @@ mod fused {
         pos: usize,
         ratio: usize,
         top: usize,
-        reference: impl FnOnce() -> Result<Tensor>,
     ) -> Result<Option<Tensor>> {
-        if !kth_on() || !usable(&[scores]) {
+        if !usable(&[scores]) {
             return Ok(None);
         }
         let scores = scores.contiguous()?;
@@ -193,14 +150,7 @@ mod fused {
         let cfg = LaunchConfig { grid_dim: (r as u32, 1, 1), block_dim: (KTH_BLOCK, 1, 1), shared_mem_bytes: 0 };
         unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
         let y = wrap(out, &d, &[r, 1]);
-        check("kth_desc", &y, reference)?;
         Ok(Some(y))
-    }
-
-    /// `TITAN_HC_MATVEC` (default on): `q8_0_matvec`.
-    fn hc_matvec_on() -> bool {
-        static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-        *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_HC_MATVEC", true))
     }
 
     /// Most rows the `titan_q8_0_matvec_r*` kernels take.
@@ -220,7 +170,7 @@ mod fused {
             _ => return Ok(None),
         };
         let rows = x.elem_count() / k.max(1);
-        if !hc_matvec_on() || w.dtype() != GgmlDType::Q8_0 || !usable(&[x]) || x.dim(D::Minus1)? != k || rows == 0
+        if w.dtype() != GgmlDType::Q8_0 || !usable(&[x]) || x.dim(D::Minus1)? != k || rows == 0
             || rows > MATVEC_ROWS || k % Q8_0_BLOCK != 0
         {
             return Ok(None);
@@ -268,7 +218,6 @@ mod fused {
         let cfg = LaunchConfig { grid_dim: (groups as u32, 1, 1), block_dim: (block, 1, 1), shared_mem_bytes: 0 };
         unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
         let y = wrap(out, &d, x.dims());
-        check("grouped_rms", &y, || super::grouped_rms_ops(&x, &w, hc, eps))?;
         Ok(y)
     }
 
@@ -296,10 +245,6 @@ mod fused {
         let shape = |n: usize| [lead.as_slice(), &[n]].concat();
         let lo = wrap(lo, &d, &shape(rank));
         let inj = inj.map(|s| wrap(s, &d, &shape(hc)));
-        check("hc gates lo", &lo, || candle_nn::ops::silu(&(&li / hc as f64)?.narrow(D::Minus1, 0, rank)?.contiguous()?))?;
-        if let Some(i) = &inj {
-            check("hc gates inject", i, || candle_nn::ops::sigmoid(&(&li / hc as f64)?.narrow(D::Minus1, rank, hc)?.contiguous()?)? * 2.0)?;
-        }
         Ok((lo, inj))
     }
 
@@ -322,11 +267,6 @@ mod fused {
         unsafe { b.launch(grid(rows * e)) }.map_err(candle_core::Error::wrap)?;
         dims.push(e);
         let y = wrap(out, &d, &dims);
-        check("hc mix", &y, || {
-            let mut g = dims[..dims.len() - 1].to_vec();
-            g.extend([hc, e]);
-            pow2_sum(&(&xn * candle_nn::ops::sigmoid(&gl)?)?.reshape(g)?, dims.len() - 1)? / hc as f64
-        })?;
         Ok(Some(y))
     }
 
@@ -347,7 +287,6 @@ mod fused {
         b.arg(&px).arg(&pof).arg(&pob).arg(&pw).arg(&py).arg(&r32).arg(&e32).arg(&h32);
         unsafe { b.launch(grid(x.elem_count())) }.map_err(candle_core::Error::wrap)?;
         let y = wrap(y, &d, x.dims());
-        check("hc combine", &y, || super::hc_combine_ops(&x, &o, &w))?;
         Ok(y)
     }
 }
@@ -814,6 +753,8 @@ pub(crate) struct Qsa {
     inv_freq: Vec<f32>,
     eps: f64,
     keys: Mutex<HashMap<usize, QsaKeys>>,
+    /// Positions the running prompt will reach: the key buffers grow to it at once, not per chunk.
+    planned: std::sync::atomic::AtomicUsize,
     /// `1 << b` for b < 32, (1, 1, 32) u32: packs a row's block flags into bitmap words
     pow2: Tensor,
 }
@@ -856,6 +797,7 @@ impl Qsa {
             inv_freq,
             eps,
             keys: Mutex::new(HashMap::new()),
+            planned: std::sync::atomic::AtomicUsize::new(0),
             pow2: Tensor::from_vec((0..SEL_BITS as u32).map(|b| 1u32 << b).collect::<Vec<_>>(), (1, 1, SEL_BITS), device)?,
         })
     }
@@ -899,26 +841,38 @@ impl Qsa {
         self.rotate(x, &cos, &sin)
     }
 
-    /// Rotate-half RoPE on the first dims of `x` `(rows, .., head_dim)` at `positions` (one per row).
-    fn rope(&self, x: &Tensor, positions: &[usize]) -> Result<Tensor> {
+    /// Rotate-half RoPE on the first dims of `x` `(rows, .., head_dim)` at positions `p0..p0 + rows`. The host-built
+    /// tables are kept for the next layer at the same positions: a pageable upload waits for the stream to drain.
+    fn rope(&self, x: &Tensor, p0: usize) -> Result<Tensor> {
         let half = self.inv_freq.len();
-        let rows = positions.len();
-        let (mut cos, mut sin) = (Vec::with_capacity(rows * 2 * half), Vec::with_capacity(rows * 2 * half));
-        for &p in positions {
-            for _ in 0..2 {
-                for f in &self.inv_freq {
-                    let a = p as f32 * f;
-                    cos.push(a.cos());
-                    sin.push(a.sin());
-                }
-            }
-        }
+        let rows = x.dim(0)?;
         let mut shape = vec![rows];
         shape.extend(std::iter::repeat_n(1, x.rank() - 2));
         shape.push(2 * half);
-        let cos = Tensor::from_vec(cos, shape.clone(), x.device())?;
-        let sin = Tensor::from_vec(sin, shape, x.device())?;
-        self.rotate(x, &cos, &sin)
+        let key = RowRopeKey {
+            device: format!("{:?}", x.device().location()),
+            inv_freq: self.inv_freq.iter().map(|f| f.to_bits()).collect(),
+            p0,
+            shape: shape.clone(),
+        };
+        let mut last = ROW_ROPE.lock().expect("qsa row rope poisoned");
+        if last.as_ref().is_none_or(|(k, _, _)| *k != key) {
+            let (mut cos, mut sin) = (Vec::with_capacity(rows * 2 * half), Vec::with_capacity(rows * 2 * half));
+            for p in p0..p0 + rows {
+                for _ in 0..2 {
+                    for f in &self.inv_freq {
+                        let a = p as f32 * f;
+                        cos.push(a.cos());
+                        sin.push(a.sin());
+                    }
+                }
+            }
+            let cos = Tensor::from_vec(cos, shape.clone(), x.device())?;
+            let sin = Tensor::from_vec(sin, shape, x.device())?;
+            *last = Some((key, cos, sin));
+        }
+        let (_, cos, sin) = last.as_ref().expect("filled above");
+        self.rotate(x, cos, sin)
     }
 
     /// Rotate-half on the first `cos.dim(-1)` dims of `x`, `cos` / `sin` broadcasting over its rows.
@@ -930,6 +884,18 @@ impl Qsa {
         let rot = Tensor::cat(&[&r2.neg()?, &r1], D::Minus1)?;
         let r = (r.broadcast_mul(cos)? + rot.broadcast_mul(sin)?)?;
         Tensor::cat(&[&r, &rest], D::Minus1)
+    }
+
+    /// Size the key buffers for a prompt reaching `rows` positions when they next grow.
+    pub(crate) fn plan_rows(&self, rows: usize) {
+        self.planned.store(rows, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Device bytes the key buffers still have to grow by to hold `rows` positions.
+    pub(crate) fn growth_bytes(&self, rows: usize) -> usize {
+        let held = self.keys.lock().expect("qsa keys poisoned").values().map(|c| c.buf.dim(0).unwrap_or(0)).max().unwrap_or(0);
+        let extra = key_rows(rows).saturating_sub(held);
+        (extra + extra / self.ratio) * self.head_dim * DType::F32.size_in_bytes()
     }
 
     /// Append the indexer keys of `h` `(1, t, e)` at positions `pos..` to `slot`'s (a longer state, rows of rejected
@@ -948,15 +914,16 @@ impl Qsa {
             }
             Ok(b)
         };
+        let rows = key_rows(need.max(self.planned.load(std::sync::atomic::Ordering::Relaxed)));
         let mut cache = self.keys.lock().expect("qsa keys poisoned");
         let (buf, pooled, done) = match cache.remove(&slot).filter(|c| c.len >= pos) {
             Some(c) => {
                 let done = c.nb.min(pos / self.ratio);
-                let buf = if c.buf.dim(0)? >= need { c.buf } else { grow(&c.buf, key_rows(need), pos)? };
-                let pooled = if c.pooled.dim(0)? >= nb { c.pooled } else { grow(&c.pooled, key_rows(need) / self.ratio, done)? };
+                let buf = if c.buf.dim(0)? >= need { c.buf } else { grow(&c.buf, rows, pos)? };
+                let pooled = if c.pooled.dim(0)? >= nb { c.pooled } else { grow(&c.pooled, rows / self.ratio, done)? };
                 (buf, pooled, done)
             }
-            None if pos == 0 => (grow(&raw, key_rows(need), 0)?, grow(&raw, key_rows(need) / self.ratio, 0)?, 0),
+            None if pos == 0 => (grow(&raw, rows, 0)?, grow(&raw, rows / self.ratio, 0)?, 0),
             None => return Ok(None),
         };
         // in place: views handed out earlier are only read within their own pass
@@ -1012,7 +979,7 @@ impl Qsa {
         }
         let dev = h.device();
         let q = self.q_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.n_heads, self.head_dim))?;
-        let q = self.rope(&self.rms(&q, &self.q_norm)?, &(pos..l).collect::<Vec<_>>())?;
+        let q = self.rope(&self.rms(&q, &self.q_norm)?, pos)?;
         let nb = pooled.dim(0)?;
         let words = l.div_ceil(SEL_KEYS_PER_WORD);
         let nbp = words * SEL_BITS;
@@ -1039,7 +1006,7 @@ impl Qsa {
                 sorted.gather(&Tensor::from_vec(k_row, (r, 1), dev)?, 1)
             };
             #[cfg(feature = "cuda")]
-            let thr = match fused::kth_desc(&scores, pos + r0, self.ratio, top, sorted_thr)? {
+            let thr = match fused::kth_desc(&scores, pos + r0, self.ratio, top)? {
                 Some(t) => t,
                 None => sorted_thr()?,
             };
@@ -1059,6 +1026,17 @@ impl Qsa {
 /// Block RoPE angle tables (cos, sin) `(blocks, rope dims)` by device, block size and frequencies, shared by the layers.
 type RopeTables = HashMap<(String, usize, Vec<u32>), (Tensor, Tensor)>;
 static BLOCK_ROPE: std::sync::LazyLock<Mutex<RopeTables>> = std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[derive(PartialEq)]
+struct RowRopeKey {
+    device: String,
+    inv_freq: Vec<u32>,
+    p0: usize,
+    shape: Vec<usize>,
+}
+
+/// The last row RoPE tables (cos, sin) built, shared by the layers of a pass.
+static ROW_ROPE: Mutex<Option<(RowRopeKey, Tensor, Tensor)>> = Mutex::new(None);
 
 /// Block RoPE tables grow in steps of this many blocks (16k positions at 4 per block).
 const ROPE_BLOCKS_STEP: usize = 4096;

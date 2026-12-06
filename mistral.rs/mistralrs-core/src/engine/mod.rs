@@ -1742,7 +1742,8 @@ impl Engine {
                                                     Err(e)
                                                 }
                                                 Ok(()) => {
-                                                    pipeline
+                                                    crate::titan_swap::set_small_chunks(true);
+                                                    let r = pipeline
                                                     .step(
                                                         &mut scheduled.prompt,
                                                         true,
@@ -1756,7 +1757,9 @@ impl Engine {
                                                         },
                                                         self.logger.as_ref(),
                                                     )
-                                                    .await
+                                                    .await;
+                                                    crate::titan_swap::set_small_chunks(false);
+                                                    r
                                                 }
                                             };
                                             if retried.is_ok() {

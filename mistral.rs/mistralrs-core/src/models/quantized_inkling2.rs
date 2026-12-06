@@ -1311,8 +1311,7 @@ impl ModelWeights {
         self.cache.hybrid().reserve_attention(end)?;
 
         let mut out = None;
-        for (i, start) in (0..total).step_by(chunk).enumerate() {
-            super::quantized_qwen35_moe::cuda_pool::between_chunks(&self.device, i, base0 + start)?;
+        for start in (0..total).step_by(chunk) {
             let len = chunk.min(total - start);
             let is_last = start + len == total;
             if is_last && start > 0 && b == 1 {

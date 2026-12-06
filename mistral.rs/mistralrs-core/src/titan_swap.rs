@@ -216,6 +216,24 @@ pub(crate) fn recover_from_oom(p: &dyn crate::pipeline::Pipeline) {
     );
 }
 
+/// Set while a prompt step that ran out of memory is retried: the model runs it in its small prompt chunks, whose
+/// temporaries and staging-ring headroom are a quarter of the big chunks', instead of falling back to the CPU twin.
+static SMALL_CHUNKS: AtomicBool = AtomicBool::new(false);
+/// Set by the model's memory plan for a step that left no expert on the device: small prompt chunks from the start.
+static TIGHT: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn set_small_chunks(on: bool) {
+    SMALL_CHUNKS.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn set_tight(on: bool) {
+    TIGHT.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn small_chunks() -> bool {
+    SMALL_CHUNKS.load(Ordering::Relaxed) || TIGHT.load(Ordering::Relaxed)
+}
+
 /// The release half of `recover_from_oom`, for a caller that will try again: destroy the captured graphs, the pfs
 /// staging ring and the doorbell, release the kernels' cached workspaces, sync, and trim the pools. Returns VRAM
 /// free (bytes) before and after.
