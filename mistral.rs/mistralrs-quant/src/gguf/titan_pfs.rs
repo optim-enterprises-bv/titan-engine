@@ -116,9 +116,6 @@ pub struct Source {
     pinned: bool,
     /// The mapped file behind the ranges and its map base: bounce copies read it directly.
     file: Option<(Arc<std::fs::File>, usize)>,
-    /// Registered host range to unregister on drop, and the context it was registered in.
-    registered: Option<usize>,
-    ctx: Arc<CudaContext>,
     /// expert -> staging index, NOT_RESIDENT for residents and for experts left to the CPU twin.
     pub(crate) stage_map: CudaSlice<u32>,
     /// Host mirror of `stage_map`.
@@ -131,31 +128,86 @@ pub struct Source {
 unsafe impl Send for Source {}
 unsafe impl Sync for Source {}
 
-impl Drop for Source {
+/// A host range page-locked in place for the life of its owner (a tiered tensor's owned store).
+pub(crate) struct HostPin {
+    addr: usize,
+    ctx: Arc<CudaContext>,
+}
+
+impl Drop for HostPin {
     fn drop(&mut self) {
-        if let Some(addr) = self.registered {
-            // the dropping thread (a model unload) may have no current context
-            let _ = self.ctx.bind_to_thread();
-            let r = unsafe { sys::cuMemHostUnregister(addr as *mut std::ffi::c_void) };
-            if r != sys::CUresult::CUDA_SUCCESS {
-                tracing::warn!("titan pfs: cuMemHostUnregister failed ({r:?})");
-            }
+        // the dropping thread (a model unload) may have no current context
+        let _ = self.ctx.bind_to_thread();
+        let r = unsafe { sys::cuMemHostUnregister(self.addr as *mut std::ffi::c_void) };
+        if r != sys::CUresult::CUDA_SUCCESS {
+            tracing::warn!("titan pfs: cuMemHostUnregister failed ({r:?})");
         }
+    }
+}
+
+/// Page-lock `buf` in place once, so staging and promotion copies DMA straight from it.
+pub(crate) fn pin_host(dev: &CudaDevice, buf: &[u8]) -> Result<Option<HostPin>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    // the enclosing pages: a large Vec is its own mapping, so they belong to it
+    let a0 = buf.as_ptr() as usize & !(PAGE - 1);
+    let a1 = (buf.as_ptr() as usize + buf.len()).next_multiple_of(PAGE);
+    let ctx = dev.cuda_stream().context().clone();
+    ctx.bind_to_thread().w()?;
+    let r = unsafe { sys::cuMemHostRegister_v2(a0 as *mut std::ffi::c_void, a1 - a0, 0) };
+    if r != sys::CUresult::CUDA_SUCCESS {
+        static WARNED: OnceLock<()> = OnceLock::new();
+        WARNED.get_or_init(|| tracing::warn!("titan pfs: cuMemHostRegister failed ({r:?}); host experts go through bounce buffers"));
+        return Ok(None);
+    }
+    Ok(Some(HostPin { addr: a0, ctx }))
+}
+
+/// Page-locked host bytes freed on drop (a demoted expert's copy).
+pub(crate) struct PinnedBox {
+    ptr: *mut u8,
+    len: usize,
+}
+
+unsafe impl Send for PinnedBox {}
+
+impl PinnedBox {
+    pub(crate) fn new(dev: &CudaDevice, len: usize) -> Result<Self> {
+        dev.cuda_stream().context().bind_to_thread().w()?;
+        let ptr = unsafe { result::malloc_host(len.max(1), 0) }.w()? as *mut u8;
+        Ok(Self { ptr, len })
+    }
+
+    pub(crate) fn as_mut_ptr(&mut self) -> *mut u8 {
+        self.ptr
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+impl Drop for PinnedBox {
+    fn drop(&mut self) {
+        let _ = unsafe { result::free_host(self.ptr.cast()) };
     }
 }
 
 static REGISTRY: Mutex<Vec<Weak<Source>>> = Mutex::new(Vec::new());
 
 /// Register a tensor for streaming. `staged` lists the experts to stream (non-resident, hottest first),
-/// `expert` their host bytes; `owned` is the whole owned host store to page-lock in place, if any.
+/// `expert` their host bytes and whether they lie in the store (separate allocations never merge into one copy);
+/// `pinned`: they all lie in page-locked memory; `owned`: in an owned store (not the mmap).
 pub(crate) fn register<'a>(
     dev: &CudaDevice,
     layer: usize,
     proj: &str,
     num_experts: usize,
     staged: &[usize],
-    expert: impl Fn(usize) -> &'a [u8],
-    owned: Option<&'a [u8]>,
+    expert: impl Fn(usize) -> (&'a [u8], bool),
+    pinned: bool,
+    owned: bool,
 ) -> Result<Option<Arc<Source>>> {
     let Some(proj) = PROJS.iter().position(|p| *p == proj) else {
         return Ok(None);
@@ -168,33 +220,20 @@ pub(crate) fn register<'a>(
     order.sort_unstable();
     let mut stage_index = vec![NOT_RESIDENT; num_experts];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut prev_in_store = false;
     for (i, &e) in order.iter().enumerate() {
         stage_index[e] = i as u32;
-        let b = expert(e);
+        let (b, in_store) = expert(e);
         let a = b.as_ptr() as usize;
         match ranges.last_mut() {
-            Some(r) if r.0 + r.1 == a => r.1 += b.len(),
+            Some(r) if in_store && prev_in_store && r.0 + r.1 == a => r.1 += b.len(),
             _ => ranges.push((a, b.len())),
         }
+        prev_in_store = in_store;
     }
     let bytes = ranges.iter().map(|r| r.1).sum();
-    let mut registered = None;
-    // `TITAN_PFS_PIN=0`: leave the owned host store pageable (bounce copies).
-    let pin = crate::titan_cfg::flag("TITAN_PFS_PIN", true);
-    if let Some(buf) = owned.filter(|_| pin && !staged.is_empty()) {
-        // The enclosing pages: a large Vec is its own mapping, so they belong to it.
-        let a0 = buf.as_ptr() as usize & !(PAGE - 1);
-        let a1 = (buf.as_ptr() as usize + buf.len()).next_multiple_of(PAGE);
-        dev.cuda_stream().context().bind_to_thread().w()?;
-        let r = unsafe { sys::cuMemHostRegister_v2(a0 as *mut std::ffi::c_void, a1 - a0, 0) };
-        if r == sys::CUresult::CUDA_SUCCESS {
-            registered = Some(a0);
-        } else {
-            static WARNED: OnceLock<()> = OnceLock::new();
-            WARNED.get_or_init(|| tracing::warn!("titan pfs: cuMemHostRegister failed ({r:?}); host experts go through bounce buffers"));
-        }
-    }
-    let file = if registered.is_none() && owned.is_none() {
+    let pinned = pinned && !staged.is_empty();
+    let file = if !pinned && !owned {
         let lo = ranges.iter().map(|r| r.0).min().unwrap_or(0);
         let hi = ranges.iter().map(|r| r.0 + r.1).max().unwrap_or(0);
         FILES.lock().unwrap().iter().find(|f| f.0 <= lo && hi <= f.0 + f.1).map(|f| (f.2.clone(), f.0))
@@ -208,9 +247,7 @@ pub(crate) fn register<'a>(
         proj,
         ranges,
         bytes,
-        pinned: registered.is_some(),
-        registered,
-        ctx: dev.cuda_stream().context().clone(),
+        pinned,
         stage_map,
         stage_index,
         staged: order.len(),

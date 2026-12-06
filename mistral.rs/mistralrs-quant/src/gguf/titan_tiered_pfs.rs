@@ -68,7 +68,7 @@ impl TieredExperts {
         {
             let (ids_ptr, g1) = slice_ptr(ids_slice, ids_layout.start_offset());
             let (xq_ptr, g2) = slice_ptr(&q.xq, 0);
-            let (w_ptr, g3) = slice_ptr(&cache.slots, 0);
+            let (w_ptr, g3) = slice_ptr(&*cache.slots, 0);
             let (map_ptr, g4) = slice_ptr(&cache.slot_map, 0);
             let (stage_ptr, g5) = slice_ptr(&src.stage_map, 0);
             let (out_ptr, g6) = slice_ptr(&out, 0);

@@ -133,7 +133,7 @@ fn async_uploads() -> bool {
 
 /// GPU residency: which expert sits in which slot, and when each slot was last used.
 struct Cache {
-    slots: CudaSlice<u8>,
+    slots: super::titan_static_pool::FixedSlots,
     slot_map: CudaSlice<u32>,
     /// expert -> slot or NOT_RESIDENT (host mirror of `slot_map`)
     map: Vec<u32>,
@@ -402,7 +402,9 @@ pub struct TieredExperts {
     /// Host copies of experts demoted from the GPU after load (`demote_to`), for those `host` has no copy of:
     /// expert -> its bytes (null when none). The boxes live in `demoted_store` until the model drops.
     demoted: Vec<std::sync::atomic::AtomicPtr<u8>>,
-    demoted_store: std::sync::Mutex<Vec<Box<[u8]>>>,
+    demoted_store: std::sync::Mutex<Vec<titan_pfs::PinnedBox>>,
+    /// The owned host store page-locked for the model's life (staging and promotion DMA from it); after `pfs`.
+    pin: Option<titan_pfs::HostPin>,
     /// Residents of the load-time placement: `promote_to` never goes past it.
     planned: usize,
 }
@@ -667,8 +669,8 @@ impl TieredExperts {
             slotted[slot * expert_bytes..(slot + 1) * expert_bytes]
                 .copy_from_slice(&data[e * expert_bytes..(e + 1) * expert_bytes]);
         }
-        let mut slots = super::titan_static_pool::alloc_zeros::<u8>(dev, slotted.len())?;
-        dev.cuda_stream().memcpy_htod(&slotted, &mut slots).w()?;
+        let mut slots = super::titan_static_pool::FixedSlots::new(dev, slotted.len())?;
+        dev.cuda_stream().memcpy_htod(&slotted, &mut *slots).w()?;
         let gpu_mib = slotted.len() >> 20;
         drop(slotted);
         let slot_map = dev.clone_htod(&map)?;
@@ -755,7 +757,7 @@ impl TieredExperts {
             HostStore::Mapped { .. } => (num_experts - num_resident) * expert_bytes,
         };
         crate::titan_monitor::tiered_placement(proj == "gate", num_experts, num_resident, num_resident * expert_bytes, host_bytes);
-        let slots_ptr = slice_ptr(&slots, 0).0;
+        let slots_ptr = slice_ptr(&*slots, 0).0;
         let cache = Cache {
             slots,
             slot_map,
@@ -788,16 +790,19 @@ impl TieredExperts {
             fast_ok: std::sync::OnceLock::new(),
             demoted: (0..num_experts).map(|_| std::sync::atomic::AtomicPtr::new(std::ptr::null_mut())).collect(),
             demoted_store: std::sync::Mutex::new(Vec::new()),
+            pin: None,
             planned: num_resident,
         };
         if titan_pfs::enabled() && policy == Policy::Static && me.flex == 0 {
+            if let HostStore::Owned(v) = &me.host {
+                me.pin = titan_pfs::pin_host(dev, v)?;
+            }
+        }
+        if titan_pfs::enabled() && policy == Policy::Static && me.flex == 0 {
             let cold = &me.order[num_resident..];
             let staged = &cold[..(cold.len() as f64 * titan_pfs::share()).ceil() as usize];
-            let owned = match &me.host {
-                HostStore::Owned(v) => Some(&v[..]),
-                HostStore::Mapped { .. } => None,
-            };
-            let src = titan_pfs::register(dev, layer, proj, num_experts, staged, |e| me.host_expert(e), owned)?;
+            let owned = matches!(me.host, HostStore::Owned(_));
+            let src = titan_pfs::register(dev, layer, proj, num_experts, staged, |e| (me.host_expert(e), me.host_index[e] != NOT_RESIDENT), me.pin.is_some(), owned)?;
             *me.pfs.get_mut().unwrap() = src;
         }
         Ok(me)
@@ -1178,11 +1183,8 @@ impl TieredExperts {
             self.order.iter().copied().filter(|&e| cache.map[e] == NOT_RESIDENT).collect()
         };
         let staged = &cold[..(cold.len() as f64 * titan_pfs::share()).ceil() as usize];
-        let owned = match &self.host {
-            HostStore::Owned(v) => Some(&v[..]),
-            HostStore::Mapped { .. } => None,
-        };
-        let src = titan_pfs::register(&self.dev, self.layer, self.proj, self.num_experts, staged, |e| self.host_expert(e), owned)?;
+        let owned = matches!(self.host, HostStore::Owned(_));
+        let src = titan_pfs::register(&self.dev, self.layer, self.proj, self.num_experts, staged, |e| (self.host_expert(e), self.host_index[e] != NOT_RESIDENT), self.pin.is_some(), owned)?;
         *self.pfs.write().unwrap() = src;
         Ok(())
     }
@@ -1194,7 +1196,7 @@ impl TieredExperts {
 
     /// The reverse of `demote_to`: make the hottest `n` experts (placement order, at most the load-time count)
     /// resident again, uploading the ones that came back from their host copies. Same contract as `demote_to`
-    /// (no work in flight, captures invalidated by the caller). Returns the device bytes added.
+    /// (no work in flight; the slots keep their address). Returns the device bytes added.
     pub fn promote_to(&self, n: usize) -> Result<usize> {
         let n = n.min(self.planned);
         if !self.can_demote() {
@@ -1207,32 +1209,29 @@ impl TieredExperts {
             return Ok(0);
         }
         let eb = self.expert_bytes;
-        let mut slots = super::titan_static_pool::alloc_zeros::<u8>(&self.dev, n * eb + crate::gguf::fast_mmq::GROUPED_TAIL_BYTES)?;
-        let mut map = vec![NOT_RESIDENT; self.num_experts];
-        let mut owner = vec![NOT_RESIDENT; n];
-        // the residents are the placement order's first old_n; the next ones come back from the host
-        for (slot, &e) in self.order.iter().take(n).enumerate() {
-            let dst = &mut slots.slice_mut(slot * eb..(slot + 1) * eb);
-            match cache.map[e] {
-                NOT_RESIDENT => stream.memcpy_htod(self.host_expert(e), dst).w()?,
-                s0 => {
-                    let off = s0 as usize * eb;
-                    stream.memcpy_dtod(&cache.slots.slice(off..off + eb), dst).w()?
-                }
+        let tail = crate::gguf::fast_mmq::GROUPED_TAIL_BYTES;
+        // in place: the residents are the placement order's first old_n in slots 0..old_n (demote_to compacts)
+        cache.slots.resize(n * eb + tail)?;
+        let mut map = cache.map.clone();
+        let mut owner = cache.owner.clone();
+        for (slot, &e) in self.order.iter().enumerate().take(n).skip(old_n) {
+            if cache.map[e] != NOT_RESIDENT {
+                candle_core::bail!("titan tiered: expert {e} of layer {} {} resident past the placement prefix", self.layer, self.proj);
             }
+            stream.memcpy_htod(self.host_expert(e), &mut cache.slots.slice_mut(slot * eb..(slot + 1) * eb)).w()?;
             map[e] = slot as u32;
-            owner[slot] = e as u32;
+            owner.push(e as u32);
         }
-        let slot_map = stream.clone_htod(&map).w()?;
+        let zero = (n * eb, cache.slots.mapped().min(cache.slots.len()) - n * eb);
+        unsafe { candle_core::cuda::cudarc::driver::sys::cuMemsetD8Async(cache.slots_ptr + zero.0 as u64, 0, zero.1, stream.cu_stream()) }
+            .result()
+            .w()?;
+        stream.memcpy_htod(&map, &mut cache.slot_map).w()?;
         stream.synchronize().w()?;
-        cache.slots_ptr = slice_ptr(&slots, 0).0;
-        cache.slots = slots;
-        cache.slot_map = slot_map;
         cache.map = map;
         cache.owner = owner;
         cache.last_use = vec![0; n];
         drop(cache);
-        super::titan_static_pool::trim(&self.dev);
         self.restage()?;
         Ok((n - old_n) * eb)
     }
@@ -1254,8 +1253,8 @@ impl TieredExperts {
 
     /// Keep only the hottest `n` resident experts (placement order) and free the rest of the slot buffer: the demoted
     /// experts' bytes go to the host first (a mapped store already has them), so the CPU computes them from then on.
-    /// The slots move to a new, smaller buffer; captured graphs hold the old address, so the caller must invalidate
-    /// them (`invalidate_captures`) and must not have work in flight on these experts. Returns the device bytes freed.
+    /// The slots keep their address (the tail chunks are unmapped), so captured graphs stay valid; the caller must not
+    /// have work in flight on these experts. Returns the device bytes freed.
     /// All three projections of a layer must keep the same `n` (the one-pass paths need equal maps).
     pub fn demote_to(&self, n: usize) -> Result<usize> {
         if !self.can_demote() {
@@ -1278,32 +1277,44 @@ impl TieredExperts {
                     continue;
                 }
                 let off = cache.map[e] as usize * eb;
-                let bytes = stream.clone_dtoh(&cache.slots.slice(off..off + eb)).w()?;
-                let mut b = bytes.into_boxed_slice();
+                // page-locked: promotion and prompt staging DMA straight from it
+                let mut b = titan_pfs::PinnedBox::new(&self.dev, eb)?;
+                stream.memcpy_dtoh(&cache.slots.slice(off..off + eb), b.as_mut_slice()).w()?;
                 self.demoted[e].store(b.as_mut_ptr(), std::sync::atomic::Ordering::Release);
                 store.push(b);
             }
         }
-        let mut slots = super::titan_static_pool::alloc_zeros::<u8>(&self.dev, n.max(1) * eb + crate::gguf::fast_mmq::GROUPED_TAIL_BYTES)?;
+        // in place: the kept experts move down to slots 0..n (placement order), the tail chunks go back
+        let in_place = keep.iter().enumerate().all(|(slot, &e)| cache.map[e] as usize == slot);
+        if !in_place {
+            // permuted slots (TITAN_TIERED_PROBE): through a scratch copy
+            let mut tmp = unsafe { self.dev.alloc::<u8>(n.max(1) * eb)? };
+            for (slot, &e) in keep.iter().enumerate() {
+                let off = cache.map[e] as usize * eb;
+                stream.memcpy_dtod(&cache.slots.slice(off..off + eb), &mut tmp.slice_mut(slot * eb..(slot + 1) * eb)).w()?;
+            }
+            stream.memcpy_dtod(&tmp, &mut cache.slots.slice_mut(0..n * eb)).w()?;
+        }
         let mut map = vec![NOT_RESIDENT; self.num_experts];
         let mut owner = vec![NOT_RESIDENT; n];
         for (slot, &e) in keep.iter().enumerate() {
-            let off = cache.map[e] as usize * eb;
-            stream.memcpy_dtod(&cache.slots.slice(off..off + eb), &mut slots.slice_mut(slot * eb..(slot + 1) * eb)).w()?;
             map[e] = slot as u32;
             owner[slot] = e as u32;
         }
-        let slot_map = stream.clone_htod(&map).w()?;
+        stream.memcpy_htod(&map, &mut cache.slot_map).w()?;
+        let tail = crate::gguf::fast_mmq::GROUPED_TAIL_BYTES;
+        let before = cache.slots.mapped();
+        cache.slots.resize(n.max(1) * eb + tail)?;
+        let zero = (n * eb, cache.slots.mapped().min(cache.slots.len()) - n * eb);
+        unsafe { candle_core::cuda::cudarc::driver::sys::cuMemsetD8Async(cache.slots_ptr + zero.0 as u64, 0, zero.1, stream.cu_stream()) }
+            .result()
+            .w()?;
         stream.synchronize().w()?;
-        let freed = (old_n - n) * eb;
-        cache.slots_ptr = slice_ptr(&slots, 0).0;
-        cache.slots = slots;
-        cache.slot_map = slot_map;
+        let freed = before - cache.slots.mapped();
         cache.map = map;
         cache.owner = owner;
         cache.last_use = vec![0; n];
         drop(cache);
-        super::titan_static_pool::trim(&self.dev);
         self.restage()?;
         Ok(freed)
     }
@@ -1445,7 +1456,7 @@ impl TieredExperts {
         // and cpu_misses); gate/up rows of a CPU task are never read by the GPU's down launch, which skips it
         let out = unsafe { self.dev.alloc::<f32>(tasks * self.n)? };
         let (xq_ptr, g2) = slice_ptr(xq, 0);
-        let (w_ptr, g3) = slice_ptr(&cache.slots, 0);
+        let (w_ptr, g3) = slice_ptr(&*cache.slots, 0);
         let (map_ptr, g4) = slice_ptr(&cache.slot_map, 0);
         let (out_ptr, g5) = slice_ptr(&out, 0);
         let (kx, kp) = (k as u32, k_padded as u32);
@@ -1848,3 +1859,4 @@ impl TieredExperts {
         Ok(())
     }
 }
+

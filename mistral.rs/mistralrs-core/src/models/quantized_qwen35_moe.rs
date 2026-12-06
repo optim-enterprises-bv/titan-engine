@@ -1549,9 +1549,9 @@ const KV_BUCKET_MARGIN: usize = 512 << 20;
 /// Activations a prompt forward allocates per row before its first streamed expert needs the staging ring (qwen4exp's
 /// hyper-connection streams, PLE and GDN workspace took ~280 MiB of a 2048-row chunk).
 const PREFILL_ROW_BYTES: usize = 192 << 10;
-/// Default `TITAN_DECODE_RESERVE_MIB`: VRAM decode-shaped steps keep free next to the experts brought back after a
-/// prompt (verify rows, logits, a KV bucket's per-layer copy).
-const DEFAULT_DECODE_RESERVE_MIB: usize = 1024;
+/// VRAM decode-shaped steps keep free next to the experts brought back after a prompt (verify rows, logits, a KV
+/// bucket's per-layer copy); decode ran with 500 MiB free after load
+const DECODE_RESERVE: usize = 512 << 20;
 /// Fewest experts per layer worth bringing back to the GPU at once (each promotion syncs and uploads).
 const PROMOTE_MIN_PER_LAYER: usize = 4;
 
@@ -1900,10 +1900,6 @@ fn lookahead_depth() -> usize {
     })
 }
 
-/// `TITAN_DECODE_RESERVE_MIB` in bytes (see `DEFAULT_DECODE_RESERVE_MIB`).
-fn decode_reserve() -> usize {
-    mistralrs_quant::titan_cfg::var("TITAN_DECODE_RESERVE_MIB").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(DEFAULT_DECODE_RESERVE_MIB) << 20
-}
 
 
 /// Rows the PTQ1_0 mat-vec runs in one launch with each row bit-identical to its single-row result.
@@ -5314,7 +5310,6 @@ impl ModelWeights {
                 freed += p.demote_to(n)?;
             }
         }
-        mistralrs_quant::invalidate_captures();
         crate::titan_swap::trim_pool(&self.device);
         Ok(Some((per_layer, freed, kept)))
     }
@@ -5348,7 +5343,14 @@ impl ModelWeights {
         if layers.is_empty() || layers.iter().all(|l| l[0].resident_count() >= l[0].planned_count()) {
             return Ok(());
         }
-        let reserve = decode_reserve();
+        let t0 = std::time::Instant::now();
+        let reserve = DECODE_RESERVE;
+        // the staging ring and the prompt's pool blocks go back first so one promotion takes all the room
+        if let Device::Cuda(d) = &self.device {
+            mistralrs_quant::titan_before_capture(d)?;
+            mistralrs_quant::titan_static_pool::trim(d);
+        }
+        crate::titan_swap::trim_pool(&self.device);
         let free = device_free_bytes(&self.device).unwrap_or(0);
         let per_layer = free.saturating_sub(reserve) / (Self::slot_bytes(&layers) * layers.len()).max(1);
         if per_layer < PROMOTE_MIN_PER_LAYER {
@@ -5364,11 +5366,11 @@ impl ModelWeights {
             }
             kept = kept.min(l[0].resident_count());
         }
-        mistralrs_quant::invalidate_captures();
         tracing::info!(
-            "titan vram: decode: up to {per_layer} experts per layer back on the GPU ({} MiB, {} MiB were free), {kept} resident",
+            "titan vram: decode: up to {per_layer} experts per layer back on the GPU ({} MiB, {} MiB were free), {kept} resident, {:.1} ms",
             added >> 20,
-            free >> 20
+            free >> 20,
+            t0.elapsed().as_secs_f64() * 1e3
         );
         Ok(())
     }
@@ -5428,7 +5430,7 @@ impl ModelWeights {
         // TITAN_KV_MARGIN_MIB (dense spill models) or the expert reserve
         // decode-shaped steps only keep the decode reserve: the prompt's room would push out experts decode wants
         let reserve = if rows <= MTP_CATCHUP_MAX_ROWS {
-            decode_reserve()
+            DECODE_RESERVE
         } else {
             ["TITAN_KV_MARGIN_MIB", "TITAN_TIERED_RESERVE_MIB"]
                 .iter()
