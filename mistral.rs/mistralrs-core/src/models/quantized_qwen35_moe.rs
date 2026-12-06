@@ -3722,7 +3722,7 @@ impl ModelWeights {
                     let input = to_dtype_narrowed(&h, self.gdn_dtype)?;
                     let out = if replay {
                         let mut rows = Vec::new();
-                        let out = gdn.forward_decode_rows_tail(&input, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
+                        let out = gdn.forward_decode_rows(&input, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
                             keep_row_zero(pool, indices, host, r, n, c, inputs, &mut rows)
                         })?;
                         gdn_replay.push((i, gdn.state_step(self.gdn_dtype), rows));
@@ -3774,9 +3774,10 @@ impl ModelWeights {
             .recurrent_metadata()
             .cloned()
             .ok_or_else(|| candle_core::Error::msg("qwen4exp: hybrid recurrent metadata is required"))?;
-        let host = recurrent_metadata.state_indices_host();
-        let slot = host.and_then(|h| h.first().copied()).ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing recurrent slot"))? as usize;
-        let indices = recurrent_metadata.state_indices().clone();
+        let slot = recurrent_metadata
+            .state_indices_host()
+            .and_then(|h| h.first().copied())
+            .ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing recurrent slot"))? as usize;
         let flash_params = ctx.flash_params();
         let rows_positions = crate::pipeline::text_positions_tensor(&[start], n, &self.device)?;
         let ids_host: Vec<u32> = if self.layers.iter().any(|l| l.ple.is_some()) { input_ids.flatten_all()?.to_vec1()? } else { Vec::new() };
@@ -3803,16 +3804,20 @@ impl ModelWeights {
                         layer: i,
                         extra: vec![n as u64, slot as u64, dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?],
                     };
-                    let outs = g.run(key, &[&x, &indices], |ins| {
+                    let outs = g.run(key, &[&x], |ins| {
                         let (h, inject) = hc_attn.mix(&ins[0])?;
                         let h = h.to_dtype(out_dtype)?;
-                        let mut gdn_cache = GdnLayerCache {
-                            conv_state: pool.gather_conv_state(&ins[1])?,
-                            recurrent_state: pool.gather_recurrent_state(&ins[1])?,
-                        };
+                        // row 0 updates the slot's pool rows in place (it is always kept); the drafts continue on copies
+                        let mut gdn_cache = GdnLayerCache { conv_state: pool.conv_state_row(slot)?, recurrent_state: pool.recurrent_state_row(slot)? };
                         let mut rows = Vec::new();
-                        let out = gdn.forward_decode_rows_tail(&to_dtype_narrowed(&h, self.gdn_dtype)?, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
-                            keep_row_zero(pool, &ins[1], host, r, n, c, inputs, &mut rows)
+                        let out = gdn.forward_decode_rows(&to_dtype_narrowed(&h, self.gdn_dtype)?, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
+                            if r == 0 && n > 1 {
+                                c.conv_state = c.conv_state.copy()?;
+                                c.recurrent_state = c.recurrent_state.copy()?;
+                            } else if r > 0 {
+                                rows.push(inputs);
+                            }
+                            Ok(())
                         })?;
                         let mut o = vec![ffn_tail(&ins[0], &out.to_dtype(DType::F32)?, &inject.expect("layer mixers inject"))?];
                         for r in rows {
@@ -3923,7 +3928,7 @@ impl ModelWeights {
                     let host = recurrent_metadata.state_indices_host();
                     if replay {
                         let mut rows = Vec::new();
-                        let out = gdn.forward_decode_rows_tail(
+                        let out = gdn.forward_decode_rows(
                             &to_dtype_narrowed(&h, self.gdn_dtype)?,
                             &mut gdn_cache,
                             &VERIFY_MATMULS,
@@ -4037,7 +4042,7 @@ impl ModelWeights {
                     };
                     let host = recurrent_metadata.state_indices_host();
                     let mut rows = Vec::with_capacity(n - 1);
-                    let out = gdn.forward_decode_rows_tail(
+                    let out = gdn.forward_decode_rows(
                         &to_dtype_narrowed(&h, self.gdn_dtype)?,
                         &mut gdn_cache,
                         mm,

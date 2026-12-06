@@ -214,7 +214,6 @@ pub fn supported(q: &Tensor, v: &Tensor) -> bool {
         && q.dims().len() == 3
         && q.dim(2).is_ok_and(|d| d == 128)
         && v.dim(2).is_ok_and(|d| d % 32 == 0)
-        && mistralrs_quant::titan_cfg::flag("TITAN_GDN_TC", true)
 }
 
 /// q, k [BH, S, 128], v [BH, S, V], g, beta [BH, S], state [BH, 128, V] (all f32, state updated); returns [BH, S, V].
@@ -254,9 +253,6 @@ fn launch(q: &Tensor, k: &Tensor, v: &Tensor, g: &Tensor, beta: &Tensor, state: 
         let base = cs.as_cuda_slice::<f32>()?.device_ptr(&stream).0;
         Ok(base + 4 * l.start_offset() as u64)
     };
-    let check = mistralrs_quant::titan_cfg::flag("TITAN_GDN_TC_CHECK", false) && tm.is_none()
-        || mistralrs_quant::titan_cfg::flag("TITAN_GDN_TC_TM_CHECK", false) && tm.is_some();
-    let state_before = if check { Some(state.copy()?) } else { None };
     let out = unsafe { dev.alloc::<f32>(if tm.is_some() { 1 } else { bh * s * vd })? };
     let outb = if tm.is_some() { Some(unsafe { dev.alloc::<half::bf16>(bh * s * vd)? }) } else { None };
     let (pq, pk, pv, pg, pb, ps) = (ptr(&q)?, ptr(&k)?, ptr(&v)?, ptr(&g)?, ptr(&beta)?, ptr(state)?);
@@ -271,33 +267,8 @@ fn launch(q: &Tensor, k: &Tensor, v: &Tensor, g: &Tensor, beta: &Tensor, state: 
     unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
     if let (Some(ob), Some(h)) = (outb, tm) {
         let y = Tensor::from((Storage::Cuda(candle_core::cuda::CudaStorage::wrap_cuda_slice(ob, dev.clone())), candle_core::Shape::from((bh / h, s, h, vd))));
-        if let Some(mut ref_state) = state_before {
-            // the head-major f32 path from the same starting state, transposed and cast: must match bit for bit
-            let want = launch(&q, &k, &v, &g, &beta, &mut ref_state, None)?
-                .reshape((bh / h, h, s, vd))?
-                .transpose(1, 2)?
-                .contiguous()?
-                .to_dtype(DType::BF16)?;
-            let bits = |t: &Tensor| -> Result<Vec<u16>> { Ok(t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?.iter().map(|x| (x.to_bits() >> 16) as u16).collect()) };
-            let d = bits(&y)?.iter().zip(bits(&want)?).filter(|(a, b)| **a != *b).count();
-            if d > 0 {
-                tracing::warn!("titan_gdn_tc tm check: {d} of {} bf16 outputs differ", y.elem_count());
-            }
-        }
         return Ok(y);
     }
     let out = Tensor::from((Storage::Cuda(candle_core::cuda::CudaStorage::wrap_cuda_slice(out, dev.clone())), candle_core::Shape::from((bh, s, vd))));
-    if let Some(mut ref_state) = state_before {
-        let want = super::cuda_gdn::sequential_recurrence(&q, &k, &v, &g, &beta, &mut ref_state)?;
-        let rel = |a: &Tensor, b: &Tensor| -> Result<(f32, f32)> {
-            let d = (a - b)?.abs()?;
-            let scale = b.abs()?.max_all()?.to_scalar::<f32>()?.max(1e-30);
-            let mean_scale = b.abs()?.mean_all()?.to_scalar::<f32>()?.max(1e-30);
-            Ok((d.max_all()?.to_scalar::<f32>()? / scale, d.mean_all()?.to_scalar::<f32>()? / mean_scale))
-        };
-        let (ym, ya) = rel(&out, &want)?;
-        let (sm, sa) = rel(state, &ref_state)?;
-        tracing::info!("titan_gdn_tc check: S {s}: output rel max {ym:.2e} mean {ya:.2e}; state rel max {sm:.2e} mean {sa:.2e}");
-    }
     Ok(out)
 }

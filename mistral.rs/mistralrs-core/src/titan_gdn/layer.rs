@@ -245,22 +245,9 @@ impl GatedDeltaNet {
         x: &Tensor,
         cache: &mut GdnLayerCache,
         mm: &super::projection::DecodeMatmuls,
-        on_row: &mut dyn FnMut(usize, &GdnLayerCache, DecodeRowInputs) -> Result<()>,
+        on_row: &mut dyn FnMut(usize, &mut GdnLayerCache, DecodeRowInputs) -> Result<()>,
     ) -> Result<Tensor> {
-        self.decode_rows(x, cache, mm, on_row, false)
-    }
-
-    /// `forward_decode_rows` for a caller that reads the state after row 0 only (a rollback that replays rows from
-    /// their inputs): rows `1..` run as one causal conv and one sequence recurrence, so a state is read and written
-    /// once for all of them; `on_row(r > 0)` then sees the state after the last row. Not bit-identical to decode steps.
-    pub fn forward_decode_rows_tail(
-        &self,
-        x: &Tensor,
-        cache: &mut GdnLayerCache,
-        mm: &super::projection::DecodeMatmuls,
-        on_row: &mut dyn FnMut(usize, &GdnLayerCache, DecodeRowInputs) -> Result<()>,
-    ) -> Result<Tensor> {
-        self.decode_rows(x, cache, mm, on_row, verify_tail())
+        self.decode_rows(x, cache, mm, on_row)
     }
 
     fn decode_rows(
@@ -268,8 +255,7 @@ impl GatedDeltaNet {
         x: &Tensor,
         cache: &mut GdnLayerCache,
         mm: &super::projection::DecodeMatmuls,
-        on_row: &mut dyn FnMut(usize, &GdnLayerCache, DecodeRowInputs) -> Result<()>,
-        fuse_tail: bool,
+        on_row: &mut dyn FnMut(usize, &mut GdnLayerCache, DecodeRowInputs) -> Result<()>,
     ) -> Result<Tensor> {
         let lin = &mm.lin;
         let (batch_size, seq_len, _) = x.dims3()?;
@@ -311,8 +297,7 @@ impl GatedDeltaNet {
             }
         };
         let mut ys = Vec::with_capacity(seq_len);
-        let fused = fuse_tail && seq_len > 2;
-        for r in 0..if fused { 1 } else { seq_len } {
+        for r in 0..seq_len {
             let row = DecodeRowInputs { mixed_qkv: mixed_qkv.narrow(1, r, 1)?, b: ba[r].0.clone(), a: ba[r].1.clone() };
             let mixed = backend::causal_conv1d(
                 &row.mixed_qkv,
@@ -334,28 +319,6 @@ impl GatedDeltaNet {
                 dtype,
             )?);
             on_row(r, cache, row)?;
-        }
-        if fused {
-            let tail = seq_len - 1;
-            let mixed = mixed_qkv.narrow(1, 1, tail)?;
-            let b = Tensor::cat(&ba[1..].iter().map(|(b, _)| b.clone()).collect::<Vec<_>>(), 1)?;
-            let a = Tensor::cat(&ba[1..].iter().map(|(_, a)| a.clone()).collect::<Vec<_>>(), 1)?;
-            let convolved = self.conv_carried(&mixed.contiguous()?, cache)?;
-            ys.push(backend::apply_recurrence_from_convolved(
-                &convolved,
-                &b,
-                &a,
-                &self.a_log,
-                &self.dt_bias,
-                &self.dims,
-                batch_size,
-                tail,
-                cache,
-                dtype,
-            )?);
-            for (r, (b, a)) in ba.iter().enumerate().skip(1) {
-                on_row(r, cache, DecodeRowInputs { mixed_qkv: mixed_qkv.narrow(1, r, 1)?, b: b.clone(), a: a.clone() })?;
-            }
         }
         let y = Tensor::cat(&ys, 1)?;
         self.finish_forward_with(y, z, batch_size, seq_len, lin)
@@ -416,11 +379,10 @@ impl GatedDeltaNet {
 /// `kernel - 1` inputs come from `cache.conv_state` instead of a concatenated copy of the chunk, and the input is read
 /// with its strides and the output written token-major, so the transposed copies in and out of the channel-major conv
 /// go too (~1.25 ms per 2048-row layer chunk on the 27B). Same per-element instructions as that conv: same bits.
-/// `TITAN_CONV_TM=0`: the old path; `TITAN_CONV_TM_CHECK=1` runs both and compares.
 #[cfg(feature = "cuda")]
 fn conv_full_tm(x: &Tensor, conv1d_weight: &Tensor, dims: &GdnDims, cache: &mut GdnLayerCache, carry: bool) -> Result<Option<Tensor>> {
     use candle_core::cuda::cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
-    if !x.device().is_cuda() || !matches!(x.dtype(), DType::BF16 | DType::F16) || !mistralrs_quant::titan_cfg::flag("TITAN_CONV_TM", true) {
+    if !x.device().is_cuda() || !matches!(x.dtype(), DType::BF16 | DType::F16) {
         return Ok(None);
     }
     let (nb, ns, nc) = x.dims3()?;
@@ -467,31 +429,7 @@ fn conv_full_tm(x: &Tensor, conv1d_weight: &Tensor, dims: &GdnDims, cache: &mut 
     unsafe { b.launch(cfg) }.map_err(candle_core::Error::wrap)?;
     let out = Tensor::from((candle_core::Storage::Cuda(out), candle_core::Shape::from(vec![nb, ns, nc])));
     let new_state = Tensor::from((candle_core::Storage::Cuda(state_out), candle_core::Shape::from(vec![nb, nc, k])));
-    if mistralrs_quant::titan_cfg::flag("TITAN_CONV_TM_CHECK", false) {
-        // the old path on the same cache (the conv only touches conv_state), then the state restored
-        let saved = cache.conv_state.clone();
-        let want = if carry {
-            let c = k - 1;
-            let prev = cache.conv_state.narrow(2, k - c, c)?.transpose(1, 2)?.to_dtype(x.dtype())?;
-            let ext = Tensor::cat(&[prev, x.clone()], 1)?;
-            backend::causal_conv1d(&ext, conv1d_weight, dims, cache, RecurrentBatchKind::Prefill)?.narrow(1, c, ns)?
-        } else {
-            backend::causal_conv1d(x, conv1d_weight, dims, cache, RecurrentBatchKind::Prefill)?
-        };
-        let ref_state = std::mem::replace(&mut cache.conv_state, saved);
-        let bits = |t: &Tensor| -> Result<Vec<u32>> { Ok(t.flatten_all()?.to_dtype(DType::F32)?.to_vec1::<f32>()?.iter().map(|v| v.to_bits()).collect()) };
-        let d = bits(&out)?.iter().zip(bits(&want)?).filter(|(a, b)| **a != *b).count();
-        let ds = bits(&new_state)?.iter().zip(bits(&ref_state.to_dtype(x.dtype())?)?).filter(|(a, b)| **a != *b).count();
-        if d + ds > 0 {
-            tracing::warn!("titan conv_tm check: output {d} of {}, state {ds} differ (carry {carry})", out.elem_count());
-        }
-    }
     cache.conv_state = new_state.to_dtype(cache.conv_state.dtype())?;
     Ok(Some(out))
 }
 
-/// `TITAN_GDN_VERIFY_TAIL` (default off): `forward_decode_rows_tail` fuses the rows after the first.
-fn verify_tail() -> bool {
-    static ON: mistralrs_quant::titan_cfg::GenCell<bool> = mistralrs_quant::titan_cfg::GenCell::new();
-    *ON.get_or_init(|| mistralrs_quant::titan_cfg::flag("TITAN_GDN_VERIFY_TAIL", false))
-}
