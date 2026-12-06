@@ -208,7 +208,7 @@ mod cuda_impl {
         let bytes = rows * kp / 32 * 36;
         let ws = if rot.is_some() { &PT_WS_ROT } else { &PT_WS_PLAIN };
         let mut w = crate::gguf::fast_mmvq::q1_0_workspace(ws, dev, bytes)?;
-        let tag: crate::gguf::fast_mmvq::Q1Tag = (x.id(), x.dtype(), x.layout().start_offset(), x.dims().to_vec());
+        let tag = crate::gguf::fast_mmvq::q1_tag(&x, x.dtype(), x.layout().start_offset());
         let quantize = w.tag.as_ref() != Some(&tag);
         w.tag = None;
         let stream = dev.cuda_stream();

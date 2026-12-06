@@ -1433,6 +1433,15 @@ impl Ffn {
 }
 
 impl Ffn {
+    /// Whether a batch-1 forward stays on the GPU stream (a graph segment can hold it).
+    #[cfg(feature = "cuda")]
+    fn graph_capturable(&self) -> bool {
+        match self {
+            Self::Moe(moe) => moe.experts.graph_capturable(),
+            Self::Dense(_) => true,
+        }
+    }
+
     /// Rows of a speculative verification, each bit-identical to its decode step (see `MoeBlock::forward_rows`).
     fn forward_rows(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
@@ -4246,6 +4255,10 @@ impl ModelWeights {
     ) -> Result<(Option<Tensor>, Tensor)> {
         let m = tokens.dim(1)?;
         let raw = mtp.embed.as_ref().unwrap_or(&self.tok_embeddings).forward(tokens, &self.device)?;
+        #[cfg(feature = "cuda")]
+        if want_logits && m <= MTP_CATCHUP_MAX_ROWS && self.device.is_cuda() && mtp.ffn.graph_capturable() {
+            return self.mtp_forward_hc_graphed(mtp, q, kv, tokens, &raw, h_prev, start);
+        }
         let dt = raw.dtype();
         let e = mtp.enorm.forward(&raw.to_dtype(DType::F32)?)?;
         let width = e.dim(D::Minus1)?;
@@ -4267,6 +4280,51 @@ impl ModelWeights {
             None
         };
         Ok((logits, last.squeeze(0)?))
+    }
+
+    /// `mtp_forward_hc` of a drafting pass as two captured segments around the eager attention (its KV append and
+    /// positions change per step): the stream mixing, projections, routed experts and draft head replay as graphs.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_forward_hc_graphed(
+        &self,
+        mtp: &MtpBlock,
+        q: &MtpHc,
+        kv: &mut KvCache,
+        tokens: &Tensor,
+        raw: &Tensor,
+        h_prev: &Tensor,
+        start: usize,
+    ) -> Result<(Option<Tensor>, Tensor)> {
+        use super::titan_graph::SegKey;
+        let g = &self.graphs;
+        let m = tokens.dim(1)?;
+        let dt = raw.dtype();
+        let layer = self.layers.len();
+        let h_prev = h_prev.contiguous()?;
+        let pre = g.run(SegKey { tag: "mtp.pre", layer, extra: vec![m as u64] }, &[raw, &h_prev], |ins| {
+            let e = mtp.enorm.forward(&ins[0].to_dtype(DType::F32)?)?;
+            let width = e.dim(D::Minus1)?;
+            let hn = q4x::grouped_rms(&ins[1].unsqueeze(0)?.to_dtype(DType::F32)?, &q.hnorm, q.hc, q.eps)?;
+            let cat = Tensor::cat(&[e.unsqueeze(2)?.repeat((1, 1, q.hc, 1))?, hn.reshape((1, m, q.hc, width))?], D::Minus1)?;
+            let proj = mtp.eh_proj.forward(&cat.reshape((1, m * q.hc, 2 * width))?.contiguous()?)?;
+            let x = proj.to_dtype(DType::F32)?.reshape((1, m, q.hc * width))?;
+            let (h, inject) = q.attn.mix(&x)?;
+            Ok(vec![x, h.to_dtype(dt)?, inject.expect("hc_attn injects")])
+        })?;
+        let a = self.mtp_attend(mtp, kv, tokens, &pre[1], start)?.contiguous()?;
+        let head = mtp.draft_head.as_ref().unwrap_or(&self.output);
+        let post = g.run(SegKey { tag: "mtp.post", layer, extra: vec![m as u64] }, &[&pre[0], &a, &pre[2]], |ins| {
+            let x = q4x::hc_combine(&ins[0], &ins[1], &ins[2])?;
+            let (h, inject) = q.ffn.mix(&x)?;
+            let f = mtp.ffn.forward(&h.to_dtype(dt)?)?;
+            let x = q4x::hc_combine(&x, &f, &inject.expect("hc_ffn injects"))?;
+            let last = x.narrow(1, m - 1, 1)?;
+            let (o, _) = q.head.mix(&last)?;
+            let logits = head.forward(&o.to_dtype(dt)?.contiguous()?)?.flatten_all()?;
+            Ok(vec![last.squeeze(0)?, logits])
+        })?;
+        Ok((Some(post[1].clone()), post[0].clone()))
     }
 
     /// Whether this forward runs as piecewise CUDA graphs: one decode row of one

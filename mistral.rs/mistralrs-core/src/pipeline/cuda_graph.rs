@@ -904,6 +904,8 @@ impl CudaGraphHandle {
 
     pub(crate) fn launch(&self) -> candle_core::Result<()> {
         let result = unsafe { sys::cuGraphLaunch(self.exec, self.stream.cu_stream()) };
+        // the graph rewrites its output tensors and the kernels' workspaces under unchanged tensor ids
+        mistralrs_quant::graph_replayed();
         if result != sys::CUresult::CUDA_SUCCESS {
             return Err(
                 candle_core::Error::msg(format!("{result:?}")).context("CUDA graph launch failed")
