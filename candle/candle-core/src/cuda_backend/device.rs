@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use super::{CudaError, CudaStorage, CudaStorageSlice, WrapErr};
 
+/// Device-to-device copies up to this size run as a copy kernel instead of on the copy engine.
+const SMALL_DTOD_BYTES: usize = 256 << 10;
+
 /// Unique identifier for cuda devices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DeviceId(usize);
@@ -189,7 +192,34 @@ impl CudaDevice {
         src: &Src,
         dst: &mut Dst,
     ) -> Result<()> {
-        self.stream.memcpy_dtod(src, dst).w()
+        let bytes = src.len() * std::mem::size_of::<T>();
+        if bytes == 0 || bytes > SMALL_DTOD_BYTES || dst.len() < src.len() {
+            return self.stream.memcpy_dtod(src, dst).w();
+        }
+        let (s, _gs) = src.device_ptr(&self.stream);
+        let (d, _gd) = dst.device_ptr_mut(&self.stream);
+        self.copy_dtod_raw(d, s, bytes)
+    }
+
+    /// Copy `bytes` from device address `src` to `dst` on the stream: small copies as a kernel (a copy-engine
+    /// node costs ~3 us in a graph, a copy kernel ~0.7 us), large ones on the copy engine.
+    pub fn copy_dtod_raw(&self, dst: u64, src: u64, bytes: usize) -> Result<()> {
+        use cudarc::driver::{LaunchConfig, PushKernelArg};
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > SMALL_DTOD_BYTES {
+            let r = unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, self.stream.cu_stream()) };
+            return r.w();
+        }
+        let wide = bytes % 4 == 0 && src % 4 == 0 && dst % 4 == 0;
+        let (name, n) = if wide { ("copy2d_u32", (bytes / 4) as u32) } else { ("copy2d_u8", bytes as u32) };
+        let func = self.get_or_load_func(name, &kernels::FILL)?;
+        let one = 1u32;
+        let mut b = func.builder();
+        b.arg(&src).arg(&dst).arg(&one).arg(&n).arg(&n).arg(&n);
+        unsafe { b.launch(LaunchConfig::for_num_elems(n)) }.w()?;
+        Ok(())
     }
 
     pub fn memcpy_dtoh<

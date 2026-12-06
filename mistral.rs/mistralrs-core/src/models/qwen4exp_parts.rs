@@ -685,6 +685,11 @@ impl Ple {
         let keep = ctx_tokens.len().min(n_prev + STATE_REWIND);
         let new_tokens = ctx_tokens[ctx_tokens.len() - keep..].to_vec();
         let all = Tensor::cat(&[&kept, &normed], 0)?;
+        // a rollback deeper than this pass's rows leaves fewer rows: zeros fill the front, past any rewind's reach
+        let all = match keep_rows.checked_sub(all.dim(0)?) {
+            Some(short) if short > 0 => Tensor::cat(&[&Tensor::zeros((short, hd), DType::F32, x.device())?, &all], 0)?,
+            _ => all,
+        };
         let new_hist = all.narrow(0, all.dim(0)? - keep_rows, keep_rows)?.contiguous()?;
         states.insert(slot, PleState { pos: pos + t, tokens: new_tokens, hist: new_hist });
         (x + gated)? + conv
