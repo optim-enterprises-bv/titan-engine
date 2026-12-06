@@ -1141,13 +1141,9 @@ impl MoeBlock {
     fn route_rows(&self, xs: &Tensor) -> Result<(Tensor, crate::ops::TopKOutput, Tensor)> {
         let (_, n, hidden) = xs.dims3()?;
         let flat = xs.reshape((n, hidden))?.to_dtype(DType::F32)?;
-        // cuBLAS picks its F32 kernel by shape (a batch of m = 1 problems is not the decode kernel
-        // either): the router and shared-expert gate matmuls run per row; top-k is one warp per row.
-        let per_row = |f: &dyn Fn(&Tensor) -> Result<Tensor>| -> Result<Tensor> {
-            Tensor::cat(&(0..n).map(|r| f(&flat.narrow(0, r, 1)?)).collect::<Result<Vec<_>>>()?, 0)
-        };
-        let topk = self.route_logits(&per_row(&|row| self.router.forward(row))?)?;
-        let logits = per_row(&|row| row.matmul(&self.shared.gate_inp))?;
+        // the oxide gemv sums each row in the same order at any row count: one weight pass for all rows
+        let topk = self.route_logits(&self.router.forward(&flat)?)?;
+        let logits = flat.matmul(&self.shared.gate_inp)?;
         Ok((flat, topk, logits))
     }
 
