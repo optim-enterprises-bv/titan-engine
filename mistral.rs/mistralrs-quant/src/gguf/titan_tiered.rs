@@ -34,6 +34,9 @@ mod onepass;
 /// Mapped-memory doorbell for the CPU misses.
 #[path = "titan_doorbell.rs"]
 pub mod doorbell;
+/// Decode-time admission of missed experts into the GPU slots.
+#[path = "titan_admit.rs"]
+mod admit;
 
 const PTX: &str = include_str!("titan_kernels_oxide.ptx");
 const MODULE: &str = "titan_kernels_oxide";
@@ -82,6 +85,12 @@ pub(super) struct Cache {
     owner: Vec<u32>,
     /// Device address of `slots`.
     slots_ptr: u64,
+    /// expert -> `tick` of the last decode-sized forward that routed it (gate projections)
+    last_use: Vec<u64>,
+    /// Decode-sized forwards counted so far.
+    tick: u64,
+    /// Experts the recent decode-sized forwards missed, newest last (gate projections).
+    wanted: Vec<u32>,
 }
 
 static AUTO_FRACTION: crate::titan_cfg::GenCell<f64> = crate::titan_cfg::GenCell::new();
@@ -210,8 +219,8 @@ pub struct TieredExperts {
     pfs: std::sync::RwLock<Option<Arc<titan_pfs::Source>>>,
     cache: std::sync::Mutex<Cache>,
     host: HostStore,
-    /// expert -> index of its copy in `host`, or NOT_RESIDENT when it has none
-    host_index: Vec<u32>,
+    /// expert -> index of its copy in `host`, or NOT_RESIDENT when it has none (admission moves copies)
+    host_index: Vec<std::sync::atomic::AtomicU32>,
     expert_bytes: usize,
     dtype: GgmlDType,
     num_experts: usize,
@@ -232,6 +241,12 @@ pub struct TieredExperts {
     pin: Option<titan_pfs::HostPin>,
     /// Residents of the load-time placement: `promote_to` never goes past it.
     planned: usize,
+    /// The admission in flight for this layer (gate projections).
+    admit: std::sync::Mutex<Option<admit::Pending>>,
+    /// Host buffers free for an evicted expert's bytes.
+    spares: std::sync::Mutex<Vec<admit::Loc>>,
+    /// Residency changed since the prefill streaming was registered.
+    moved: std::sync::atomic::AtomicBool,
 }
 
 static TRACE: crate::titan_cfg::GenCell<Option<std::sync::Mutex<std::fs::File>>> = crate::titan_cfg::GenCell::new();
@@ -521,12 +536,15 @@ impl TieredExperts {
             map,
             owner,
             slots_ptr,
+            last_use: vec![0; num_experts],
+            tick: 0,
+            wanted: Vec::new(),
         };
         let mut me = Self {
             pfs: std::sync::RwLock::new(None),
             cache: std::sync::Mutex::new(cache),
             host,
-            host_index,
+            host_index: host_index.into_iter().map(std::sync::atomic::AtomicU32::new).collect(),
             expert_bytes,
             dtype,
             num_experts,
@@ -541,6 +559,9 @@ impl TieredExperts {
             demoted_store: std::sync::Mutex::new(Vec::new()),
             pin: None,
             planned: num_resident,
+            admit: std::sync::Mutex::new(None),
+            spares: std::sync::Mutex::new(Vec::new()),
+            moved: std::sync::atomic::AtomicBool::new(false),
         };
         if let HostStore::Owned(v) = &me.host {
             me.pin = titan_pfs::pin_host(dev, v)?;
@@ -549,21 +570,27 @@ impl TieredExperts {
             let cold = &me.order[num_resident..];
             let staged = cold;
             let owned = matches!(me.host, HostStore::Owned(_));
-            let src = titan_pfs::register(dev, layer, proj, num_experts, staged, |e| (me.host_expert(e), me.host_index[e] != NOT_RESIDENT), me.pin.is_some(), owned)?;
+            let src = titan_pfs::register(dev, layer, proj, num_experts, staged, |e| (me.host_expert(e), me.has_store_copy(e)), me.pin.is_some(), owned)?;
             *me.pfs.get_mut().unwrap() = src;
         }
         Ok(me)
     }
 
+    /// Whether expert `e`'s host copy lies in `host` (not a separate box).
+    fn has_store_copy(&self, e: usize) -> bool {
+        self.host_index[e].load(std::sync::atomic::Ordering::Acquire) != NOT_RESIDENT
+    }
+
     fn host_expert(&self, e: usize) -> &[u8] {
         let eb = self.expert_bytes;
-        if self.host_index[e] == NOT_RESIDENT {
+        let i = self.host_index[e].load(std::sync::atomic::Ordering::Acquire);
+        if i == NOT_RESIDENT {
             let p = self.demoted[e].load(std::sync::atomic::Ordering::Acquire);
             assert!(!p.is_null(), "titan tiered: expert {e} of layer {} {} has no host copy", self.layer, self.proj);
             // SAFETY: the box behind `p` (eb bytes) lives in `demoted_store` until `self` drops
             return unsafe { std::slice::from_raw_parts(p, eb) };
         }
-        let i = self.host_index[e] as usize;
+        let i = i as usize;
         match &self.host {
             HostStore::Owned(v) => &v[i * eb..(i + 1) * eb],
             HostStore::Mapped { map, offset } => &map[offset + i * eb..offset + (i + 1) * eb],
@@ -815,7 +842,7 @@ impl TieredExperts {
         };
         let staged = &cold[..];
         let owned = matches!(self.host, HostStore::Owned(_));
-        let src = titan_pfs::register(&self.dev, self.layer, self.proj, self.num_experts, staged, |e| (self.host_expert(e), self.host_index[e] != NOT_RESIDENT), self.pin.is_some(), owned)?;
+        let src = titan_pfs::register(&self.dev, self.layer, self.proj, self.num_experts, staged, |e| (self.host_expert(e), self.has_store_copy(e)), self.pin.is_some(), owned)?;
         *self.pfs.write().unwrap() = src;
         Ok(())
     }
@@ -838,14 +865,13 @@ impl TieredExperts {
         }
         let eb = self.expert_bytes;
         let tail = crate::gguf::fast_mmq::GROUPED_TAIL_BYTES;
-        // in place: the residents are the placement order's first old_n in slots 0..old_n (demote_to compacts)
+        // in place: the residents fill slots 0..old_n (demote_to compacts); the hottest non-residents in placement
+        // order take the new slots (admission may have made any expert resident)
         cache.slots.resize(n * eb + tail)?;
         let mut map = cache.map.clone();
         let mut owner = cache.owner.clone();
-        for (slot, &e) in self.order.iter().enumerate().take(n).skip(old_n) {
-            if cache.map[e] != NOT_RESIDENT {
-                candle_core::bail!("titan tiered: expert {e} of layer {} {} resident past the placement prefix", self.layer, self.proj);
-            }
+        let adds: Vec<usize> = self.order.iter().copied().filter(|&e| cache.map[e] == NOT_RESIDENT).take(n - old_n).collect();
+        for (slot, e) in (old_n..).zip(adds.iter().copied()) {
             stream.memcpy_htod(self.host_expert(e), &mut cache.slots.slice_mut(slot * eb..(slot + 1) * eb)).w()?;
             map[e] = slot as u32;
             owner.push(e as u32);
@@ -893,7 +919,7 @@ impl TieredExperts {
         {
             let mut store = self.demoted_store.lock().unwrap();
             for &e in victims {
-                if self.host_index[e] != NOT_RESIDENT || !self.demoted[e].load(std::sync::atomic::Ordering::Acquire).is_null() {
+                if self.has_store_copy(e) || !self.demoted[e].load(std::sync::atomic::Ordering::Acquire).is_null() {
                     continue;
                 }
                 let off = cache.map[e] as usize * eb;
@@ -992,7 +1018,7 @@ impl TieredExperts {
         if self.pfs_on() {
             titan_pfs::idle(&self.dev, batch)?;
         }
-        let cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
         let q8_row_bytes = q.q8_row_bytes;
         let xq = &q.xq;
         let tasks = batch * topk;
@@ -1023,7 +1049,7 @@ impl TieredExperts {
             } else {
                 self.cpu_misses(&mut out, &cache.map, &ids_host, xq, q.host.as_deref(), input_dim1, topk, q8_row_bytes)?;
             }
-            self.count_hits(&cache, &ids_host, batch);
+            self.count_hits(&mut cache, &ids_host, batch);
         }
         Ok((out, deferred, batch, topk))
     }
@@ -1213,9 +1239,12 @@ impl TieredExperts {
     }
 
     /// Decode and verify-row hit statistics (gate projections).
-    pub(super) fn count_hits(&self, cache: &Cache, ids: &[u32], batch: usize) {
+    pub(super) fn count_hits(&self, cache: &mut Cache, ids: &[u32], batch: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let decode = batch == 1;
+        if batch <= ADMIT_MAX_ROWS {
+            admit::note(cache, ids);
+        }
         let mut missed: Vec<u32> = Vec::new();
         for &e in ids {
             let slot = cache.map[e as usize];

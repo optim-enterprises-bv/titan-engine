@@ -142,9 +142,9 @@ impl TieredExperts {
             p.prefetch(&ids_host);
         }
         let misses = {
-            let c = gate.cache.lock().unwrap();
+            let mut c = gate.cache.lock().unwrap();
             let m = Misses::new(&ids_host, |e| c.map[e as usize] == NOT_RESIDENT);
-            gate.count_hits(&c, &ids_host, batch);
+            gate.count_hits(&mut c, &ids_host, batch);
             m
         };
         let xq_host = if misses.is_empty() { Vec::new() } else { gate.dev.clone_dtoh(&qx.xq)? };

@@ -3158,6 +3158,8 @@ impl ModelWeights {
     }
 
     fn forward_inner(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        self.expert_admission(input_ids.dim(1)?)?;
         if input_ids.dim(0)? > 1
             && matches!(ctx.recurrent_batch_kind(), Some(RecurrentBatchKind::Decode))
             && self.cache.hybrid().ragged.is_some()
@@ -5314,6 +5316,7 @@ impl ModelWeights {
         let slot_bytes = Self::slot_bytes(&layers);
         let per_layer = short.div_ceil(slot_bytes * layers.len()).max(1);
         self.device.synchronize()?;
+        mistralrs_quant::TieredExperts::admit_drain(&layers)?;
         let mut freed = 0usize;
         let mut kept = usize::MAX;
         for l in &layers {
@@ -5325,6 +5328,18 @@ impl ModelWeights {
         }
         crate::titan_swap::trim_pool(&self.device);
         Ok(Some((per_layer, freed, kept)))
+    }
+
+    /// Decode-sized forwards move missed experts onto the GPU between steps; a prompt first lets the moves land and
+    /// restreams the layers they changed.
+    #[cfg(feature = "cuda")]
+    fn expert_admission(&self, rows: usize) -> Result<()> {
+        let layers = self.tiered_layers();
+        if rows <= MTP_CATCHUP_MAX_ROWS {
+            return mistralrs_quant::TieredExperts::admit_boundary(&layers);
+        }
+        mistralrs_quant::TieredExperts::admit_drain(&layers)?;
+        mistralrs_quant::TieredExperts::restage_moved(&layers)
     }
 
     /// The tiered expert projections (gate, up, down) of every MoE layer whose residency can change.
@@ -5370,6 +5385,7 @@ impl ModelWeights {
             return Ok(());
         }
         self.device.synchronize()?;
+        mistralrs_quant::TieredExperts::admit_drain(&layers)?;
         let mut added = 0usize;
         let mut kept = usize::MAX;
         for l in &layers {
@@ -5511,6 +5527,7 @@ impl ModelWeights {
                 return Ok(());
             }
             self.device.synchronize()?;
+            mistralrs_quant::TieredExperts::admit_drain(&layers)?;
             self.cache.hybrid().shrink_empty_attention_to(base);
             crate::titan_swap::trim_pool(&self.device);
             if let Device::Cuda(d) = &self.device {

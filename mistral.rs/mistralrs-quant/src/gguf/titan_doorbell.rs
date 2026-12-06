@@ -414,13 +414,13 @@ impl Doorbell {
             p.prefetch(ids);
         }
         let misses = {
-            let cache = gate.cache.lock().unwrap();
+            let mut cache = gate.cache.lock().unwrap();
             if stats_on() {
                 let m = Misses::new(ids, |e| cache.map[e as usize] == NOT_RESIDENT);
                 stats_misses(job.batch, m.tasks.len(), m.groups.len());
             }
             let m = Misses::new(ids, |e| cache.map[e as usize] == NOT_RESIDENT);
-            gate.count_hits(&cache, ids, job.batch);
+            gate.count_hits(&mut cache, ids, job.batch);
             m
         };
         let xq = unsafe { std::slice::from_raw_parts(self.at::<u8>(lay.xq) as *const u8, MAX_ROWS * job.xq_row) };
