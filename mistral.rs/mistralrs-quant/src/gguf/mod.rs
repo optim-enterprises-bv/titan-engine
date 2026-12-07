@@ -136,6 +136,9 @@ use crate::{
 
 #[cfg(feature = "cuda")]
 pub(crate) const GGUF_AFFINE_MIN_BATCH: usize = 8;
+/// Fewest rows a Q8_0 matmul takes on the int8 MMA rows kernel; fewer stay on the row-exact matvecs.
+#[cfg(feature = "cuda")]
+const Q8_0_MMA_MIN_ROWS: usize = 3;
 
 #[cfg(all(feature = "cuda", has_marlin_kernels))]
 pub(crate) fn gguf_affine_budget_bytes(device: &Device, dtype: DType) -> usize {
@@ -601,6 +604,20 @@ impl QuantMethod for GgufMatMul {
         }
         #[cfg(feature = "cuda")]
         {
+            // a few rows of a Q8_0 weight on int8 tensor cores: one weight read for every row
+            if let QMatMul::QTensor(q) = &self.w {
+                let rows = a.dims()[..a.dims().len().saturating_sub(1)].iter().product::<usize>();
+                if q.dtype() == GgmlDType::Q8_0
+                    && q.device().is_cuda()
+                    && (Q8_0_MMA_MIN_ROWS..=mmvq_rows::MAX_ROWS).contains(&rows)
+                    && a.dim(candle_core::D::Minus1)? % mmvq_rows::MMA_K_MULTIPLE == 0
+                    && matches!(a.rank(), 2 | 3)
+                    && mmvq_rows::supports(q, a)
+                {
+                    let out = mmvq_rows::q8_0_mma_rows(q, &mmvq_rows::quantize_rows(a)?)?;
+                    return self.add_bias(out);
+                }
+            }
             if let Some(out) = self.try_fast_forward(a)? {
                 return self.add_bias(out);
             }
