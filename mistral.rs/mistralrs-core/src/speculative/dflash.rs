@@ -471,8 +471,10 @@ impl DynamicConv {
     fn prepare(&self, hidden: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, len, h) = hidden.dims3()?;
         let groups = h / self.group_size;
+        // 2D on the transposed view: a broadcast matmul would copy the weight every call
         let dynamic = hidden
-            .broadcast_matmul(&self.kernel_projection.t()?.to_dtype(hidden.dtype())?)?
+            .reshape((b * len, h))?
+            .matmul(&self.kernel_projection.to_dtype(hidden.dtype())?.t()?)?
             .reshape((b, len, 2, self.kernel_size, groups))?;
         let pre = self.convolve(hidden, &dynamic.i((.., .., 0))?, &self.base_kernel.i(0)?)?;
         Ok((pre, dynamic.i((.., .., 1))?))
