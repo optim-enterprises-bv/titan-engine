@@ -24,7 +24,6 @@ pub type LinearFn<'a> = dyn Fn(&Arc<dyn QuantMethod>, &Tensor) -> Result<Tensor>
 pub struct DecodeMatmuls {
     pub lin: fn(&Arc<dyn QuantMethod>, &Tensor) -> Result<Tensor>,
     pub many: fn(&[&Arc<dyn QuantMethod>], &Tensor) -> Result<Vec<Tensor>>,
-    pub lone: fn(&[&Arc<dyn QuantMethod>], &Tensor) -> Result<Vec<Tensor>>,
 }
 
 impl GdnInputProjection {

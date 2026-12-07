@@ -1145,8 +1145,8 @@ impl MoeBlock {
         let (n, hidden) = flat.dims2()?;
         let sh = &self.shared;
         let shared = || -> Result<Tensor> {
-            let g = lin_rows(&sh.gate, flat)?;
-            let u = lin_rows(&sh.up, flat)?;
+            let [g, u] = <[Tensor; 2]>::try_from(lin_rows_many(&[&sh.gate, &sh.up], flat)?)
+                .map_err(|_| candle_core::Error::msg("qwen35: two shared-expert projections expected"))?;
             lin_rows(&sh.down, &crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?)?.to_dtype(DType::F32)
         };
         #[cfg(feature = "cuda")]
@@ -1496,7 +1496,7 @@ pub struct ModelWeights {
     /// The captured decode segments (see `forward_trunk_graphed`).
     #[cfg(feature = "cuda")]
     graphs: super::titan_graph::SegmentGraphs,
-    /// Per GDN layer: (conv, recurrent) state after a verification's last row (`forward_decode_rows_split`)
+    /// Per GDN layer: (conv, recurrent) state after a verification's row 0 (`forward_decode_rows_split`)
     gdn_spares: GdnSpares,
     /// qwen4exp: the final hyper-connection mixer (it is the output norm) and the stream count
     hc_head: Option<(HcMix, usize)>,
@@ -2135,24 +2135,6 @@ fn lin_rows_q8(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Result
     Ok(None)
 }
 
-/// Each `[b, n, k]` row through `w.forward` alone, as its own one-token decode step: the rows kernels where they
-/// cover the weights (per row the same product), otherwise one call per row.
-fn lin_rows_lone(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Vec<Tensor>> {
-    if let Some(ys) = lin_rows_q8(ws, x, false)? {
-        return Ok(ys);
-    }
-    let (b, n, _) = x.dims3()?;
-    ws.iter()
-        .map(|w| {
-            let ys = (0..b)
-                .flat_map(|i| (0..n).map(move |r| (i, r)))
-                .map(|(i, r)| w.forward(&x.narrow(0, i, 1)?.narrow(1, r, 1)?))
-                .collect::<Result<Vec<_>>>()?;
-            Tensor::cat(&ys, 1)?.reshape((b, n, ()))
-        })
-        .collect()
-}
-
 fn lin_rows_many(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Vec<Tensor>> {
     lin_rows_shared(ws, x, true)
 }
@@ -2162,9 +2144,9 @@ fn lin_rows_many_decode(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Vec<
 }
 
 /// The GDN matmuls of a verification (`lin_rows`), and of a batch of one-token decodes (`lin_rows_decode`).
-static VERIFY_MATMULS: DecodeMatmuls = DecodeMatmuls { lin: lin_rows, many: lin_rows_many, lone: lin_rows_lone };
+static VERIFY_MATMULS: DecodeMatmuls = DecodeMatmuls { lin: lin_rows, many: lin_rows_many };
 static DECODE_MATMULS: DecodeMatmuls =
-    DecodeMatmuls { lin: lin_rows_decode, many: lin_rows_many_decode, lone: lin_rows_lone };
+    DecodeMatmuls { lin: lin_rows_decode, many: lin_rows_many_decode };
 
 /// Weight formats the rows kernels cover.
 #[cfg(feature = "cuda")]
@@ -2391,8 +2373,8 @@ enum GdnRollback {
     /// The pool holds the state after row 0. Per GDN layer: (layer, its state update, the inputs of rows 1..):
     /// the kept ones are replayed onto it, so no copy of the states (~150 MiB per sequence) is ever made.
     Replay(Vec<(usize, GdnStateStep, Vec<DecodeRowInputs>)>),
-    /// `Replay`, and the layer's `gdn_spare` holds the state after the last row: a fully accepted verification
-    /// copies it into the pool instead of replaying.
+    /// The pool holds the state after the last row and the layer's `gdn_spare` the state after row 0: a fully
+    /// accepted verification keeps the pool as is, a partial one restores the spare and replays the kept rows.
     Spare(Vec<(usize, GdnStateStep, Vec<DecodeRowInputs>)>),
 }
 
@@ -2772,7 +2754,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
         dtype: DType,
     ) -> Result<Self> {
         let arch = ct.arch().to_string();
-        NARROW_MATVEC.store(arch != "qwen35moe", std::sync::atomic::Ordering::Relaxed);
+        // MoE models quantize their f32 rows directly (no bf16 round trip around every matvec)
+        NARROW_MATVEC.store(!matches!(arch.as_str(), "qwen35moe" | "qwen4exp"), std::sync::atomic::Ordering::Relaxed);
         let metadata = ContentMetadata {
             path_prefix: &arch,
             metadata: ct.get_metadata(),
@@ -3781,7 +3764,7 @@ impl ModelWeights {
                     let outs = g.run(key, &[&x], |ins| {
                         let (h, inject) = hc_attn.mix(&ins[0])?;
                         let h = to_dtype_narrowed(&h.to_dtype(out_dtype)?, self.gdn_dtype)?;
-                        // row 0 updates the slot's pool rows in place (it is always kept); the drafts go to the spare
+                        // after the call: the spare holds the state after row 0, the pool after the last row
                         let mut gdn_cache = GdnLayerCache { conv_state: pool.conv_state_row(slot)?, recurrent_state: pool.recurrent_state_row(slot)? };
                         let mut rows = Vec::new();
                         let mut keep = |r: usize, _: &mut GdnLayerCache, inputs: DecodeRowInputs| -> Result<()> {
@@ -5887,20 +5870,28 @@ impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
                     pool.scatter_recurrent_state_for_indices(&slot, recurrent)?;
                 }
             }
-            GdnRollback::Spare(layers) if kept == rec.rows && kept > 1 => {
+            GdnRollback::Spare(_) if kept == rec.rows => {}
+            GdnRollback::Spare(layers) => {
                 let spares = self.gdn_spares.lock().expect("gdn spares poisoned");
-                for (layer, _, _) in layers {
+                for (layer, step, rows) in layers {
                     let Some(HybridLayerCache::Recurrent(pool)) = hybrid.get_mut(*layer) else {
                         candle_core::bail!("qwen35 rollback: layer {layer} is not recurrent");
                     };
                     let Some((conv, recurrent)) = spares.get(layer) else {
                         candle_core::bail!("qwen35 rollback: layer {layer} has no GDN spare");
                     };
-                    pool.conv_state_row(rec.slot)?.slice_set(conv, 0, 0)?;
-                    pool.recurrent_state_row(rec.slot)?.slice_set(recurrent, 0, 0)?;
+                    let mut cache = GdnLayerCache {
+                        conv_state: pool.conv_state_row(rec.slot)?,
+                        recurrent_state: pool.recurrent_state_row(rec.slot)?,
+                    };
+                    cache.conv_state.slice_set(conv, 0, 0)?;
+                    cache.recurrent_state.slice_set(recurrent, 0, 0)?;
+                    for row in &rows[..kept - 1] {
+                        step.apply(&mut cache, row)?;
+                    }
                 }
             }
-            GdnRollback::Replay(layers) | GdnRollback::Spare(layers) if kept > 1 => {
+            GdnRollback::Replay(layers) if kept > 1 => {
                 for (layer, step, rows) in layers {
                     let Some(HybridLayerCache::Recurrent(pool)) = hybrid.get_mut(*layer) else {
                         candle_core::bail!("qwen35 rollback: layer {layer} is not recurrent");

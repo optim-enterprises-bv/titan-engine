@@ -250,9 +250,9 @@ impl GatedDeltaNet {
         self.decode_rows(x, cache, None, mm, on_row)
     }
 
-    /// `forward_decode_rows` keeping the state after row 0 in `cache` and the later rows' in `spare`: row 1 reads
-    /// `cache` and writes `spare` (out of place), the rows after it update `spare` in place. A verification keeps
-    /// its always-accepted row 0 in the pool and its drafts in a spare, with no state copy.
+    /// `forward_decode_rows` of 2+ rows leaving the state after row 0 in `spare` and after the last row in `cache`:
+    /// row 0 goes `cache` -> `spare` and row 1 `spare` -> `cache` (out of place), later rows update `cache` in place.
+    /// A fully accepted verification then needs no state copy; a partial one restores the spare and replays.
     pub fn forward_decode_rows_split(
         &self,
         x: &Tensor,
@@ -284,18 +284,11 @@ impl GatedDeltaNet {
                 in_proj_b,
                 in_proj_a,
             } => {
-                // F32-activation weights cast each row in and out: cast the rows in once
-                let f32_in = x.dtype() != DType::F32
-                    && [in_proj_b, in_proj_a].iter().all(|w| w.quantized_act_type() == Some(DType::F32));
-                let xs = if f32_in { x.to_dtype(DType::F32)? } else { x.clone() };
-                let [qkv, z] = <[Tensor; 2]>::try_from((mm.many)(&[in_proj_qkv, in_proj_z], x)?)
-                    .map_err(|_| candle_core::Error::msg("GDN decode rows: two input projections expected"))?;
-                // every row as its decode step's kernel computes it alone
-                let [b, a] = <[Tensor; 2]>::try_from((mm.lone)(&[in_proj_b, in_proj_a], &xs)?)
-                    .map_err(|_| candle_core::Error::msg("GDN decode rows: two gate projections expected"))?;
+                // one quantization of the rows for all four projections
+                let [qkv, z, b, a] = <[Tensor; 4]>::try_from((mm.many)(&[in_proj_qkv, in_proj_z, in_proj_b, in_proj_a], x)?)
+                    .map_err(|_| candle_core::Error::msg("GDN decode rows: four input projections expected"))?;
                 let gate = |y: Tensor, r: usize| -> Result<Tensor> {
-                    let y = y.reshape((batch_size, seq_len, d.num_v_heads))?.narrow(1, r, 1)?;
-                    if f32_in { y.to_dtype(dtype) } else { Ok(y) }
+                    y.reshape((batch_size, seq_len, d.num_v_heads))?.narrow(1, r, 1)?.to_dtype(dtype)
                 };
                 (
                     qkv.reshape((batch_size, seq_len, d.conv_dim))?,
@@ -312,34 +305,32 @@ impl GatedDeltaNet {
             }
         };
         let mut ys = Vec::with_capacity(seq_len);
-        let mut cache = cache;
+        let spare = spare.filter(|_| seq_len > 1);
+        #[cfg(feature = "cuda")]
+        let oop = spare.as_deref().is_some_and(|sp| backend::decode_row_oop_ok(&self.dims, cache, sp));
+        #[cfg(not(feature = "cuda"))]
+        let oop = false;
+        let mut spare = spare;
         for r in 0..seq_len {
             let row = DecodeRowInputs { mixed_qkv: mixed_qkv.narrow(1, r, 1)?, b: ba[r].0.clone(), a: ba[r].1.clone() };
-            if r == 1 {
-                if let Some(dst) = spare.take() {
-                    #[cfg(feature = "cuda")]
-                    if backend::decode_row_oop_ok(&self.dims, cache, dst) {
-                        ys.push(backend::decode_row_oop(
-                            &row.mixed_qkv,
-                            &self.conv1d_weight,
-                            &ba[r].0,
-                            &ba[r].1,
-                            &self.a_log,
-                            &self.dt_bias,
-                            &self.dims,
-                            cache,
-                            dst,
-                            dtype,
-                        )?);
-                        cache = dst;
-                        on_row(r, cache, row)?;
-                        continue;
-                    }
-                    // no out-of-place kernel for these shapes: continue on a copy in the spare
-                    dst.conv_state.slice_set(&cache.conv_state.contiguous()?, 0, 0)?;
-                    dst.recurrent_state.slice_set(&cache.recurrent_state.contiguous()?, 0, 0)?;
-                    cache = dst;
-                }
+            #[cfg(feature = "cuda")]
+            if oop && r < 2 {
+                let sp = spare.as_deref_mut().expect("checked with oop");
+                let (src, dst) = if r == 0 { (&*cache, &mut *sp) } else { (&*sp, &mut *cache) };
+                ys.push(backend::decode_row_oop(
+                    &row.mixed_qkv,
+                    &self.conv1d_weight,
+                    &ba[r].0,
+                    &ba[r].1,
+                    &self.a_log,
+                    &self.dt_bias,
+                    &self.dims,
+                    src,
+                    dst,
+                    dtype,
+                )?);
+                on_row(r, dst, row)?;
+                continue;
             }
             let mixed = backend::causal_conv1d(
                 &row.mixed_qkv,
@@ -360,6 +351,13 @@ impl GatedDeltaNet {
                 cache,
                 dtype,
             )?);
+            // no out-of-place kernel for these shapes: the state after row 0 is copied to the spare
+            if r == 0 && !oop {
+                if let Some(sp) = spare.as_deref_mut() {
+                    sp.conv_state.slice_set(&cache.conv_state.contiguous()?, 0, 0)?;
+                    sp.recurrent_state.slice_set(&cache.recurrent_state.contiguous()?, 0, 0)?;
+                }
+            }
             on_row(r, cache, row)?;
         }
         let y = Tensor::cat(&ys, 1)?;
