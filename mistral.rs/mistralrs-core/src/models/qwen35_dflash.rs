@@ -293,7 +293,8 @@ impl QwenDFlash {
         let ids = Tensor::from_vec(ids, (1, n + 1), &Device::Cpu)?;
         let noise = embed(&ids)?.to_dtype(DType::BF16)?;
         let hidden = self.drafter.draft_hidden_batch(&[slot], &noise, &[pos_c])?;
-        let hidden = hidden.to_dtype(DType::F32)?.contiguous()?;
+        // the block's last row drafts nothing
+        let hidden = hidden.narrow(1, 0, n)?.to_dtype(DType::F32)?.contiguous()?;
         let logits = output.forward(&hidden)?;
         let drafts = match &self.selector {
             Some(sel) => {
@@ -301,7 +302,7 @@ impl QwenDFlash {
                 sel.chain(toks[pos_c], &rows(&hidden)?, &rows(&logits)?)?
             }
             None => {
-                let mut d = logits.argmax(D::Minus1)?.flatten_all()?.to_vec1::<u32>()?;
+                let mut d = crate::titan_argmax::argmax_last(&logits)?.flatten_all()?.to_vec1::<u32>()?;
                 d.truncate(n);
                 d
             }
