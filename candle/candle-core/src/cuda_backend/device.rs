@@ -75,9 +75,64 @@ unsafe impl<'a, 'b: 'a, T> cudarc::driver::PushKernelArg<&'b InfoBuf<T>> for cud
 }
 
 thread_local! {
+    /// The stream this thread's launches, allocations and copies go to inside `CudaDevice::fork` (else the device's own).
+    static SIDE_STREAM: Cell<Option<&'static Arc<cudarc::driver::CudaStream>>> = const { Cell::new(None) };
     static CUDA_GRAPH_HTOD_CACHE: RefCell<CudaGraphHtodCache> =
         RefCell::new(HashMap::new());
     static CUDA_GRAPH_HTOD_CACHE_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+fn active(own: &Arc<cudarc::driver::CudaStream>) -> &Arc<cudarc::driver::CudaStream> {
+    SIDE_STREAM.with(|c| c.get()).unwrap_or(own)
+}
+
+/// After a branch uploaded an entry of a cache both streams read: wait for it (first sight of a shape, never captured).
+fn sync_shared_upload() -> Result<()> {
+    if let Some(side) = SIDE_STREAM.with(|c| c.get()) {
+        side.synchronize().w()?;
+    }
+    Ok(())
+}
+
+/// Side streams by device (one per device, created on first use, never freed).
+static SIDE_STREAMS: std::sync::LazyLock<Mutex<HashMap<DeviceId, &'static Arc<cudarc::driver::CudaStream>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A branch `CudaDevice::fork` started: the device stream waits for it in `join` (or on drop).
+#[must_use]
+pub struct Fork {
+    main: Arc<cudarc::driver::CudaStream>,
+    done: cudarc::driver::sys::CUevent,
+    /// tensors the branch reads or writes: kept alive (their memory unfreed) until the join
+    keep: Vec<crate::Tensor>,
+}
+
+impl Fork {
+    /// Order the device stream after the branch.
+    pub fn join(mut self) -> Result<()> {
+        self.wait()
+    }
+
+    fn wait(&mut self) -> Result<()> {
+        use cudarc::driver::sys;
+        if self.done.is_null() {
+            return Ok(());
+        }
+        let r = unsafe { sys::cuStreamWaitEvent(self.main.cu_stream(), self.done, 0) };
+        unsafe { sys::cuEventDestroy_v2(self.done) };
+        self.done = std::ptr::null_mut();
+        self.keep.clear();
+        if r != sys::CUresult::CUDA_SUCCESS {
+            crate::bail!("fork join: {r:?}");
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Fork {
+    fn drop(&mut self) {
+        let _ = self.wait();
+    }
 }
 
 #[must_use]
@@ -125,8 +180,8 @@ impl CudaDevice {
         &self,
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
-        match self.stream.alloc::<T>(len) {
-            Err(e) if is_oom(&e) && self.trim_pool_after_oom() => self.stream.alloc::<T>(len).w(),
+        match active(&self.stream).alloc::<T>(len) {
+            Err(e) if is_oom(&e) && self.trim_pool_after_oom() => active(&self.stream).alloc::<T>(len).w(),
             r => r.w(),
         }
     }
@@ -135,8 +190,8 @@ impl CudaDevice {
         &self,
         len: usize,
     ) -> Result<cudarc::driver::CudaSlice<T>> {
-        match self.stream.alloc_zeros::<T>(len) {
-            Err(e) if is_oom(&e) && self.trim_pool_after_oom() => self.stream.alloc_zeros::<T>(len).w(),
+        match active(&self.stream).alloc_zeros::<T>(len) {
+            Err(e) if is_oom(&e) && self.trim_pool_after_oom() => active(&self.stream).alloc_zeros::<T>(len).w(),
             r => r.w(),
         }
     }
@@ -173,14 +228,14 @@ impl CudaDevice {
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.memcpy_htod_capture_cached(src, dst);
         }
-        self.stream.memcpy_htod(src, dst).w()
+        active(&self.stream).memcpy_htod(src, dst).w()
     }
 
     pub fn clone_dtoh<T: cudarc::driver::DeviceRepr, Src: cudarc::driver::DevicePtr<T>>(
         &self,
         src: &Src,
     ) -> Result<Vec<T>> {
-        self.stream.clone_dtoh(src).w()
+        active(&self.stream).clone_dtoh(src).w()
     }
 
     pub fn memcpy_dtod<
@@ -194,10 +249,10 @@ impl CudaDevice {
     ) -> Result<()> {
         let bytes = src.len() * std::mem::size_of::<T>();
         if bytes == 0 || bytes > SMALL_DTOD_BYTES || dst.len() < src.len() {
-            return self.stream.memcpy_dtod(src, dst).w();
+            return active(&self.stream).memcpy_dtod(src, dst).w();
         }
-        let (s, _gs) = src.device_ptr(&self.stream);
-        let (d, _gd) = dst.device_ptr_mut(&self.stream);
+        let (s, _gs) = src.device_ptr(active(&self.stream));
+        let (d, _gd) = dst.device_ptr_mut(active(&self.stream));
         self.copy_dtod_raw(d, s, bytes)
     }
 
@@ -209,7 +264,7 @@ impl CudaDevice {
             return Ok(());
         }
         if bytes > SMALL_DTOD_BYTES {
-            let r = unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, self.stream.cu_stream()) };
+            let r = unsafe { cudarc::driver::result::memcpy_dtod_async(dst, src, bytes, active(&self.stream).cu_stream()) };
             return r.w();
         }
         let wide = bytes % 4 == 0 && src % 4 == 0 && dst % 4 == 0;
@@ -231,7 +286,7 @@ impl CudaDevice {
         src: &Src,
         dst: &mut Dst,
     ) -> Result<()> {
-        self.stream.memcpy_dtoh(src, dst).w()
+        active(&self.stream).memcpy_dtoh(src, dst).w()
     }
 
     pub fn clone_htod<
@@ -244,7 +299,7 @@ impl CudaDevice {
         if cuda_graph_htod_cache_enabled() && !src.is_empty() {
             return self.clone_htod_capture_cached(src);
         }
-        self.stream.clone_htod(src).w()
+        active(&self.stream).clone_htod(src).w()
     }
 
     /// `clone_htod` for a kernel's dims / strides descriptor (read-only on the device): each distinct one is uploaded
@@ -292,10 +347,11 @@ impl CudaDevice {
         let p = arena.chunks[arena.chunk] + arena.used as u64;
         arena.used += need;
         // pageable source: staged by the driver before the call returns, ordered before the kernel on the stream
-        let r = unsafe { sys::cuMemcpyHtoDAsync_v2(p, bytes.as_ptr().cast(), byte_len, self.stream.cu_stream()) };
+        let r = unsafe { sys::cuMemcpyHtoDAsync_v2(p, bytes.as_ptr().cast(), byte_len, active(&self.stream).cu_stream()) };
         if r != sys::CUresult::CUDA_SUCCESS {
             crate::bail!("info arena upload: {r:?}");
         }
+        sync_shared_upload()?;
         arena.map.insert(key, p);
         Ok(InfoBuf::Arena(p, std::marker::PhantomData))
     }
@@ -311,9 +367,9 @@ impl CudaDevice {
     ) -> Result<()> {
         assert!(dst.len() >= src.len());
         if let Some(cached) = self.cached_htod_slice(src)? {
-            return self.stream.memcpy_dtod(&cached, dst).w();
+            return active(&self.stream).memcpy_dtod(&cached, dst).w();
         }
-        self.stream.memcpy_htod(src, dst).w()
+        active(&self.stream).memcpy_htod(src, dst).w()
     }
 
     fn clone_htod_capture_cached<
@@ -326,7 +382,7 @@ impl CudaDevice {
         if let Some(cached) = self.cached_htod_slice(src)? {
             return Ok(cached);
         }
-        self.stream.clone_htod(src).w()
+        active(&self.stream).clone_htod(src).w()
     }
 
     fn cached_htod_slice<
@@ -362,7 +418,8 @@ impl CudaDevice {
             crate::bail!("CUDA graph capture missing cached host data");
         }
 
-        let cached = self.stream.clone_htod(src).w()?;
+        let cached = active(&self.stream).clone_htod(src).w()?;
+        sync_shared_upload()?;
         CUDA_GRAPH_HTOD_CACHE.with(|cache| {
             cache.borrow_mut().insert(key, Box::new(cached.clone()));
         });
@@ -388,8 +445,9 @@ impl CudaDevice {
         if self.cuda_graph_capture_active() {
             crate::bail!("CUDA graph capture missing cached host data");
         }
-        let cached = self.stream.clone_htod(src).w()?;
-        let p = cached.device_ptr(&self.stream).0;
+        let cached = active(&self.stream).clone_htod(src).w()?;
+        sync_shared_upload()?;
+        let p = cached.device_ptr(active(&self.stream)).0;
         CUDA_GRAPH_HTOD_CACHE.with(|cache| {
             cache.borrow_mut().insert(key, Box::new(cached));
         });
@@ -443,13 +501,60 @@ macro_rules! builder_arg {
 
 impl CudaFunc {
     pub fn builder(&self) -> cudarc::driver::LaunchArgs<'_> {
-        self.stream.launch_builder(&self.func)
+        active(&self.stream).launch_builder(&self.func)
     }
 }
 
 impl CudaDevice {
     pub fn cuda_stream(&self) -> Arc<cudarc::driver::CudaStream> {
-        self.stream.clone()
+        active(&self.stream).clone()
+    }
+
+    /// Launch `f`'s work on a side stream that starts after everything queued on the device stream so far (inside a
+    /// graph capture: a parallel branch). `f` returns the tensors to keep alive until `Fork::join`, which orders the
+    /// device stream after the branch: its outputs must live in memory allocated before the fork, and every buffer the
+    /// branch allocates must be dropped inside `f` (a later free would land on the side stream unjoined).
+    pub fn fork(&self, keep: Vec<crate::Tensor>, f: impl FnOnce() -> Result<()>) -> Result<Fork> {
+        use cudarc::driver::sys;
+        if SIDE_STREAM.with(|c| c.get()).is_some() {
+            crate::bail!("fork: nested forks are not supported");
+        }
+        let side = {
+            let mut m = SIDE_STREAMS.lock().expect("side streams poisoned");
+            match m.get(&self.id) {
+                Some(s) => *s,
+                None => {
+                    let s: &'static Arc<cudarc::driver::CudaStream> = Box::leak(Box::new(self.context.new_stream().w()?));
+                    m.insert(self.id, s);
+                    s
+                }
+            }
+        };
+        let event = || -> Result<sys::CUevent> {
+            let mut e = std::ptr::null_mut();
+            let r = unsafe { sys::cuEventCreate(&mut e, sys::CUevent_flags::CU_EVENT_DISABLE_TIMING as u32) };
+            if r != sys::CUresult::CUDA_SUCCESS {
+                crate::bail!("fork event: {r:?}");
+            }
+            Ok(e)
+        };
+        let check = |r: sys::CUresult| -> Result<()> {
+            if r != sys::CUresult::CUDA_SUCCESS {
+                crate::bail!("fork: {r:?}");
+            }
+            Ok(())
+        };
+        let start = event()?;
+        check(unsafe { sys::cuEventRecord(start, self.stream.cu_stream()) })?;
+        check(unsafe { sys::cuStreamWaitEvent(side.cu_stream(), start, 0) })?;
+        unsafe { sys::cuEventDestroy_v2(start) };
+        SIDE_STREAM.with(|c| c.set(Some(side)));
+        let r = f();
+        SIDE_STREAM.with(|c| c.set(None));
+        let done = event()?;
+        check(unsafe { sys::cuEventRecord(done, side.cu_stream()) })?;
+        let fork = Fork { main: self.stream.clone(), done, keep };
+        r.map(|()| fork)
     }
 
     /// When turned on, all cuda tensors **created after calling this function** will

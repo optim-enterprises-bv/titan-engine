@@ -276,6 +276,9 @@ impl GatedDeltaNet {
         let (batch_size, seq_len, _) = x.dims3()?;
         let dtype = x.dtype();
         let d = &self.dims;
+        let mut z_fork: Option<Tensor> = None;
+        #[cfg(feature = "cuda")]
+        let mut z_join: Option<candle_core::cuda::Fork> = None;
         // (conv input, z, per-row (b, a)): b and a feed the recurrence one row at a time
         let (mixed_qkv, z, ba) = match &self.input_proj {
             GdnInputProjection::Split {
@@ -284,9 +287,28 @@ impl GatedDeltaNet {
                 in_proj_b,
                 in_proj_a,
             } => {
-                // one quantization of the rows for all four projections
-                let [qkv, z, b, a] = <[Tensor; 4]>::try_from((mm.many)(&[in_proj_qkv, in_proj_z, in_proj_b, in_proj_a], x)?)
-                    .map_err(|_| candle_core::Error::msg("GDN decode rows: four input projections expected"))?;
+                // z feeds only the gated norm: on CUDA it runs on a parallel branch beside the conv and recurrence
+                #[cfg(feature = "cuda")]
+                if let candle_core::Device::Cuda(dev) = x.device() {
+                    // every element is written by the branch before the join
+                    let zb = unsafe { Tensor::empty((batch_size, seq_len, d.num_v_heads * d.head_v_dim), x.dtype(), x.device())? };
+                    z_join = Some(dev.fork(vec![x.clone(), zb.clone()], || zb.slice_set(&(mm.lin)(in_proj_z, x)?, 0, 0))?);
+                    z_fork = Some(zb);
+                }
+                let (qkv, z, b, a) = match z_fork {
+                    Some(zb) => {
+                        let [qkv, b, a] = <[Tensor; 3]>::try_from((mm.many)(&[in_proj_qkv, in_proj_b, in_proj_a], x)?)
+                            .map_err(|_| candle_core::Error::msg("GDN decode rows: three input projections expected"))?;
+                        (qkv, zb, b, a)
+                    }
+                    None => {
+                        // one quantization of the rows for all four projections
+                        let [qkv, z, b, a] =
+                            <[Tensor; 4]>::try_from((mm.many)(&[in_proj_qkv, in_proj_z, in_proj_b, in_proj_a], x)?)
+                                .map_err(|_| candle_core::Error::msg("GDN decode rows: four input projections expected"))?;
+                        (qkv, z, b, a)
+                    }
+                };
                 let gate = |y: Tensor, r: usize| -> Result<Tensor> {
                     y.reshape((batch_size, seq_len, d.num_v_heads))?.narrow(1, r, 1)?.to_dtype(dtype)
                 };
@@ -361,6 +383,10 @@ impl GatedDeltaNet {
             on_row(r, cache, row)?;
         }
         let y = Tensor::cat(&ys, 1)?;
+        #[cfg(feature = "cuda")]
+        if let Some(j) = z_join {
+            j.join()?;
+        }
         self.finish_forward_with(y, z, batch_size, seq_len, lin)
     }
 

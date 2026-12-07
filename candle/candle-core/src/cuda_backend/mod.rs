@@ -21,7 +21,7 @@ mod error;
 #[cfg(not(feature = "cublas"))]
 pub mod oxide_gemm;
 mod utils;
-pub use device::{CudaDevice, DeviceId, InfoBuf};
+pub use device::{CudaDevice, DeviceId, Fork, InfoBuf};
 pub use error::{CudaError, WrapErr};
 pub use utils::{Map1, Map1Any, Map2, Map2Any, Map2InPlace, Map3, S};
 
