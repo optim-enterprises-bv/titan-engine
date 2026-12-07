@@ -3159,7 +3159,11 @@ impl ModelWeights {
             // a decode step carrying staged speculative tokens
             if self.hc_head.is_some() {
                 #[cfg(feature = "cuda")]
-                if self.device.is_cuda() && self.mapper.as_ref().is_none_or(|m| m.get_unique_devices().len() == 1) && !ctx.is_paged() {
+                if self.device.is_cuda()
+                    && self.mapper.as_ref().is_none_or(|m| m.get_unique_devices().len() == 1)
+                    && !ctx.is_paged()
+                    && self.layers.iter().all(|l| !matches!(&l.ffn, Ffn::Moe(m) if !m.experts.graph_capturable()))
+                {
                     return self.forward_verify_hc_graphed(input_ids, ctx);
                 }
                 return self.forward_verify_hc(input_ids, ctx);
@@ -3734,86 +3738,124 @@ impl ModelWeights {
         let mut x = q4x::hc_init(&x0, *hc)?;
         let mut hybrid_cache = self.cache.hybrid();
         let mut gdn_replay = Vec::new();
-        for (i, layer) in self.layers.iter().enumerate() {
-            let (hc_attn, hc_ffn) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
-            if let Some(ple) = &layer.ple {
+        let n_layers = self.layers.len();
+        let ffn_tail = |layer: &DecoderLayer, x: &Tensor, h: &Tensor, inject: &Tensor| -> Result<Tensor> {
+            let (_, hc_ffn) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+            let x = q4x::hc_combine(x, h, inject)?;
+            let (h, inject) = hc_ffn.mix(&x)?;
+            let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
+            q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))
+        };
+        // one graph per span: the pending attention layer's FFN tail, the GDN layers up to the next attention layer and
+        // that layer's input mix; the attention itself (QSA selection, KV append) and PLE run between the spans
+        let mut post: Option<(usize, Tensor, Tensor)> = None;
+        let mut i = 0usize;
+        while i < n_layers {
+            if let Some(ple) = &self.layers[i].ple {
+                if let Some((a, h, inject)) = post.take() {
+                    x = g.run(SegKey { tag: "q4v.attn.post", layer: a, extra: vec![n as u64] }, &[&x, &h, &inject], |ins| {
+                        Ok(vec![ffn_tail(&self.layers[a], &ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
+                    })?
+                    .remove(0);
+                }
                 x = ple.forward(&x, &ids_host, slot, start)?.contiguous()?;
             }
-            let ffn_tail = |x: &Tensor, h: &Tensor, inject: &Tensor| -> Result<Tensor> {
-                let x = q4x::hc_combine(x, h, inject)?;
-                let (h, inject) = hc_ffn.mix(&x)?;
-                let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
-                q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))
-            };
-            // a tiered MoE that reads routing ids on the host (tracing, fully resident) runs outside the graph
-            let ffn_in_graph = match &layer.ffn {
-                Ffn::Moe(m) => m.experts.graph_capturable(),
-                _ => true,
-            };
-            match (&layer.mixer, hybrid_cache.get_mut(i)) {
-                (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
-                    // allocated here, never inside a capture: the graph addresses it
-                    let (spare_conv, spare_rec) = self.gdn_spare(i, &pool.conv_state_row(slot)?, &pool.recurrent_state_row(slot)?)?;
-                    let key = SegKey {
-                        tag: if ffn_in_graph { "q4v.gdn" } else { "q4v.gdn.mix" },
-                        layer: i,
-                        extra: vec![n as u64, slot as u64, dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?, dptr(&spare_rec)?],
-                    };
-                    let outs = g.run(key, &[&x], |ins| {
-                        let (h, inject) = hc_attn.mix(&ins[0])?;
-                        let h = to_dtype_narrowed(&h.to_dtype(out_dtype)?, self.gdn_dtype)?;
-                        // after the call: the spare holds the state after row 0, the pool after the last row
-                        let mut gdn_cache = GdnLayerCache { conv_state: pool.conv_state_row(slot)?, recurrent_state: pool.recurrent_state_row(slot)? };
-                        let mut rows = Vec::new();
-                        let mut keep = |r: usize, _: &mut GdnLayerCache, inputs: DecodeRowInputs| -> Result<()> {
-                            if r > 0 {
-                                rows.push(inputs);
-                            }
-                            Ok(())
-                        };
-                        let out = if n > 1 {
-                            let mut spare = GdnLayerCache { conv_state: spare_conv.clone(), recurrent_state: spare_rec.clone() };
-                            gdn.forward_decode_rows_split(&h, &mut gdn_cache, &mut spare, &VERIFY_MATMULS, &mut keep)?
-                        } else {
-                            gdn.forward_decode_rows(&h, &mut gdn_cache, &VERIFY_MATMULS, &mut keep)?
-                        };
-                        let inject = inject.expect("layer mixers inject");
-                        let mut o = if ffn_in_graph {
-                            vec![ffn_tail(&ins[0], &out.to_dtype(DType::F32)?, &inject)?]
-                        } else {
-                            vec![out.to_dtype(DType::F32)?, inject]
-                        };
-                        for r in rows {
-                            o.extend([r.mixed_qkv, r.b, r.a]);
-                        }
-                        Ok(o)
-                    })?;
-                    let lead = if ffn_in_graph { 1 } else { 2 };
-                    x = if ffn_in_graph { outs[0].clone() } else { ffn_tail(&x, &outs[0], &outs[1])? };
-                    let rows = outs[lead..].chunks(3).map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() }).collect();
-                    gdn_replay.push((i, gdn.state_step(self.gdn_dtype), rows));
+            let mut j = i;
+            let mut ends_attn = false;
+            while j < n_layers {
+                if j > i && self.layers[j].ple.is_some() {
+                    break;
                 }
-                (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
-                    let pre = g.run(SegKey { tag: "q4v.attn.pre", layer: i, extra: vec![n as u64] }, &[&x], |ins| {
-                        let (h, inject) = hc_attn.mix(&ins[0])?;
-                        Ok(vec![h.to_dtype(out_dtype)?, inject.expect("layer mixers inject")])
-                    })?;
-                    let sel = match &layer.qsa {
-                        Some(qsa) => qsa.select(&pre[0], slot, start)?,
-                        None => None,
-                    };
-                    let h = attn.forward_decode_rows_sel(&pre[0], kv_cache, &rows_positions, Some(flash_params), sel.as_ref())?.contiguous()?;
-                    x = if ffn_in_graph {
-                        g.run(SegKey { tag: "q4v.attn.post", layer: i, extra: vec![n as u64] }, &[&x, &h, &pre[1]], |ins| {
-                            Ok(vec![ffn_tail(&ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
-                        })?
-                        .remove(0)
-                    } else {
-                        ffn_tail(&x, &h.to_dtype(DType::F32)?, &pre[1])?
-                    };
+                j += 1;
+                if matches!(self.layers[j - 1].mixer, Mixer::Attention(_)) {
+                    ends_attn = true;
+                    break;
                 }
-                _ => candle_core::bail!("qwen4exp: layer {i} cache kind does not match its mixer"),
             }
+            // GDN pool rows and spares of the span, allocated here, never inside a capture
+            let mut gdn_rows = Vec::new();
+            let mut extra = vec![n as u64, slot as u64, post.as_ref().map_or(u64::MAX, |p| p.0 as u64), j as u64];
+            for l in i..j {
+                if let (Mixer::Linear(_), Some(HybridLayerCache::Recurrent(pool))) = (&self.layers[l].mixer, hybrid_cache.get_mut(l)) {
+                    let cache = GdnLayerCache { conv_state: pool.conv_state_row(slot)?, recurrent_state: pool.recurrent_state_row(slot)? };
+                    let (spare_conv, spare_rec) = self.gdn_spare(l, &cache.conv_state, &cache.recurrent_state)?;
+                    extra.extend([dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?, dptr(&spare_rec)?]);
+                    gdn_rows.push((l, cache, spare_conv, spare_rec));
+                }
+            }
+            let mut inputs = vec![&x];
+            if let Some((_, h, inject)) = &post {
+                inputs.extend([h, inject]);
+            }
+            let post_layer = post.as_ref().map(|p| p.0);
+            let outs = g.run(SegKey { tag: "q4v.span", layer: i, extra }, &inputs, |ins| {
+                let mut x = ins[0].clone();
+                if let Some(a) = post_layer {
+                    x = ffn_tail(&self.layers[a], &x, &ins[1].to_dtype(DType::F32)?, &ins[2])?;
+                }
+                let mut replay = Vec::new();
+                for (l, cache, spare_conv, spare_rec) in &gdn_rows {
+                    let layer = &self.layers[*l];
+                    let Mixer::Linear(gdn) = &layer.mixer else { unreachable!("gdn_rows holds GDN layers") };
+                    let (hc_attn, _) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+                    let (h, inject) = hc_attn.mix(&x)?;
+                    let h = to_dtype_narrowed(&h.to_dtype(out_dtype)?, self.gdn_dtype)?;
+                    // after the call: the spare holds the state after row 0, the pool after the last row
+                    let mut gdn_cache = cache.clone();
+                    let mut keep = |r: usize, _: &mut GdnLayerCache, inputs: DecodeRowInputs| -> Result<()> {
+                        if r > 0 {
+                            replay.extend([inputs.mixed_qkv, inputs.b, inputs.a]);
+                        }
+                        Ok(())
+                    };
+                    let out = if n > 1 {
+                        let mut spare = GdnLayerCache { conv_state: spare_conv.clone(), recurrent_state: spare_rec.clone() };
+                        gdn.forward_decode_rows_split(&h, &mut gdn_cache, &mut spare, &VERIFY_MATMULS, &mut keep)?
+                    } else {
+                        gdn.forward_decode_rows(&h, &mut gdn_cache, &VERIFY_MATMULS, &mut keep)?
+                    };
+                    x = ffn_tail(layer, &x, &out.to_dtype(DType::F32)?, &inject.expect("layer mixers inject"))?;
+                }
+                let mut o = vec![x.clone()];
+                o.extend(replay);
+                if ends_attn {
+                    let (hc_attn, _) = self.layers[j - 1].hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+                    let (h, inject) = hc_attn.mix(&x)?;
+                    o.extend([h.to_dtype(out_dtype)?, inject.expect("layer mixers inject")]);
+                }
+                Ok(o)
+            })?;
+            x = outs[0].clone();
+            let per_layer = 3 * n.saturating_sub(1);
+            for (k, (l, ..)) in gdn_rows.iter().enumerate() {
+                let Mixer::Linear(gdn) = &self.layers[*l].mixer else { unreachable!("gdn_rows holds GDN layers") };
+                let rows = outs[1 + k * per_layer..1 + (k + 1) * per_layer]
+                    .chunks(3)
+                    .map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() })
+                    .collect();
+                gdn_replay.push((*l, gdn.state_step(self.gdn_dtype), rows));
+            }
+            post = None;
+            if ends_attn {
+                let a = j - 1;
+                let (pre_h, inject) = (&outs[outs.len() - 2], &outs[outs.len() - 1]);
+                let (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) = (&self.layers[a].mixer, hybrid_cache.get_mut(a)) else {
+                    candle_core::bail!("qwen4exp: layer {a} cache kind does not match its mixer");
+                };
+                let sel = match &self.layers[a].qsa {
+                    Some(qsa) => qsa.select(pre_h, slot, start)?,
+                    None => None,
+                };
+                let h = attn.forward_decode_rows_sel(pre_h, kv_cache, &rows_positions, Some(flash_params), sel.as_ref())?.contiguous()?;
+                post = Some((a, h, inject.clone()));
+            }
+            i = j;
+        }
+        if let Some((a, h, inject)) = post.take() {
+            x = g.run(SegKey { tag: "q4v.attn.post", layer: a, extra: vec![n as u64] }, &[&x, &h, &inject], |ins| {
+                Ok(vec![ffn_tail(&self.layers[a], &ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
+            })?
+            .remove(0);
         }
         drop(hybrid_cache);
         static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
