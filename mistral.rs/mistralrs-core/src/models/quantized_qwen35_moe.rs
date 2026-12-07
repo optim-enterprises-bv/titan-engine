@@ -1141,15 +1141,18 @@ impl MoeBlock {
             let flat = xs.reshape((n, hidden))?.to_dtype(DType::F32)?;
             // every element is written by the branch before the join
             let sh = unsafe { Tensor::empty((n, hidden), DType::F32, xs.device())? };
-            let fork = dev.fork(vec![flat.clone(), sh.clone()], || sh.slice_set(&self.shared_rows(&flat)?, 0, 0))?;
+            let logits = unsafe { Tensor::empty((n, self.shared.gate_inp.dim(1)?), DType::F32, xs.device())? };
+            let fork = dev.fork(vec![flat.clone(), sh.clone(), logits.clone()], || {
+                logits.slice_set(&flat.matmul(&self.shared.gate_inp)?, 0, 0)?;
+                sh.slice_set(&self.shared_rows(&flat)?, 0, 0)
+            })?;
             let routed = (|| -> Result<_> {
                 let topk = self.route_logits(&self.router.forward(&flat)?)?;
-                let logits = flat.matmul(&self.shared.gate_inp)?;
                 let routed = self.experts.forward(&flat.reshape((n, 1, hidden))?, &topk.indices)?;
-                Ok((topk, logits, routed))
+                Ok((topk, routed))
             })();
             fork.join()?;
-            let (topk, logits, routed) = routed?;
+            let (topk, routed) = routed?;
             return self.finish_rows(&flat, &routed, &topk.values, &logits, dtype, Some(sh));
         }
         let (flat, topk, logits) = self.route_rows(xs)?;
