@@ -49,6 +49,12 @@ fn linear(q: candle_core::quantized::QTensor) -> Result<Arc<dyn QuantMethod>> {
     Ok(Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf { q_weight: Arc::new(q), b: None })?))
 }
 
+/// A BF16/F32 file tensor requantized to Q8_0 (the decode matvec reads a quarter of the f32 bytes).
+fn linear_q8<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, name: &str, device: &Device) -> Result<Arc<dyn QuantMethod>> {
+    let w = ct.tensor(name, &Device::Cpu)?.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
+    linear(candle_core::quantized::QTensor::quantize_onto(&w, GgmlDType::Q8_0, device)?)
+}
+
 fn f32_tensor<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, name: &str, device: &Device) -> Result<Tensor> {
     ct.tensor(name, device)?.dequantize(device)?.to_dtype(DType::F32)
 }
@@ -512,8 +518,8 @@ impl Ple {
             multipliers,
             offsets,
             vocab,
-            key: linear(ct.tensor(&p("ple_key.weight"), device)?)?,
-            value: linear(ct.tensor(&p("ple_value.weight"), device)?)?,
+            key: linear_q8(ct, &p("ple_key.weight"), device)?,
+            value: linear_q8(ct, &p("ple_value.weight"), device)?,
             norm_key: f32_tensor(ct, &p("ple_norm_key.weight"), device)?.flatten_all()?,
             norm_query: f32_tensor(ct, &p("ple_norm_query.weight"), device)?.flatten_all()?,
             norm_conv: f32_tensor(ct, &p("ple_norm_conv.weight"), device)?.flatten_all()?,

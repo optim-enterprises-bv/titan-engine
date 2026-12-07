@@ -815,10 +815,8 @@ impl FullAttention {
             return y.transpose(1, 2)?.reshape((b_sz, n, ()));
         }
         let past = k.dim(2)? - n;
-        // rows from `first` on (their key counts at or above the flash-decode threshold) share one
-        // flash-decode call; each still equals its decode step (the kernel is row-exact)
-        // verification is not row-exact: every row on the one flash call, which reads the cache once
-        let min_kv = (n > 1).then_some(1);
+        // every row on the one flash call at any key count (it reads the fp8 cache without widening it)
+        let min_kv = Some(1);
         let first = crate::attention::flash_decode_first_row(q, &k, &v, past, n, &self.sdpa_params, min_kv);
         let mut ys = (0..first)
             .map(|r| {
@@ -4184,11 +4182,8 @@ impl ModelWeights {
         };
         let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
         let h = mtp.attn_norm.forward(&x)?;
-        // catch-up over accepted tokens (2..=MTP_CATCHUP_MAX_ROWS rows, not a prompt chunk) at or above the
-        // flash-decode threshold: the rows path instead of the masked eager attention; a draft only steers acceptance
-        let h = if (2..=MTP_CATCHUP_MAX_ROWS).contains(&m)
-            && crate::attention::flash_decode_min_kv().is_some_and(|t| past[0] + m >= t)
-        {
+        // drafts and catch-up rows (not a prompt chunk): the rows path instead of the masked eager attention
+        let h = if m <= MTP_CATCHUP_MAX_ROWS && self.device.is_cuda() {
             mtp.attn.forward_decode_rows(&h, kv, &positions, None)?
         } else {
             mtp.attn.forward_eager(&h, &mask, kv, &positions, None)?
@@ -4220,6 +4215,10 @@ impl ModelWeights {
     /// that flash-prefill takes gets the placeholder mask, catch-up rows past the flash-decode threshold the rows path).
     fn mtp_attend(&self, mtp: &MtpBlock, kv: &mut KvCache, tokens: &Tensor, h: &Tensor, start: usize) -> Result<Tensor> {
         let m = tokens.dim(1)?;
+        let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
+        if m <= MTP_CATCHUP_MAX_ROWS && self.device.is_cuda() {
+            return mtp.attn.forward_decode_rows(h, kv, &positions, None);
+        }
         let past = [kv.current_seq_len()];
         let past: &[usize] = &past;
         let mask = if m > MTP_CATCHUP_MAX_ROWS && crate::attention::flash_prefill_wanted(m, past[0] + m) {
@@ -4227,12 +4226,7 @@ impl ModelWeights {
         } else {
             CausalMasker.make_causal_mask(tokens, &past as &dyn PastKvLenCache, self.dtype, &CausalMaskConfig::default())?
         };
-        let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
-        if (2..=MTP_CATCHUP_MAX_ROWS).contains(&m) && crate::attention::flash_decode_min_kv().is_some_and(|t| past[0] + m >= t) {
-            mtp.attn.forward_decode_rows(h, kv, &positions, None)
-        } else {
-            mtp.attn.forward_eager(h, &mask, kv, &positions, None)
-        }
+        mtp.attn.forward_eager(h, &mask, kv, &positions, None)
     }
 
     /// qwen4exp `mtp_forward`: `h_prev` `(m, hc * hidden)` are trunk (or previous MTP step) streams; returns the last
