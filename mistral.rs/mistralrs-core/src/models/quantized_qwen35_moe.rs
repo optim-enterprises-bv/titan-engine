@@ -3234,6 +3234,7 @@ impl ModelWeights {
             if self.hc_head.is_some() {
                 #[cfg(feature = "cuda")]
                 if self.device.is_cuda()
+                    && self.dflash.is_none()
                     && self.mapper.as_ref().is_none_or(|m| m.get_unique_devices().len() == 1)
                     && !ctx.is_paged()
                     && self.layers.iter().all(|l| !matches!(&l.ffn, Ffn::Moe(m) if !m.experts.graph_capturable()))
@@ -3466,6 +3467,10 @@ impl ModelWeights {
                 x = ple.forward(&x, &ids_host, slot, pos)?;
             }
             let (h, inject) = hc_attn.mix(&x)?;
+            // a DFlash tap of layer i - 1 is layer i's mixed block input, what the drafter was trained on
+            if i > 0 {
+                self.tap(i - 1, &h)?;
+            }
             let h = h.to_dtype(out_dtype)?;
             let sel = match &layer.qsa {
                 Some(qsa) => qsa.select(&h, slot, pos)?,
@@ -3478,6 +3483,12 @@ impl ModelWeights {
             x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
         }
         drop(hybrid_cache);
+        if let Some(d) = &self.dflash {
+            match recurrent_metadata.state_indices_host().filter(|h| h.len() == 1) {
+                Some(_) => d.finish_pass(slot, pos, true)?,
+                None => d.discard(),
+            }
+        }
         let x = x.to_device(&self.device)?;
         if self.mtp.is_some() {
             // the MTP head reads the streams before the final mixer
@@ -3732,6 +3743,9 @@ impl ModelWeights {
                 x = ple.forward(&x, &ids_host, slot, start)?;
             }
             let (h, inject) = hc_attn.mix(&x)?;
+            if i > 0 {
+                self.tap(i - 1, &h)?;
+            }
             let h = h.to_dtype(out_dtype)?;
             let sel = match &layer.qsa {
                 Some(qsa) => qsa.select(&h, slot, start)?,
@@ -3779,6 +3793,9 @@ impl ModelWeights {
             x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
         }
         drop(hybrid_cache);
+        if let Some(d) = &self.dflash {
+            d.finish_pass(slot, start, false)?;
+        }
         let x = x.to_device(&self.device)?;
         let (out, _) = head.mix(&x)?;
         let logits = lin_rows(&self.output, &out.to_dtype(out_dtype)?.contiguous()?)?;
