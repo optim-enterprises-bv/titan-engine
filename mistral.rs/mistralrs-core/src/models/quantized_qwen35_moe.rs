@@ -1547,6 +1547,8 @@ pub struct ModelWeights {
     hc_head: Option<(HcMix, usize)>,
     ub_probe: Option<super::ubtree_probe::UbProbe>,
     dflash: Option<super::qwen35_dflash::QwenDFlash>,
+    /// The LM head's first `DRAFT_VOCAB` rows for DFlash drafts
+    dflash_head: Option<Arc<dyn QuantMethod>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -3066,6 +3068,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             });
         }
 
+        // DFlash drafts score the MTP draft head's vocabulary prefix
+        let dflash_head = if mistralrs_quant::titan_cfg::var("TITAN_DFLASH").is_ok() { load_draft_head(&mut ct, &prism, device)? } else { None };
         let mtp = if nextn > 0 && mtp_draft_len() > 0 {
             if nextn > 1 {
                 tracing::warn!("{arch}: {nextn} nextn blocks, using the first only");
@@ -3172,6 +3176,7 @@ impl ModelConfig::FromGGUF for ModelWeights {
             hc_head,
             ub_probe: None,
             dflash: None,
+            dflash_head,
         };
         let n_layers = model.layers.len();
         let embed = |ids: &Tensor| model.tok_embeddings.forward(ids, &model.device);
@@ -5614,7 +5619,7 @@ impl ModelWeights {
             let t0 = std::time::Instant::now();
             let room = self.max_seq_len.saturating_sub(pos_c + 2);
             let embed = |ids: &Tensor| self.tok_embeddings.forward(ids, &self.device);
-            let drafts = d.propose(slot, toks, pos_c, max_len.min(room), &embed, self.output.as_ref())?;
+            let drafts = d.propose(slot, toks, pos_c, max_len.min(room), &embed, self.dflash_head.as_ref().unwrap_or(&self.output).as_ref())?;
             self.spec.lock().expect("spec state poisoned").stats.draft_time += t0.elapsed();
             return Ok(drafts);
         }

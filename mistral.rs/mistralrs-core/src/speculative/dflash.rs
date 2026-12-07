@@ -4001,7 +4001,7 @@ impl DFlashDraftModel {
         let anchors = buffers.anchors.as_detached_tensor();
         match key.selector_mode {
             DFlashSelectorMode::Disabled => Ok(DFlashCudaGraphOutput {
-                tokens: logits.argmax(D::Minus1)?.contiguous()?,
+                tokens: crate::titan_argmax::argmax_last(&logits)?,
                 candidate_ids: None,
                 candidate_probs: None,
             }),
@@ -4079,7 +4079,7 @@ impl DFlashDraftModel {
     ) -> Result<Vec<Vec<u32>>> {
         match &self.selector {
             Some(selector) => selector.select_greedy_batch(hidden, logits, anchors),
-            None => logits.argmax(D::Minus1)?.to_vec2::<u32>(),
+            None => crate::titan_argmax::argmax_last(logits)?.to_vec2::<u32>(),
         }
     }
 
@@ -4156,7 +4156,7 @@ impl DFlashDraftModel {
 
         let tokens_per_seq = match &self.selector {
             Some(selector) => selector.select_greedy_batch(hidden, &logits, anchors)?,
-            None => logits.argmax(D::Minus1)?.to_vec2::<u32>()?,
+            None => crate::titan_argmax::argmax_last(&logits)?.to_vec2::<u32>()?,
         };
         Ok(DFlashProposalBatch::Tokens(tokens_per_seq))
     }

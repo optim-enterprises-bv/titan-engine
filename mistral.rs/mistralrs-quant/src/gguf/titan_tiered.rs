@@ -46,7 +46,7 @@ const MOE_MODULE: &str = "mmvq_moe_oxide";
 /// Largest batch (tokens) of the mmvq-moe kernels: one warp per token.
 const MMVQ_MOE_MAX_BATCH: usize = 8;
 /// Fewest rows (a verify window) whose experts run as one grouped tensor-core MMQ; fewer stay on the GEMV.
-const GROUPED_MIN_BATCH: usize = 4;
+const GROUPED_MIN_BATCH: usize = 6;
 const MATRIX_ROW_PADDING: usize = 512;
 const Q8_1_BLOCK_BYTES: usize = 36;
 /// Slot-map value for an expert not resident on the GPU; the kernels skip it.
