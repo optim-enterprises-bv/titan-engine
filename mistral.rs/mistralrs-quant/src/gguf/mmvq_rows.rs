@@ -207,9 +207,12 @@ __device__ __forceinline__ unsigned ld4(const unsigned char* p) {
 // out[c * nrows + r] = sum_k w[r, k] * y[c, k] for c < cols <= 8: a block takes 16 weight rows, its warps split the
 // Q8_0 blocks of K, each block one int8 m16n8k32 MMA (16 rows x 8 columns x 32 values) scaled by both block scales
 extern "C" __global__ void __launch_bounds__(MMA_WARPS * 32) titan_q8_0_mma8(const unsigned char* __restrict__ w,
-        const unsigned char* __restrict__ y, float* __restrict__ out, int nrows, int k, int cols, int stride_y, int kchunk) {
+        const unsigned char* __restrict__ y, float* __restrict__ out, int nrows, int k, int cols, int stride_y, int kchunk,
+        int own) {
     const int lane = threadIdx.x & 31, wi = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
-    const int row0 = blockIdx.x * 16, nb = k / 32;
+    // own: K too short to split over the warps, each warp takes its own 16 rows (a block 64) over all of K
+    const int row0 = own ? (blockIdx.x * MMA_WARPS + wi) * 16 : blockIdx.x * 16, nb = k / 32;
+    if (own && row0 >= nrows) return;
     const unsigned char* yc = y + (size_t)min(g, cols - 1) * stride_y * 36;
     const unsigned char* y0 = y + (size_t)min(2 * t, cols - 1) * stride_y * 36;
     const unsigned char* y1 = y + (size_t)min(2 * t + 1, cols - 1) * stride_y * 36;
@@ -218,7 +221,7 @@ extern "C" __global__ void __launch_bounds__(MMA_WARPS * 32) titan_q8_0_mma8(con
     // a warp stages 4 consecutive Q8_0 blocks of its 16 rows (136 bytes a row, 4-byte aligned) with word loads
     __shared__ unsigned stage[MMA_WARPS][16][34];
     const int g1 = min(nb, (int)(blockIdx.y + 1) * kchunk) / 4;
-    for (int gi = blockIdx.y * kchunk / 4 + wi; gi < g1; gi += MMA_WARPS) {
+    for (int gi = own ? 0 : blockIdx.y * kchunk / 4 + wi; gi < g1; gi += own ? 1 : MMA_WARPS) {
         const int b0 = gi * 4;
 #pragma unroll
         for (int i = lane; i < 16 * 34; i += 32) {
@@ -248,16 +251,18 @@ extern "C" __global__ void __launch_bounds__(MMA_WARPS * 32) titan_q8_0_mma8(con
         }
         __syncwarp();
     }
-    __shared__ float sh[MMA_WARPS][32][4];
-    sh[wi][lane][0] = acc0; sh[wi][lane][1] = acc1; sh[wi][lane][2] = acc2; sh[wi][lane][3] = acc3;
-    __syncthreads();
-    if (wi != 0) return;
-    float s[4];
+    float s[4] = {acc0, acc1, acc2, acc3};
+    if (!own) {
+        __shared__ float sh[MMA_WARPS][32][4];
+        sh[wi][lane][0] = acc0; sh[wi][lane][1] = acc1; sh[wi][lane][2] = acc2; sh[wi][lane][3] = acc3;
+        __syncthreads();
+        if (wi != 0) return;
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        s[i] = sh[0][lane][i];
+        for (int i = 0; i < 4; ++i) {
+            s[i] = sh[0][lane][i];
 #pragma unroll
-        for (int j = 1; j < MMA_WARPS; ++j) s[i] += sh[j][lane][i];
+            for (int j = 1; j < MMA_WARPS; ++j) s[i] += sh[j][lane][i];
+        }
     }
     const int ra = row0 + g, rb = row0 + g + 8;
     // K split over gridDim.y blocks: each adds its part into the zeroed output
@@ -323,10 +328,12 @@ pub fn q8_0_mma_rows(w: &QTensor, x: &Q8Rows) -> Result<Tensor> {
     // enough blocks to cover the SMs a few times over: short-N weights split their K, each part at least a few
     // MMA steps per warp
     let (tiles, nb) = (nrows.div_ceil(MMA_ROWS), ncols / 32);
+    let own = nb / MMA_STAGE_BLOCKS < MMA_WARPS;
     let max_split = (nb / (MMA_WARPS * MMA_MIN_STEPS)).max(1);
-    let split = MMA_TARGET_BLOCKS.div_ceil(tiles).clamp(1, max_split);
+    let split = if own { 1 } else { MMA_TARGET_BLOCKS.div_ceil(tiles).clamp(1, max_split) };
     let kchunk = nb.div_ceil(split).next_multiple_of(MMA_STAGE_BLOCKS);
     let split = nb.div_ceil(kchunk);
+    let tiles = if own { tiles.div_ceil(MMA_WARPS) } else { tiles };
     let mut out = if split > 1 { dev.alloc_zeros::<f32>(nrows * x.rows)? } else { unsafe { dev.alloc::<f32>(nrows * x.rows)? } };
     {
         let (s_ptr, _sg) = slice_ptr_on_stream(&x.scratch, 0, &stream);
@@ -334,8 +341,8 @@ pub fn q8_0_mma_rows(w: &QTensor, x: &Q8Rows) -> Result<Tensor> {
         let (w_addr, s_addr, o_addr) = (w_ptr as u64, s_ptr as u64, o_ptr as u64);
         let (n32, k32, c32) = (nrows as i32, ncols as i32, x.rows as i32);
         let mut b = stream.launch_builder(&f);
-        let kc32 = kchunk as i32;
-        b.arg(&w_addr).arg(&s_addr).arg(&o_addr).arg(&n32).arg(&k32).arg(&c32).arg(&stride_y).arg(&kc32);
+        let (kc32, own32) = (kchunk as i32, own as i32);
+        b.arg(&w_addr).arg(&s_addr).arg(&o_addr).arg(&n32).arg(&k32).arg(&c32).arg(&stride_y).arg(&kc32).arg(&own32);
         let cfg = LaunchConfig { grid_dim: (tiles as u32, split as u32, 1), block_dim: (MMA_THREADS, 1, 1), shared_mem_bytes: 0 };
         unsafe { b.launch(cfg) }.w()?;
     }
