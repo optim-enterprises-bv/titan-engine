@@ -47,7 +47,7 @@ const MOE_MODULE: &str = "mmvq_moe_oxide";
 const MMVQ_MOE_MAX_BATCH: usize = 8;
 /// Fewest rows (a verify window) whose experts run as one grouped tensor-core MMQ; fewer stay on the GEMV.
 /// Rows from which a verify window's NVFP4 experts take the grouped kernel (`titan_nvfp4_grouped`).
-const NV_GROUPED_MIN_BATCH: usize = 6;
+const NV_GROUPED_MIN_BATCH: usize = 4;
 const GROUPED_MIN_BATCH: usize = 8;
 const MATRIX_ROW_PADDING: usize = 512;
 const Q8_1_BLOCK_BYTES: usize = 36;
