@@ -156,6 +156,16 @@ pub mod kernels {
         scatter_rows(hdr, rows, out, n, max_rows, false, hdr, core::ptr::null_mut(), 0);
     }
 
+    /// `*addrs[i] = vals[i]` (u32) for i < n, the pairs read from host-pinned memory: a boundary's expert slot-map
+    /// entries in one launch.
+    #[kernel]
+    pub unsafe fn db_put_u32(addrs: *const u64, vals: *const u32, n: u32) {
+        let i = thread::blockIdx_x() * thread::blockDim_x() + thread::threadIdx_x();
+        if i < n {
+            *(*addrs.add(i as usize) as *mut u32) = *vals.add(i as usize);
+        }
+    }
+
     /// `db_wait` then `db_scatter` in one launch: thread 0 of every block spins, then the blocks copy the rows.
     #[kernel]
     pub unsafe fn db_collect(dev_seq: *const u32, host_ctl: *mut u32, timeout_ns: u64, hdr: *const u32, rows: *const u32, out: *mut u32, n: u32, max_rows: u32) {

@@ -188,9 +188,23 @@ fn q1_0_plain_typed<T: candle_core::cuda_backend::CudaDType + candle_core::cuda:
 }
 
 /// What a Q1_0 activation workspace currently holds: the quantization of this exact input
-/// (tensor id, dtype, offset, shape). Tensor ids are never reused and activations are not mutated
-/// in place, so consecutive projections of one input (Q/K/V, gate/up) quantize it only once.
-pub(crate) type Q1Tag = (candle_core::TensorId, DType, usize, Vec<usize>);
+/// (tensor id, dtype, offset, shape, replay epoch). Tensor ids are never reused and eager activations are not
+/// mutated in place, so consecutive projections of one input (Q/K/V, gate/up) quantize it only once. A CUDA graph
+/// replay breaks both: it rewrites its output tensors in place and the workspaces behind the host's back, so
+/// every replay starts a new epoch.
+pub(crate) type Q1Tag = (candle_core::TensorId, DType, usize, Vec<usize>, u64);
+
+static REPLAY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// A CUDA graph was launched: no workspace tag from before it still describes its slot.
+pub fn graph_replayed() {
+    REPLAY_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The tag of `xs` (as `dtype` at `offset`) in the current replay epoch.
+pub(crate) fn q1_tag(xs: &Tensor, dtype: DType, offset: usize) -> Q1Tag {
+    (xs.id(), dtype, offset, xs.dims().to_vec(), REPLAY_EPOCH.load(std::sync::atomic::Ordering::Relaxed))
+}
 
 pub(crate) struct Q1Workspace {
     pub(crate) slice: CudaSlice<u8>,
@@ -246,7 +260,7 @@ fn q1_0_plain(w: &QTensor, xs: &Tensor, dev: &CudaDevice, nrows: usize, k: usize
     let k_padded = pad(k, MATRIX_ROW_PADDING);
     let scratch_bytes = b_size * (k_padded / Q8_1_BLOCK_SIZE) * Q8_1_TYPE_SIZE;
     let mut workspace = q1_0_workspace(&Q1_0_MMVQ_WS, dev, scratch_bytes)?;
-    let tag: Q1Tag = (xs.id(), xs.dtype(), xs_offset, xs.dims().to_vec());
+    let tag = q1_tag(&xs, xs.dtype(), xs_offset);
     let quantize = workspace.tag.as_ref() != Some(&tag);
     workspace.tag = None; // set again once the launches went through
     let (scratch_ptr, scratch_guard) = workspace.slice.device_ptr_mut(&stream);
@@ -598,7 +612,7 @@ pub fn plain(w: &QTensor, xs: &Tensor) -> Result<Tensor> {
 
     let mut workspace = workspace_ensure(&dev, scratch_bytes, &stream)?;
     // the quantization of this very input may already be in the slot (the previous projection of it)
-    let tag: Q1Tag = (xs.id(), xs.dtype(), xs_offset, xs.dims().to_vec());
+    let tag = q1_tag(&xs, xs.dtype(), xs_offset);
     let quantize = workspace.slot.tag.as_ref() != Some(&tag);
     workspace.slot.tag = Some(tag);
     let (scratch_ptr, _scratch_guard) = workspace.ptr_mut();

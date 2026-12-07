@@ -34,6 +34,9 @@ mod onepass;
 /// Mapped-memory doorbell for the CPU misses.
 #[path = "titan_doorbell.rs"]
 pub mod doorbell;
+/// Decode-time admission of missed experts into the GPU slots.
+#[path = "titan_admit.rs"]
+mod admit;
 
 const PTX: &str = include_str!("titan_kernels_oxide.ptx");
 const MODULE: &str = "titan_kernels_oxide";
@@ -42,6 +45,10 @@ const MOE_PTX: &str = include_str!("mmvq_moe_oxide.ptx");
 const MOE_MODULE: &str = "mmvq_moe_oxide";
 /// Largest batch (tokens) of the mmvq-moe kernels: one warp per token.
 const MMVQ_MOE_MAX_BATCH: usize = 8;
+/// Fewest rows (a verify window) whose experts run as one grouped tensor-core MMQ; fewer stay on the GEMV.
+/// Rows from which a verify window's NVFP4 experts take the grouped kernel (`titan_nvfp4_grouped`).
+const NV_GROUPED_MIN_BATCH: usize = 4;
+const GROUPED_MIN_BATCH: usize = 8;
 const MATRIX_ROW_PADDING: usize = 512;
 const Q8_1_BLOCK_BYTES: usize = 36;
 /// Slot-map value for an expert not resident on the GPU; the kernels skip it.
@@ -82,6 +89,12 @@ pub(super) struct Cache {
     owner: Vec<u32>,
     /// Device address of `slots`.
     slots_ptr: u64,
+    /// expert -> `tick` of the last decode-sized forward that routed it (gate projections)
+    last_use: Vec<u64>,
+    /// Decode-sized forwards counted so far.
+    tick: u64,
+    /// Experts the recent decode-sized forwards missed, newest last (gate projections).
+    wanted: Vec<u32>,
 }
 
 static AUTO_FRACTION: crate::titan_cfg::GenCell<f64> = crate::titan_cfg::GenCell::new();
@@ -177,6 +190,8 @@ fn add_time(slot: usize, since: std::time::Instant) {
 /// A q8_1-quantized expert input on the GPU, optionally with its host copy.
 pub struct QInput {
     xq: CudaSlice<u8>,
+    /// The f32 rows `xq` quantizes (the grouped MMQ of a verify window quantizes them its own way).
+    x: Tensor,
     host: Option<Vec<u8>>,
     batch: usize,
     input_dim1: usize,
@@ -210,8 +225,8 @@ pub struct TieredExperts {
     pfs: std::sync::RwLock<Option<Arc<titan_pfs::Source>>>,
     cache: std::sync::Mutex<Cache>,
     host: HostStore,
-    /// expert -> index of its copy in `host`, or NOT_RESIDENT when it has none
-    host_index: Vec<u32>,
+    /// expert -> index of its copy in `host`, or NOT_RESIDENT when it has none (admission moves copies)
+    host_index: Vec<std::sync::atomic::AtomicU32>,
     expert_bytes: usize,
     dtype: GgmlDType,
     num_experts: usize,
@@ -232,6 +247,15 @@ pub struct TieredExperts {
     pin: Option<titan_pfs::HostPin>,
     /// Residents of the load-time placement: `promote_to` never goes past it.
     planned: usize,
+    /// The admission in flight for this layer (gate projections).
+    admit: std::sync::Mutex<Option<admit::Pending>>,
+    /// Host buffers free for an evicted expert's bytes.
+    spares: std::sync::Mutex<Vec<admit::Loc>>,
+    /// Residency changed since the prefill streaming was registered.
+    moved: std::sync::atomic::AtomicBool,
+    /// Gate projections of experts with FP32 tensor scales: per expert (s_gate, s_up * s_down), host and device, the
+    /// SwiGLU's `s_up * s_down * silu(s_gate * g) * u`.
+    act_scale: Option<(Vec<f32>, CudaSlice<f32>)>,
 }
 
 static TRACE: crate::titan_cfg::GenCell<Option<std::sync::Mutex<std::fs::File>>> = crate::titan_cfg::GenCell::new();
@@ -521,12 +545,15 @@ impl TieredExperts {
             map,
             owner,
             slots_ptr,
+            last_use: vec![0; num_experts],
+            tick: 0,
+            wanted: Vec::new(),
         };
         let mut me = Self {
             pfs: std::sync::RwLock::new(None),
             cache: std::sync::Mutex::new(cache),
             host,
-            host_index,
+            host_index: host_index.into_iter().map(std::sync::atomic::AtomicU32::new).collect(),
             expert_bytes,
             dtype,
             num_experts,
@@ -541,6 +568,10 @@ impl TieredExperts {
             demoted_store: std::sync::Mutex::new(Vec::new()),
             pin: None,
             planned: num_resident,
+            admit: std::sync::Mutex::new(None),
+            spares: std::sync::Mutex::new(Vec::new()),
+            moved: std::sync::atomic::AtomicBool::new(false),
+            act_scale: None,
         };
         if let HostStore::Owned(v) = &me.host {
             me.pin = titan_pfs::pin_host(dev, v)?;
@@ -549,21 +580,27 @@ impl TieredExperts {
             let cold = &me.order[num_resident..];
             let staged = cold;
             let owned = matches!(me.host, HostStore::Owned(_));
-            let src = titan_pfs::register(dev, layer, proj, num_experts, staged, |e| (me.host_expert(e), me.host_index[e] != NOT_RESIDENT), me.pin.is_some(), owned)?;
+            let src = titan_pfs::register(dev, layer, proj, num_experts, staged, |e| (me.host_expert(e), me.has_store_copy(e)), me.pin.is_some(), owned)?;
             *me.pfs.get_mut().unwrap() = src;
         }
         Ok(me)
     }
 
+    /// Whether expert `e`'s host copy lies in `host` (not a separate box).
+    fn has_store_copy(&self, e: usize) -> bool {
+        self.host_index[e].load(std::sync::atomic::Ordering::Acquire) != NOT_RESIDENT
+    }
+
     fn host_expert(&self, e: usize) -> &[u8] {
         let eb = self.expert_bytes;
-        if self.host_index[e] == NOT_RESIDENT {
+        let i = self.host_index[e].load(std::sync::atomic::Ordering::Acquire);
+        if i == NOT_RESIDENT {
             let p = self.demoted[e].load(std::sync::atomic::Ordering::Acquire);
             assert!(!p.is_null(), "titan tiered: expert {e} of layer {} {} has no host copy", self.layer, self.proj);
             // SAFETY: the box behind `p` (eb bytes) lives in `demoted_store` until `self` drops
             return unsafe { std::slice::from_raw_parts(p, eb) };
         }
-        let i = self.host_index[e] as usize;
+        let i = i as usize;
         match &self.host {
             HostStore::Owned(v) => &v[i * eb..(i + 1) * eb],
             HostStore::Mapped { map, offset } => &map[offset + i * eb..offset + (i + 1) * eb],
@@ -591,6 +628,27 @@ impl TieredExperts {
 
 
 
+
+    /// Per-expert tensor scales of the routed SwiGLU (see `act_scale`), set on the gate projection.
+    pub fn set_act_scale(&mut self, s_gate: &[f32], s_up: &[f32], s_down: &[f32]) -> Result<()> {
+        if s_gate.len() != self.num_experts || s_up.len() != self.num_experts || s_down.len() != self.num_experts {
+            candle_core::bail!("titan tiered experts: {} scales for {} experts", s_gate.len(), self.num_experts);
+        }
+        let host: Vec<f32> = (0..self.num_experts).flat_map(|e| [s_gate[e], s_up[e] * s_down[e]]).collect();
+        let dev = self.dev.clone_htod(&host)?;
+        self.act_scale = Some((host, dev));
+        Ok(())
+    }
+
+    /// Expert `e`'s (s_gate, s_up * s_down), when the experts carry tensor scales.
+    pub fn act_scale_of(&self, e: usize) -> Option<(f32, f32)> {
+        self.act_scale.as_ref().map(|(h, _)| (h[2 * e], h[2 * e + 1]))
+    }
+
+    /// The scales on the device, `[num_experts, 2]` f32.
+    pub fn act_scale_device(&self) -> Option<&CudaSlice<f32>> {
+        self.act_scale.as_ref().map(|(_, d)| d)
+    }
 
     pub fn device(&self) -> &CudaDevice {
         &self.dev
@@ -676,7 +734,7 @@ impl TieredExperts {
         }
         .w()?;
         drop((g0, g1));
-        Ok(QInput { xq, host: None, batch, input_dim1, k: self.k, q8_row_bytes })
+        Ok(QInput { xq, x: x.clone(), host: None, batch, input_dim1, k: self.k, q8_row_bytes })
     }
 
     /// Whether any of these routed experts is served by the CPU (so the input must be on the host).
@@ -815,7 +873,7 @@ impl TieredExperts {
         };
         let staged = &cold[..];
         let owned = matches!(self.host, HostStore::Owned(_));
-        let src = titan_pfs::register(&self.dev, self.layer, self.proj, self.num_experts, staged, |e| (self.host_expert(e), self.host_index[e] != NOT_RESIDENT), self.pin.is_some(), owned)?;
+        let src = titan_pfs::register(&self.dev, self.layer, self.proj, self.num_experts, staged, |e| (self.host_expert(e), self.has_store_copy(e)), self.pin.is_some(), owned)?;
         *self.pfs.write().unwrap() = src;
         Ok(())
     }
@@ -838,14 +896,13 @@ impl TieredExperts {
         }
         let eb = self.expert_bytes;
         let tail = crate::gguf::fast_mmq::GROUPED_TAIL_BYTES;
-        // in place: the residents are the placement order's first old_n in slots 0..old_n (demote_to compacts)
+        // in place: the residents fill slots 0..old_n (demote_to compacts); the hottest non-residents in placement
+        // order take the new slots (admission may have made any expert resident)
         cache.slots.resize(n * eb + tail)?;
         let mut map = cache.map.clone();
         let mut owner = cache.owner.clone();
-        for (slot, &e) in self.order.iter().enumerate().take(n).skip(old_n) {
-            if cache.map[e] != NOT_RESIDENT {
-                candle_core::bail!("titan tiered: expert {e} of layer {} {} resident past the placement prefix", self.layer, self.proj);
-            }
+        let adds: Vec<usize> = self.order.iter().copied().filter(|&e| cache.map[e] == NOT_RESIDENT).take(n - old_n).collect();
+        for (slot, e) in (old_n..).zip(adds.iter().copied()) {
             stream.memcpy_htod(self.host_expert(e), &mut cache.slots.slice_mut(slot * eb..(slot + 1) * eb)).w()?;
             map[e] = slot as u32;
             owner.push(e as u32);
@@ -893,7 +950,7 @@ impl TieredExperts {
         {
             let mut store = self.demoted_store.lock().unwrap();
             for &e in victims {
-                if self.host_index[e] != NOT_RESIDENT || !self.demoted[e].load(std::sync::atomic::Ordering::Acquire).is_null() {
+                if self.has_store_copy(e) || !self.demoted[e].load(std::sync::atomic::Ordering::Acquire).is_null() {
                     continue;
                 }
                 let off = cache.map[e] as usize * eb;
@@ -950,7 +1007,8 @@ impl TieredExperts {
 
     /// The routed experts of one SiLU-gated MoE layer through the doorbell, else one synchronous CPU pass per miss.
     /// `None` when the layer does not qualify (no misses possible, a routing trace): the caller runs
-    /// `forward_gate_up` + `forward_q`.
+    /// `forward_gate_up` + `forward_q`. The doorbell runs `mid` (work independent of the experts) on the stream
+    /// before it waits for the CPU's rows; other paths leave it to the caller.
     #[allow(clippy::type_complexity)]
     pub fn forward_fast(
         gate: &TieredExperts,
@@ -959,11 +1017,12 @@ impl TieredExperts {
         xs: &Tensor,
         indices: &Tensor,
         act: &dyn Fn(&Tensor, &Tensor) -> Result<Tensor>,
+        mid: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Tensor>> {
         if trace_path().is_some() || gate.all_resident() || !*gate.fast_ok.get_or_init(|| Self::onepass_ok(gate, up, down)) {
             return Ok(None);
         }
-        if let Some(y) = Self::forward_doorbell(gate, up, down, xs, indices, act)? {
+        if let Some(y) = Self::forward_doorbell(gate, up, down, xs, indices, act, mid)? {
             return Ok(Some(y));
         }
         Self::forward_onepass_sync(gate, up, down, xs, indices, act).map(Some)
@@ -992,7 +1051,7 @@ impl TieredExperts {
         if self.pfs_on() {
             titan_pfs::idle(&self.dev, batch)?;
         }
-        let cache = self.cache.lock().unwrap();
+        let mut cache = self.cache.lock().unwrap();
         let q8_row_bytes = q.q8_row_bytes;
         let xq = &q.xq;
         let tasks = batch * topk;
@@ -1023,13 +1082,51 @@ impl TieredExperts {
             } else {
                 self.cpu_misses(&mut out, &cache.map, &ids_host, xq, q.host.as_deref(), input_dim1, topk, q8_row_bytes)?;
             }
-            self.count_hits(&cache, &ids_host, batch);
+            self.count_hits(&mut cache, &ids_host, batch);
         }
         Ok((out, deferred, batch, topk))
     }
 
+    /// A verify window's resident tasks on tensor cores: grouped by slot on the device, one grouped MMQ over the
+    /// resident slots (each expert's rows read once for every row routed to it). `None` outside a window's size.
+    fn grouped_window(&self, cache: &Cache, q: &QInput, ids_ptr: u64, topk: usize) -> Result<Option<CudaSlice<f32>>> {
+        let (batch, input_dim1, k) = (q.batch, q.input_dim1, q.k);
+        let tasks = batch * topk;
+        let nslots = cache.owner.len();
+        if self.dtype == GgmlDType::NVFP4
+            && (NV_GROUPED_MIN_BATCH..=MMVQ_MOE_MAX_BATCH).contains(&batch)
+            && tasks <= super::titan_nvfp4_grouped::MAX_TASKS
+            && nslots > 0
+            && super::titan_nvfp4_grouped::supports(self.n, k)
+        {
+            let out = super::titan_nvfp4_grouped::forward(
+                &self.dev, cache.slots_ptr, self.expert_bytes, &cache.slot_map, nslots, &q.xq, q.q8_row_bytes, ids_ptr, tasks,
+                topk, input_dim1 != 1, self.n, k,
+            )?;
+            return Ok(Some(out));
+        }
+        if !(GROUPED_MIN_BATCH..=MMVQ_MOE_MAX_BATCH).contains(&batch)
+            || tasks > super::titan_verify_mmq::MAX_TASKS
+            || nslots == 0
+            || q.x.dim(candle_core::D::Minus1)? != k
+            || !crate::gguf::fast_mmq::supports_grouped(self.dtype, k)
+        {
+            return Ok(None);
+        }
+        let x = q.x.reshape((batch * input_dim1, k))?;
+        let (ids_src, ids_dst, bounds) =
+            super::titan_verify_mmq::dispatch(&self.dev, ids_ptr, &cache.slot_map, tasks, topk, input_dim1 != 1, nslots)?;
+        let out = unsafe { self.dev.alloc::<f32>(tasks * self.n)? };
+        let part = crate::gguf::fast_mmq::GroupedPart { weight: cache.slots_ptr, first: 0, count: nslots, ncols_max: batch };
+        crate::gguf::fast_mmq::grouped_parts(self.dtype, self.n, &x, &ids_src, &ids_dst, &bounds, tasks, &[part], &out, &self.dev)?;
+        Ok(Some(out))
+    }
+
     /// The slot-map expert GEMV over the GPU-resident experts (misses stay zero): `[tasks, n]` f32.
     fn gemv_launch(&self, cache: &Cache, q: &QInput, ids_ptr: u64, topk: usize) -> Result<CudaSlice<f32>> {
+        if let Some(out) = self.grouped_window(cache, q, ids_ptr, topk)? {
+            return Ok(out);
+        }
         let (batch, input_dim1, k) = (q.batch, q.input_dim1, q.k);
         let k_padded = k.div_ceil(MATRIX_ROW_PADDING) * MATRIX_ROW_PADDING;
         let xq = &q.xq;
@@ -1213,9 +1310,12 @@ impl TieredExperts {
     }
 
     /// Decode and verify-row hit statistics (gate projections).
-    pub(super) fn count_hits(&self, cache: &Cache, ids: &[u32], batch: usize) {
+    pub(super) fn count_hits(&self, cache: &mut Cache, ids: &[u32], batch: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let decode = batch == 1;
+        if batch <= ADMIT_MAX_ROWS {
+            admit::note(cache, ids);
+        }
         let mut missed: Vec<u32> = Vec::new();
         for &e in ids {
             let slot = cache.map[e as usize];

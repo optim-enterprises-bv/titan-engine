@@ -471,8 +471,10 @@ impl DynamicConv {
     fn prepare(&self, hidden: &Tensor) -> Result<(Tensor, Tensor)> {
         let (b, len, h) = hidden.dims3()?;
         let groups = h / self.group_size;
+        // 2D on the transposed view: a broadcast matmul would copy the weight every call
         let dynamic = hidden
-            .broadcast_matmul(&self.kernel_projection.t()?.to_dtype(hidden.dtype())?)?
+            .reshape((b * len, h))?
+            .matmul(&self.kernel_projection.to_dtype(hidden.dtype())?.t()?)?
             .reshape((b, len, 2, self.kernel_size, groups))?;
         let pre = self.convolve(hidden, &dynamic.i((.., .., 0))?, &self.base_kernel.i(0)?)?;
         Ok((pre, dynamic.i((.., .., 1))?))
@@ -2534,7 +2536,7 @@ impl DFlashDraftModel {
 
         // The drafter conditions on quantized target hiddens already; its own precision is a
         // tunable acceptance/speed trade (bf16 reads ~4 GB per draft block, q4k ~1.1 GB).
-        let isq = match std::env::var("MISTRALRS_DFLASH_ISQ").ok().as_deref() {
+        let isq = match mistralrs_quant::titan_cfg::var("MISTRALRS_DFLASH_ISQ").ok().as_deref() {
             Some("none" | "bf16") => None,
             Some(name) => Some(
                 crate::pipeline::parse_isq_value(name, Some(device))
@@ -4001,7 +4003,7 @@ impl DFlashDraftModel {
         let anchors = buffers.anchors.as_detached_tensor();
         match key.selector_mode {
             DFlashSelectorMode::Disabled => Ok(DFlashCudaGraphOutput {
-                tokens: logits.argmax(D::Minus1)?.contiguous()?,
+                tokens: crate::titan_argmax::argmax_last(&logits)?,
                 candidate_ids: None,
                 candidate_probs: None,
             }),
@@ -4079,7 +4081,7 @@ impl DFlashDraftModel {
     ) -> Result<Vec<Vec<u32>>> {
         match &self.selector {
             Some(selector) => selector.select_greedy_batch(hidden, logits, anchors),
-            None => logits.argmax(D::Minus1)?.to_vec2::<u32>(),
+            None => crate::titan_argmax::argmax_last(logits)?.to_vec2::<u32>(),
         }
     }
 
@@ -4156,7 +4158,7 @@ impl DFlashDraftModel {
 
         let tokens_per_seq = match &self.selector {
             Some(selector) => selector.select_greedy_batch(hidden, &logits, anchors)?,
-            None => logits.argmax(D::Minus1)?.to_vec2::<u32>()?,
+            None => crate::titan_argmax::argmax_last(&logits)?.to_vec2::<u32>()?,
         };
         Ok(DFlashProposalBatch::Tokens(tokens_per_seq))
     }

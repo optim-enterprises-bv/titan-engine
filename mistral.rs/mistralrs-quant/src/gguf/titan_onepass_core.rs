@@ -30,6 +30,10 @@ pub trait ExpertRows: Sync {
             self.rows_into(e, r0, r1, x, o);
         }
     }
+    /// On a gate projection: expert `e`'s SwiGLU scales (s_gate, s_up * s_down), when the format carries them.
+    fn act_scale(&self, _e: usize) -> Option<(f32, f32)> {
+        None
+    }
 }
 
 /// Diagnostics: nanoseconds in gate/up, the SwiGLU and down of mode-1 passes, and the pass count.
@@ -136,9 +140,13 @@ pub fn down_rows<'a, P: ExpertRows>(down: &P, misses: &Misses, a: &(dyn Fn(usize
     });
 }
 
-/// SwiGLU of one task's gate and up rows, requantized to q8_1 for the down projection.
-pub fn activate(g: &[f32], u: &[f32], act: &mut [f32], qa: &mut [u8]) {
-    titan_cpu::silu_mul(g, u, act);
+/// SwiGLU of one task's gate and up rows (scaled by its expert's `ExpertRows::act_scale`), requantized to q8_1 for the
+/// down projection.
+pub fn activate(g: &[f32], u: &[f32], scale: Option<(f32, f32)>, act: &mut [f32], qa: &mut [u8]) {
+    match scale {
+        Some((sg, sud)) => titan_cpu::silu_mul_scaled(g, u, sg, sud, act),
+        None => titan_cpu::silu_mul(g, u, act),
+    }
     titan_cpu::quantize_q8_1(act, qa);
 }
 
@@ -178,7 +186,7 @@ pub fn onepass<'a, P: ExpertRows>(
                     gate.rows_into(e, r0, r1, xr, &mut g[r0..r1]);
                     up.rows_into(e, r0, r1, xr, &mut u[r0..r1]);
                 }
-                activate(&g, &u, &mut act, &mut qa);
+                activate(&g, &u, gate.act_scale(e), &mut act, &mut qa);
                 for r0 in (0..nd).step_by(chunk) {
                     let r1 = (r0 + chunk).min(nd);
                     let o = unsafe { outp.range(i * nd + r0, r1 - r0) };
@@ -195,8 +203,11 @@ pub fn onepass<'a, P: ExpertRows>(
     let t1 = std::time::Instant::now();
     let mut qa = vec![0u8; m * qa_bytes];
     let mut act = vec![0f32; ng];
-    for i in 0..m {
-        activate(&g[i * ng..(i + 1) * ng], &u[i * ng..(i + 1) * ng], &mut act, &mut qa[i * qa_bytes..(i + 1) * qa_bytes]);
+    for &(e, i0, cnt) in &misses.groups {
+        let scale = gate.act_scale(e as usize);
+        for i in i0..i0 + cnt {
+            activate(&g[i * ng..(i + 1) * ng], &u[i * ng..(i + 1) * ng], scale, &mut act, &mut qa[i * qa_bytes..(i + 1) * qa_bytes]);
+        }
     }
     let t2 = std::time::Instant::now();
     down_rows(down, misses, &|i| &qa[i * qa_bytes..(i + 1) * qa_bytes], outp, chunk, par);

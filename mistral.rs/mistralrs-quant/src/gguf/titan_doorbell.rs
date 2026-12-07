@@ -26,6 +26,19 @@ use crate::utils::slice_ptr;
 /// oxide-kernels/titan-doorbell (cuda-oxide).
 const PTX: &str = include_str!("titan_doorbell_oxide.ptx");
 const MODULE: &str = "titan_doorbell_oxide";
+/// Threads per block of `db_put_u32`.
+const PUT_THREADS: u32 = 128;
+
+/// `*addrs[i] = vals[i]` (u32) for the `n` pairs at host-pinned `addrs` / `vals`, on `dev`'s stream.
+pub(super) fn put_u32(dev: &CudaDevice, addrs: u64, vals: u64, n: usize) -> Result<()> {
+    let f = dev.get_or_load_custom_func("db_put_u32", MODULE, PTX)?;
+    let n_u = n as u32;
+    let mut b = f.builder();
+    b.arg(&addrs).arg(&vals).arg(&n_u);
+    unsafe { b.launch(LaunchConfig { grid_dim: (n_u.div_ceil(PUT_THREADS), 1, 1), block_dim: (PUT_THREADS, 1, 1), shared_mem_bytes: 0 }) }.w()?;
+    Ok(())
+}
+
 /// Largest forward (tokens) the doorbell takes; larger ones run the synchronous path.
 pub(super) const MAX_ROWS: usize = 64;
 /// Word offsets in the control block (oxide-kernels/titan-doorbell), each on its own cache line.
@@ -414,13 +427,13 @@ impl Doorbell {
             p.prefetch(ids);
         }
         let misses = {
-            let cache = gate.cache.lock().unwrap();
+            let mut cache = gate.cache.lock().unwrap();
             if stats_on() {
                 let m = Misses::new(ids, |e| cache.map[e as usize] == NOT_RESIDENT);
                 stats_misses(job.batch, m.tasks.len(), m.groups.len());
             }
             let m = Misses::new(ids, |e| cache.map[e as usize] == NOT_RESIDENT);
-            gate.count_hits(&cache, ids, job.batch);
+            gate.count_hits(&mut cache, ids, job.batch);
             m
         };
         let xq = unsafe { std::slice::from_raw_parts(self.at::<u8>(lay.xq) as *const u8, MAX_ROWS * job.xq_row) };
@@ -506,6 +519,7 @@ impl TieredExperts {
         xs: &Tensor,
         indices: &Tensor,
         act: &dyn Fn(&Tensor, &Tensor) -> Result<Tensor>,
+        mid: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Tensor>> {
         let (batch, topk) = indices.dims2()?;
         let tasks = batch * topk;
@@ -576,6 +590,8 @@ impl TieredExperts {
         let qa = down.quantize_input(&a)?;
         let mut od = down.gemv_launch(&down.cache.lock().unwrap(), &qa, ids_ptr, topk)?;
         drop(g);
+        // the CPU's rows are still coming: queue the caller's independent work ahead of the wait
+        mid()?;
         db.collect(dev, db.layout.hdr_d, db.layout.rows_d, &mut od, down.n, tasks)?;
         if let Some((g_h, u_h, xq_h)) = gu_host {
             let stream = dev.cuda_stream();
@@ -639,7 +655,7 @@ fn twin_check(
         st[5] += 2 * ng as u64;
         let mut act = vec![0f32; ng];
         let mut qa_c = vec![0u8; qa_row];
-        super::super::titan_onepass_core::activate(&g_h[t * ng..(t + 1) * ng], &u_h[t * ng..(t + 1) * ng], &mut act, &mut qa_c);
+        super::super::titan_onepass_core::activate(&g_h[t * ng..(t + 1) * ng], &u_h[t * ng..(t + 1) * ng], gate.act_scale_of(e as usize), &mut act, &mut qa_c);
         let qa_g = &qa[t * qa_row..(t + 1) * qa_row];
         if qa_c[..] != qa_g[..qa_c.len()] {
             st[3] += 1;

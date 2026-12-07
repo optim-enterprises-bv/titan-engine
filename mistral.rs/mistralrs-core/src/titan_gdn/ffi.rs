@@ -65,6 +65,70 @@ extern "C" {
         dtype: i32,
         stream: i64,
     );
+    /// `causal_conv1d_update` reading `state_in`, writing the shifted state to `conv_state` (oxide only).
+    pub(crate) fn causal_conv1d_update_oop(
+        x: *const c_void,
+        weight: *const c_void,
+        state_in: *mut c_void,
+        conv_state: *mut c_void,
+        output: *mut c_void,
+        batch_size: i32,
+        conv_dim: i32,
+        kernel_size: i32,
+        dtype: i32,
+        stream: i64,
+    );
+    /// `rows` conv updates from `state_in` (batch 1, kernel 4): outputs unless null, the state after `keep` rows into
+    /// `state_out` unless null (oxide only).
+    pub(crate) fn gdn_conv_rows(
+        x: *const c_void,
+        weight: *const c_void,
+        state_in: *mut c_void,
+        state_out: *mut c_void,
+        output: *mut c_void,
+        rows: i32,
+        keep: i32,
+        conv_dim: i32,
+        dtype: i32,
+        stream: i64,
+    );
+    /// `rows` recurrence rows from `state_in` (batch 1), the state kept in registers: outputs unless null, the final
+    /// state into `state` unless null; head_k_dim 64 or 128 (oxide only).
+    pub(crate) fn gdn_rows(
+        mixed_qkv: *const c_void,
+        b: *const c_void,
+        a: *const c_void,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        state_in: *mut f32,
+        state: *mut f32,
+        output: *mut f32,
+        rows: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_k_dim: i32,
+        head_v_dim: i32,
+        dtype: i32,
+        stream: i64,
+    );
+    /// `gdn_decode_recurrence` reading `state_in`, writing the updated state to `state`; head_k_dim 64 or 128 (oxide only).
+    pub(crate) fn gdn_decode_recurrence_oop(
+        mixed_qkv: *const c_void,
+        b: *const c_void,
+        a: *const c_void,
+        a_log: *const f32,
+        dt_bias: *const f32,
+        state_in: *mut f32,
+        state: *mut f32,
+        output: *mut f32,
+        batch_size: i32,
+        num_k_heads: i32,
+        num_v_heads: i32,
+        head_k_dim: i32,
+        head_v_dim: i32,
+        dtype: i32,
+        stream: i64,
+    );
     #[cfg_attr(not(feature = "oxide"), link_name = "titan_legacy_causal_conv1d_full")]
     pub(crate) fn causal_conv1d_full(
         x: *const c_void,

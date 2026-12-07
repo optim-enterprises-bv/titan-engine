@@ -49,6 +49,12 @@ fn linear(q: candle_core::quantized::QTensor) -> Result<Arc<dyn QuantMethod>> {
     Ok(Arc::new(GgufMatMul::new(QuantMethodConfig::Gguf { q_weight: Arc::new(q), b: None })?))
 }
 
+/// A BF16/F32 file tensor requantized to Q8_0 (the decode matvec reads a quarter of the f32 bytes).
+fn linear_q8<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, name: &str, device: &Device) -> Result<Arc<dyn QuantMethod>> {
+    let w = ct.tensor(name, &Device::Cpu)?.dequantize(&Device::Cpu)?.to_dtype(DType::F32)?;
+    linear(candle_core::quantized::QTensor::quantize_onto(&w, GgmlDType::Q8_0, device)?)
+}
+
 fn f32_tensor<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, name: &str, device: &Device) -> Result<Tensor> {
     ct.tensor(name, device)?.dequantize(device)?.to_dtype(DType::F32)
 }
@@ -153,6 +159,9 @@ mod fused {
         Ok(Some(y))
     }
 
+    /// Fewest rows whose matvec runs on the int8 MMA rows kernel; fewer stay on the matvec kernels.
+    const MATVEC_MMQ_MIN_ROWS: usize = 3;
+
     /// Most rows the `titan_q8_0_matvec_r*` kernels take.
     const MATVEC_ROWS: usize = 8;
     /// Values per thread step of those kernels (their MV_VEC), and the fewest steps a thread is given.
@@ -181,6 +190,13 @@ mod fused {
             return Ok(None);
         }
         let d = dev(&x)?;
+        if rows >= MATVEC_MMQ_MIN_ROWS {
+            let q8 = mistralrs_quant::mmvq_rows::quantize_rows(&x.reshape((rows, k))?)?;
+            let y = mistralrs_quant::mmvq_rows::q8_0_mma_rows(w, &q8)?.to_dtype(DType::F32)?;
+            let mut dims = x.dims().to_vec();
+            *dims.last_mut().expect("rank > 0") = n;
+            return Ok(Some(y.reshape(dims)?));
+        }
         let tpr = (k / MATVEC_VEC / MATVEC_MIN_STEPS).next_power_of_two().clamp(32, MATVEC_BLOCK as usize) as u32;
         let name = match rows {
             1 => "titan_q8_0_matvec_r1",
@@ -512,8 +528,8 @@ impl Ple {
             multipliers,
             offsets,
             vocab,
-            key: linear(ct.tensor(&p("ple_key.weight"), device)?)?,
-            value: linear(ct.tensor(&p("ple_value.weight"), device)?)?,
+            key: linear_q8(ct, &p("ple_key.weight"), device)?,
+            value: linear_q8(ct, &p("ple_value.weight"), device)?,
             norm_key: f32_tensor(ct, &p("ple_norm_key.weight"), device)?.flatten_all()?,
             norm_query: f32_tensor(ct, &p("ple_norm_query.weight"), device)?.flatten_all()?,
             norm_conv: f32_tensor(ct, &p("ple_norm_conv.weight"), device)?.flatten_all()?,
@@ -631,37 +647,75 @@ impl Ple {
     /// `x + ple(x)` for one sequence: `x` `(1, t, hc * e)`, `tokens` its `t` new ids at positions `pos..pos + t` of
     /// recurrent slot `slot`.
     pub(crate) fn forward(&self, x: &Tensor, tokens: &[u32], slot: usize, pos: usize) -> Result<Tensor> {
-        let (b, t, hd) = x.dims3()?;
+        let prep = self.prepare(tokens, slot, pos, x)?;
+        let (y, hist) = self.apply(x, &prep.emb, &prep.kept)?;
+        self.commit(slot, pos + tokens.len(), prep.tokens, hist);
+        Ok(y)
+    }
+
+    /// The host side of `forward`: the n-gram rows of `tokens` uploaded, and the slot's conv rows up to `pos` as a
+    /// fixed `(hist_len + STATE_REWIND, hc * e)` block (rows a rewind dropped are zeros in front).
+    pub(crate) fn prepare(&self, tokens: &[u32], slot: usize, pos: usize, x: &Tensor) -> Result<PlePrep> {
+        let (b, t, _) = x.dims3()?;
         if b != 1 || tokens.len() != t {
             candle_core::bail!("{ARCH}: PLE runs one sequence at a time, got {:?} for {} tokens", x.dims(), tokens.len());
         }
-        let e = hd / self.hc;
-        let n_prev = self.ngram - 1;
-        let hist_len = self.history_len();
-        let mut states = self.state.lock().expect("ple state poisoned");
-        let keep_rows = hist_len + STATE_REWIND;
-        let prior = states.remove(&slot).filter(|s| pos > 0 && s.pos >= pos && s.pos - pos <= STATE_REWIND);
+        let mut host = self.prepare_host(tokens, slot, pos)?;
+        let emb = Tensor::from_vec(std::mem::take(&mut host.emb), (1, t, self.emb_width()), x.device())?;
+        self.prepare_finish(host, emb, x)
+    }
+
+    /// Width of one token's gathered rows.
+    pub(crate) fn emb_width(&self) -> usize {
+        self.n_heads * self.head_dim
+    }
+
+    /// `prepare`'s CPU work (thread-safe, no device calls): the slot's prior state taken out and the n-gram rows of
+    /// `tokens` gathered and dequantized.
+    pub(crate) fn prepare_host(&self, tokens: &[u32], slot: usize, pos: usize) -> Result<PleHost> {
+        let prior = self.state.lock().expect("ple state poisoned").remove(&slot).filter(|s| pos > 0 && s.pos >= pos && s.pos - pos <= STATE_REWIND);
         if prior.is_none() && pos > 0 {
             tracing::warn!("{ARCH}: PLE has no history for slot {slot} at position {pos}; the n-gram window and conv restart");
         }
-        // `kept`: the stored conv rows up to `pos` (oldest first)
-        let (prev_tokens, kept) = match prior {
+        let (mut ctx_tokens, back) = match &prior {
             Some(s) => {
                 let back = s.pos - pos;
-                let mut t = s.tokens;
+                let mut t = s.tokens.clone();
                 t.truncate(t.len().saturating_sub(back));
-                (t, s.hist.narrow(0, 0, keep_rows - back)?)
+                (t, back)
             }
-            None => (Vec::new(), Tensor::zeros((keep_rows, hd), DType::F32, x.device())?),
+            None => (Vec::new(), 0),
         };
-        let hist = kept.narrow(0, kept.dim(0)? - hist_len, hist_len)?;
-        let mut ctx_tokens = prev_tokens;
         ctx_tokens.extend_from_slice(tokens);
-        let rows = self.rows(&ctx_tokens, t);
-        let emb = Tensor::from_vec(self.gather(&rows)?, (1, t, self.n_heads * self.head_dim), x.device())?;
+        let emb = self.gather(&self.rows(&ctx_tokens, tokens.len()))?;
+        Ok(PleHost { hist: prior.map(|s| (s.hist, back)), ctx_tokens, emb })
+    }
 
-        let key = grouped_rms(&self.key.forward(&emb)?.to_dtype(DType::F32)?, &self.norm_key, self.hc, self.eps)?;
-        let value = self.value.forward(&emb)?.to_dtype(DType::F32)?; // (1, t, e)
+    /// `prepare` from its host part and the uploaded rows `emb` `(1, t, emb_width)`.
+    pub(crate) fn prepare_finish(&self, host: PleHost, emb: Tensor, x: &Tensor) -> Result<PlePrep> {
+        let hd = x.dim(D::Minus1)?;
+        let keep_rows = self.history_len() + STATE_REWIND;
+        let kept = match host.hist {
+            Some((hist, back)) if back > 0 => {
+                Tensor::cat(&[&Tensor::zeros((back, hd), DType::F32, x.device())?, &hist.narrow(0, 0, keep_rows - back)?], 0)?
+            }
+            Some((hist, _)) => hist,
+            None => Tensor::zeros((keep_rows, hd), DType::F32, x.device())?,
+        };
+        let ctx = host.ctx_tokens;
+        let keep = ctx.len().min(self.ngram - 1 + STATE_REWIND);
+        Ok(PlePrep { emb, kept, tokens: ctx[ctx.len() - keep..].to_vec() })
+    }
+
+    /// The device side of `forward` (capturable): `(x + ple(x), the slot's next conv rows)`.
+    pub(crate) fn apply(&self, x: &Tensor, emb: &Tensor, kept: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (_, t, hd) = x.dims3()?;
+        let e = hd / self.hc;
+        let hist_len = self.history_len();
+        let keep_rows = hist_len + STATE_REWIND;
+        let hist = kept.narrow(0, keep_rows - hist_len, hist_len)?;
+        let key = grouped_rms(&self.key.forward(emb)?.to_dtype(DType::F32)?, &self.norm_key, self.hc, self.eps)?;
+        let value = self.value.forward(emb)?.to_dtype(DType::F32)?; // (1, t, e)
         let query = grouped_rms(x, &self.norm_query, self.hc, self.eps)?;
         let s = ((key * query)?.reshape((1, t, self.hc, e))?.sum(D::Minus1)? / (e as f64).sqrt())?; // (1, t, hc)
         let mag = s.abs()?.maximum(PLE_GATE_FLOOR)?.sqrt()?;
@@ -681,19 +735,29 @@ impl Ple {
             });
         }
         let conv = candle_nn::ops::silu(&conv.expect("kernel > 0"))?.unsqueeze(0)?;
-
-        let keep = ctx_tokens.len().min(n_prev + STATE_REWIND);
-        let new_tokens = ctx_tokens[ctx_tokens.len() - keep..].to_vec();
-        let all = Tensor::cat(&[&kept, &normed], 0)?;
-        // a rollback deeper than this pass's rows leaves fewer rows: zeros fill the front, past any rewind's reach
-        let all = match keep_rows.checked_sub(all.dim(0)?) {
-            Some(short) if short > 0 => Tensor::cat(&[&Tensor::zeros((short, hd), DType::F32, x.device())?, &all], 0)?,
-            _ => all,
-        };
+        let all = Tensor::cat(&[kept, &normed], 0)?;
         let new_hist = all.narrow(0, all.dim(0)? - keep_rows, keep_rows)?.contiguous()?;
-        states.insert(slot, PleState { pos: pos + t, tokens: new_tokens, hist: new_hist });
-        (x + gated)? + conv
+        Ok((((x + gated)? + conv)?, new_hist))
     }
+
+    /// Store `apply`'s conv rows as `slot`'s history at `pos`.
+    pub(crate) fn commit(&self, slot: usize, pos: usize, tokens: Vec<u32>, hist: Tensor) {
+        self.state.lock().expect("ple state poisoned").insert(slot, PleState { pos, tokens, hist });
+    }
+}
+
+/// `Ple::prepare_host`'s output: the prior history `(rows, positions rewound)`, the context tokens and the rows.
+pub(crate) struct PleHost {
+    hist: Option<(Tensor, usize)>,
+    ctx_tokens: Vec<u32>,
+    pub emb: Vec<f32>,
+}
+
+/// `Ple::prepare`'s output for one pass.
+pub(crate) struct PlePrep {
+    pub emb: Tensor,
+    pub kept: Tensor,
+    pub tokens: Vec<u32>,
 }
 
 /// Indexer state of one sequence slot, valid for positions `0..len`: raw keys, and the pooled (normed, rotated) key of
@@ -1020,6 +1084,42 @@ impl Qsa {
             bits.slice_set(&keep.broadcast_mul(&self.pow2)?.sum(2)?, 0, r0)?;
         }
         Ok(Some(QsaSel { bits, pos }))
+    }
+
+    /// `slot`'s key buffer, grown to hold `rows` positions, for a CUDA graph to append the rows `pos..pos + t` to with
+    /// `append_keys_dyn`; `None` when the slot has no keys up to `pos` or the pass would pool blocks or select.
+    pub(crate) fn dyn_buffer(&self, slot: usize, pos: usize, t: usize, rows: usize) -> Result<Option<Tensor>> {
+        if pos + t > self.dense_keys() {
+            return Ok(None);
+        }
+        let mut cache = self.keys.lock().expect("qsa keys poisoned");
+        let Some(c) = cache.get_mut(&slot).filter(|c| c.len >= pos) else {
+            return Ok(None);
+        };
+        if c.buf.dim(0)? < rows {
+            let grown = Tensor::zeros((key_rows(rows), self.head_dim), DType::F32, c.buf.device())?;
+            if pos > 0 {
+                grown.slice_set(&c.buf.narrow(0, 0, pos)?, 0, 0)?;
+            }
+            c.buf = grown;
+        }
+        Ok(Some(c.buf.clone()))
+    }
+
+    /// `append_keys` of `h` `(1, t, e)` without pooling, at the position `positions` (U32) starts with, into `buf`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn append_keys_dyn(&self, h: &Tensor, buf: &Tensor, positions: &Tensor) -> Result<()> {
+        let t = h.dim(1)?;
+        let raw = self.k_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.head_dim))?.contiguous()?;
+        crate::titan_dynput::put_rows(buf, &raw, positions, 0)
+    }
+
+    /// `slot`'s keys after `append_keys_dyn` wrote the rows `pos..len`.
+    pub(crate) fn commit_dyn(&self, slot: usize, pos: usize, len: usize) {
+        if let Some(c) = self.keys.lock().expect("qsa keys poisoned").get_mut(&slot) {
+            c.nb = c.nb.min(pos / self.ratio);
+            c.len = len;
+        }
     }
 }
 

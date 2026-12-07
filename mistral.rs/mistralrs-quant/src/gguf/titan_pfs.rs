@@ -188,8 +188,9 @@ pub(crate) fn register<'a>(
         return Ok(None);
     };
     // an all-resident tensor streams nothing but still runs its prefill as grouped MMQ
+    // host address order: adjacent copies merge into one range however admission has shuffled the store
     let mut order = staged.to_vec();
-    order.sort_unstable();
+    order.sort_unstable_by_key(|&e| expert(e).0.as_ptr() as usize);
     let mut stage_index = vec![NOT_RESIDENT; num_experts];
     let mut ranges: Vec<(usize, usize)> = Vec::new();
     let mut prev_in_store = false;

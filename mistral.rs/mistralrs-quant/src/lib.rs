@@ -243,6 +243,8 @@ pub use gguf::GgufMatMul;
 pub use gguf::{invalidate_captures, kernel_workspace_generation, release_titan_state, titan_before_capture, titan_recover_oom, titan_register_mapped_file};
 #[cfg(feature = "cuda")]
 pub use gguf::release_kernel_workspaces;
+#[cfg(feature = "cuda")]
+pub use gguf::fast_mmvq::graph_replayed;
 pub use gguf::{
     GgufBindingMap, GgufBindingResolver, GgufTensorBackend, GgufTensorBinding, GgufWeightSource,
 };

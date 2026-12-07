@@ -449,7 +449,7 @@ fn q1_0_plain(w: &QTensor, xs: &Tensor, dev: &CudaDevice, nrows: usize, k: usize
     let k_padded = pad(k, MATRIX_ROW_PADDING);
     let y_bytes = (b_size * (k_padded / (4 * QK8_1)) + 128) * BLOCK_Q8_1_MMQ_SIZE;
     let mut y_ws = super::fast_mmvq::q1_0_workspace(&Q1_0_MMQ_WS, dev, y_bytes)?;
-    let tag: super::fast_mmvq::Q1Tag = (xs.id(), input_ty, xs_offset, xs.dims().to_vec());
+    let tag = super::fast_mmvq::q1_tag(&xs, input_ty, xs_offset);
     let quantize = y_ws.tag.as_ref() != Some(&tag);
     y_ws.tag = None; // set again once the launches went through
     let (y_ptr, y_guard) = {
@@ -753,7 +753,7 @@ fn llama_mmq_plain_at(
     let y_main = (b_size * (k_padded / f.neb) + 128) * BLOCK_Q8_1_MMQ_SIZE;
     let y_bytes = y_main + b_size * 4;
     let mut y_ws = super::fast_mmvq::q1_0_workspace(f.ws, dev, y_bytes)?;
-    let tag: super::fast_mmvq::Q1Tag = (xs.id(), input_ty, xs_offset, xs.dims().to_vec());
+    let tag = super::fast_mmvq::q1_tag(&xs, input_ty, xs_offset);
     let quantize = y_ws.tag.as_ref() != Some(&tag);
     y_ws.tag = None; // set again once the launches went through
     let (y_ptr, y_guard) = {

@@ -309,6 +309,17 @@ impl SegmentGraphs {
         }
     }
 
+    /// Whether every tensor is a captured segment's output (a graph reading it needs no input copy).
+    pub(crate) fn all_stable(&self, ts: &[&Tensor]) -> Result<bool> {
+        let inner = self.inner.lock().expect("titan graphs poisoned");
+        for t in ts {
+            if !inner.stable.contains(&dptr(t)?) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// Destroy every captured segment (after a CUDA OOM): the next steps warm up and capture again.
     pub(crate) fn clear(&self) {
         let old = std::mem::take(&mut *self.inner.lock().unwrap_or_else(|e| e.into_inner()));

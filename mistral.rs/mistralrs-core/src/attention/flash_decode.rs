@@ -17,16 +17,16 @@
 //! launched from Rust, so the nvcc and the nvcc-free `oxide` builds share them. Regenerate
 //! flash_decode_oxide.ptx with oxide-kernels/flash-decode/export_ptx.sh.
 //!
-//! Capture: not capture-safe as written (kv_total is a by-value argument and the partials are
-//! allocated per call). With kv_total read from a device buffer and a persistent workspace sized for
-//! the context limit, the pair could move inside the CUDA-graph segments.
+//! Capture: `decode_rows_dyn` reads the past key count from a device buffer and sizes its grid for the
+//! longest call it serves, so a CUDA graph captured once replays it at any length up to that bound
+//! (the partials are graph allocations).
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 
 use candle_core::{
     cuda::{
-        cudarc::driver::{CudaFunction, DevicePtr, LaunchConfig, PushKernelArg},
+        cudarc::driver::{sys, CudaFunction, DevicePtr, LaunchConfig, PushKernelArg},
         CudaDevice, DeviceId, WrapErr,
     },
     CudaStorage, DType, Device, Result, Shape, Storage, Tensor,
@@ -68,6 +68,15 @@ const NAMES: [&str; 13] = [
 ];
 /// First `NAMES` index of the bitmap kernels.
 const SEL_BASE: usize = 7;
+
+/// Streaming multiprocessors (a call's rows go to separate blocks while its grid fits one wave).
+fn sm_count(dev: &CudaDevice) -> usize {
+    static SMS: OnceLock<usize> = OnceLock::new();
+    *SMS.get_or_init(|| {
+        let a = sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT;
+        dev.cuda_stream().context().attribute(a).map_or(0, |n| n as usize)
+    })
+}
 
 fn func(dev: &CudaDevice, idx: usize) -> Result<CudaFunction> {
     let key = (dev.id(), idx);
@@ -196,6 +205,27 @@ pub(crate) fn decode_rows_sel(
     p: &SdpaParams,
     sel: Option<&Tensor>,
 ) -> Result<Tensor> {
+    decode_rows_impl(q, k, v, past, p, sel, None)
+}
+
+/// `decode_rows` with the past key count read from `past_dev` (U32, its first element) when the kernels run, for
+/// CUDA-graph capture: the launches serve any past count up to `past_max` (`k`, `v` must hold `past_max + m` keys).
+pub(crate) fn decode_rows_dyn(q: &Tensor, k: &Tensor, v: &Tensor, past_dev: &Tensor, past_max: usize, p: &SdpaParams) -> Result<Tensor> {
+    decode_rows_impl(q, k, v, past_max, p, None, Some(past_dev))
+}
+
+/// Null `kv_base`: the kernels take the key count by value.
+const NO_BASE: u64 = 0;
+
+fn decode_rows_impl(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    past: usize,
+    p: &SdpaParams,
+    sel: Option<&Tensor>,
+    past_dev: Option<&Tensor>,
+) -> Result<Tensor> {
     let Device::Cuda(dev) = q.device() else {
         candle_core::bail!("flash-decode: CUDA only");
     };
@@ -240,13 +270,30 @@ pub(crate) fn decode_rows_sel(
         let (p, _g) = out.device_ptr(&stream);
         p
     };
+    let base_ptr = match past_dev {
+        Some(t) => {
+            if t.dtype() != DType::U32 || !t.is_contiguous() {
+                candle_core::bail!("flash-decode: past count must be contiguous U32, got {:?}", t.dtype());
+            }
+            let (st, l) = t.storage_and_layout();
+            let Storage::Cuda(c) = &*st else {
+                candle_core::bail!("flash-decode: past count must live on CUDA");
+            };
+            let (ptr, _g) = c.as_cuda_slice::<u32>()?.device_ptr(&stream);
+            ptr + (l.start_offset() * 4) as u64
+        }
+        None => NO_BASE,
+    };
     let comb = func(&dev, 3)?;
     let mut r0 = 0;
     while r0 < m {
         let rows = rows_per.min(m - r0);
         let l = past + r0 + rows;
         let nchunks = l.div_ceil(chunk);
-        let g = n_rep * rows;
+        // rows over grid z (bit-identical per row) while one block per row still fits one wave
+        let z = if nchunks * kvh * rows <= sm_count(&dev) { rows } else { 1 };
+        let rpb = rows / z;
+        let g = n_rep * rpb;
         let gi = if g <= 8 {
             0
         } else if g <= 16 {
@@ -271,14 +318,16 @@ pub(crate) fn decode_rows_sel(
         };
         let qp = q_ptr + (r0 * HEAD_DIM * 2) as u64;
         let op = out_ptr + (r0 * h * HEAD_DIM * 2) as u64;
+        let l_arg = if past_dev.is_some() { r0 + rows } else { l };
         let (n_rep_i, h_i, l_i, rows_i, chunk_i, nch_i) = (
             n_rep as i32,
             h as i32,
-            l as i32,
+            l_arg as i32,
             rows as i32,
             chunk as i32,
             nchunks as i32,
         );
+        let rpb_i = rpb as i32;
         let (q_hs, q_rs) = ((m * HEAD_DIM) as i32, HEAD_DIM as i32);
         let (out_rs, out_hs) = ((h * HEAD_DIM) as i32, HEAD_DIM as i32);
         let scale = p.softmax_scale;
@@ -292,7 +341,7 @@ pub(crate) fn decode_rows_sel(
         b.arg(&n_rep_i)
             .arg(&h_i)
             .arg(&l_i)
-            .arg(&rows_i)
+            .arg(&rpb_i)
             .arg(&chunk_i)
             .arg(&nch_i);
         b.arg(&q_hs).arg(&q_rs).arg(&k_hs).arg(&v_hs);
@@ -300,8 +349,9 @@ pub(crate) fn decode_rows_sel(
         if let Some((ptr, ws)) = &sel_args {
             b.arg(ptr).arg(ws);
         }
+        b.arg(&base_ptr);
         let cfg_s = LaunchConfig {
-            grid_dim: (nchunks as u32, kvh as u32, 1),
+            grid_dim: (nchunks as u32, kvh as u32, z as u32),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
@@ -313,7 +363,7 @@ pub(crate) fn decode_rows_sel(
             .arg(&h_i)
             .arg(&rows_i)
             .arg(&l_i);
-        b.arg(&chunk_i).arg(&nch_i).arg(&out_rs).arg(&out_hs);
+        b.arg(&chunk_i).arg(&nch_i).arg(&out_rs).arg(&out_hs).arg(&base_ptr);
         let cfg_c = LaunchConfig {
             grid_dim: (h as u32, rows as u32, 1),
             block_dim: (256, 1, 1),
@@ -369,7 +419,7 @@ pub(crate) fn decode_partial(q: &Tensor, k: &Tensor, v: &Tensor, p: &SdpaParams)
         let mut b = stream.launch_builder(&split);
         b.arg(&qp).arg(&k_ptr).arg(&v_ptr).arg(&part_ptr).arg(&meta_ptr).arg(&scale);
         b.arg(&n_rep_i).arg(&h_i).arg(&l_i).arg(&rows_i).arg(&chunk_i).arg(&nch_i);
-        b.arg(&q_hs).arg(&q_rs).arg(&k_hs).arg(&v_hs);
+        b.arg(&q_hs).arg(&q_rs).arg(&k_hs).arg(&v_hs).arg(&NO_BASE);
         let cfg_s = LaunchConfig { grid_dim: (nchunks as u32, kvh as u32, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 };
         unsafe { b.launch(cfg_s) }.w()?;
         let part = Tensor::from((Storage::Cuda(CudaStorage::wrap_cuda_slice(part, dev.clone())), Shape::from((h, nchunks, HEAD_DIM))));

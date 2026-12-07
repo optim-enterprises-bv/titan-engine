@@ -39,7 +39,28 @@ pub struct GdnStateStep {
     dtype: DType,
 }
 
+#[cfg(feature = "cuda")]
+type ZJoin = Option<candle_core::cuda::Fork>;
+#[cfg(not(feature = "cuda"))]
+type ZJoin = Option<()>;
+
+fn join_z(j: ZJoin) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if let Some(j) = j {
+        j.join()?;
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = j;
+    Ok(())
+}
+
 impl GdnStateStep {
+    /// Advance `cache` in place by the first `keep` rows of a `GatedDeltaNet::forward_verify_rows`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn commit_rows(&self, cache: &GdnLayerCache, rows: &backend::RowsInputs, keep: usize) -> Result<()> {
+        backend::decode_rows_commit(rows, &self.conv1d_weight, &self.a_log, &self.dt_bias, &self.dims, cache, keep)
+    }
+
     pub fn apply(&self, cache: &mut GdnLayerCache, row: &DecodeRowInputs) -> Result<()> {
         let mixed =
             backend::causal_conv1d(&row.mixed_qkv, &self.conv1d_weight, &self.dims, cache, RecurrentBatchKind::Decode)?;
@@ -247,13 +268,28 @@ impl GatedDeltaNet {
         mm: &super::projection::DecodeMatmuls,
         on_row: &mut dyn FnMut(usize, &mut GdnLayerCache, DecodeRowInputs) -> Result<()>,
     ) -> Result<Tensor> {
-        self.decode_rows(x, cache, mm, on_row)
+        self.decode_rows(x, cache, None, mm, on_row)
+    }
+
+    /// `forward_decode_rows` of 2+ rows leaving the state after row 0 in `spare` and after the last row in `cache`:
+    /// row 0 goes `cache` -> `spare` and row 1 `spare` -> `cache` (out of place), later rows update `cache` in place.
+    /// A fully accepted verification then needs no state copy; a partial one restores the spare and replays.
+    pub fn forward_decode_rows_split(
+        &self,
+        x: &Tensor,
+        cache: &mut GdnLayerCache,
+        spare: &mut GdnLayerCache,
+        mm: &super::projection::DecodeMatmuls,
+        on_row: &mut dyn FnMut(usize, &mut GdnLayerCache, DecodeRowInputs) -> Result<()>,
+    ) -> Result<Tensor> {
+        self.decode_rows(x, cache, Some(spare), mm, on_row)
     }
 
     fn decode_rows(
         &self,
         x: &Tensor,
         cache: &mut GdnLayerCache,
+        mut spare: Option<&mut GdnLayerCache>,
         mm: &super::projection::DecodeMatmuls,
         on_row: &mut dyn FnMut(usize, &mut GdnLayerCache, DecodeRowInputs) -> Result<()>,
     ) -> Result<Tensor> {
@@ -261,6 +297,7 @@ impl GatedDeltaNet {
         let (batch_size, seq_len, _) = x.dims3()?;
         let dtype = x.dtype();
         let d = &self.dims;
+        let mut z_join: ZJoin = None;
         // (conv input, z, per-row (b, a)): b and a feed the recurrence one row at a time
         let (mixed_qkv, z, ba) = match &self.input_proj {
             GdnInputProjection::Split {
@@ -269,18 +306,10 @@ impl GatedDeltaNet {
                 in_proj_b,
                 in_proj_a,
             } => {
-                // F32-activation weights cast each row in and out: cast the rows in once
-                let f32_in = x.dtype() != DType::F32
-                    && [in_proj_b, in_proj_a].iter().all(|w| w.quantized_act_type() == Some(DType::F32));
-                let xs = if f32_in { x.to_dtype(DType::F32)? } else { x.clone() };
-                let [qkv, z] = <[Tensor; 2]>::try_from((mm.many)(&[in_proj_qkv, in_proj_z], x)?)
-                    .map_err(|_| candle_core::Error::msg("GDN decode rows: two input projections expected"))?;
-                // every row as its decode step's kernel computes it alone
-                let [b, a] = <[Tensor; 2]>::try_from((mm.lone)(&[in_proj_b, in_proj_a], &xs)?)
-                    .map_err(|_| candle_core::Error::msg("GDN decode rows: two gate projections expected"))?;
+                let (qkv, z, b, a, join) = self.split_projections(x, mm, in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)?;
+                z_join = join;
                 let gate = |y: Tensor, r: usize| -> Result<Tensor> {
-                    let y = y.reshape((batch_size, seq_len, d.num_v_heads))?.narrow(1, r, 1)?;
-                    if f32_in { y.to_dtype(dtype) } else { Ok(y) }
+                    y.reshape((batch_size, seq_len, d.num_v_heads))?.narrow(1, r, 1)?.to_dtype(dtype)
                 };
                 (
                     qkv.reshape((batch_size, seq_len, d.conv_dim))?,
@@ -297,8 +326,33 @@ impl GatedDeltaNet {
             }
         };
         let mut ys = Vec::with_capacity(seq_len);
+        let spare = spare.filter(|_| seq_len > 1);
+        #[cfg(feature = "cuda")]
+        let oop = spare.as_deref().is_some_and(|sp| backend::decode_row_oop_ok(&self.dims, cache, sp));
+        #[cfg(not(feature = "cuda"))]
+        let oop = false;
+        let mut spare = spare;
         for r in 0..seq_len {
             let row = DecodeRowInputs { mixed_qkv: mixed_qkv.narrow(1, r, 1)?, b: ba[r].0.clone(), a: ba[r].1.clone() };
+            #[cfg(feature = "cuda")]
+            if oop && r < 2 {
+                let sp = spare.as_deref_mut().expect("checked with oop");
+                let (src, dst) = if r == 0 { (&*cache, &mut *sp) } else { (&*sp, &mut *cache) };
+                ys.push(backend::decode_row_oop(
+                    &row.mixed_qkv,
+                    &self.conv1d_weight,
+                    &ba[r].0,
+                    &ba[r].1,
+                    &self.a_log,
+                    &self.dt_bias,
+                    &self.dims,
+                    src,
+                    dst,
+                    dtype,
+                )?);
+                on_row(r, dst, row)?;
+                continue;
+            }
             let mixed = backend::causal_conv1d(
                 &row.mixed_qkv,
                 &self.conv1d_weight,
@@ -318,10 +372,87 @@ impl GatedDeltaNet {
                 cache,
                 dtype,
             )?);
+            // no out-of-place kernel for these shapes: the state after row 0 is copied to the spare
+            if r == 0 && !oop {
+                if let Some(sp) = spare.as_deref_mut() {
+                    sp.conv_state.slice_set(&cache.conv_state.contiguous()?, 0, 0)?;
+                    sp.recurrent_state.slice_set(&cache.recurrent_state.contiguous()?, 0, 0)?;
+                }
+            }
             on_row(r, cache, row)?;
         }
         let y = Tensor::cat(&ys, 1)?;
+        join_z(z_join)?;
         self.finish_forward_with(y, z, batch_size, seq_len, lin)
+    }
+
+    /// The four split input projections of decode rows `x`: (qkv, z, b, a) as the matmuls give them. On CUDA z, which
+    /// only the gated norm reads, runs on a parallel branch beside the rest; join it (`join_z`) before reading z.
+    #[allow(clippy::type_complexity)]
+    fn split_projections(
+        &self,
+        x: &Tensor,
+        mm: &super::projection::DecodeMatmuls,
+        in_proj_qkv: &Arc<dyn QuantMethod>,
+        in_proj_z: &Arc<dyn QuantMethod>,
+        in_proj_b: &Arc<dyn QuantMethod>,
+        in_proj_a: &Arc<dyn QuantMethod>,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, ZJoin)> {
+        #[cfg(feature = "cuda")]
+        if let candle_core::Device::Cuda(dev) = x.device() {
+            let (batch_size, seq_len, _) = x.dims3()?;
+            let d = &self.dims;
+            // every element is written by the branch before the join
+            let zb = unsafe { Tensor::empty((batch_size, seq_len, d.num_v_heads * d.head_v_dim), x.dtype(), x.device())? };
+            let join = dev.fork(vec![x.clone(), zb.clone()], || zb.slice_set(&(mm.lin)(in_proj_z, x)?, 0, 0))?;
+            let [qkv, b, a] = <[Tensor; 3]>::try_from((mm.many)(&[in_proj_qkv, in_proj_b, in_proj_a], x)?)
+                .map_err(|_| candle_core::Error::msg("GDN decode rows: three input projections expected"))?;
+            return Ok((qkv, zb, b, a, Some(join)));
+        }
+        // one quantization of the rows for all four projections
+        let [qkv, z, b, a] = <[Tensor; 4]>::try_from((mm.many)(&[in_proj_qkv, in_proj_z, in_proj_b, in_proj_a], x)?)
+            .map_err(|_| candle_core::Error::msg("GDN decode rows: four input projections expected"))?;
+        Ok((qkv, z, b, a, None))
+    }
+
+    /// Whether `forward_verify_rows` takes rows on `cache`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn verify_rows_ok(&self, cache: &GdnLayerCache) -> bool {
+        matches!(self.input_proj, GdnInputProjection::Split { .. }) && backend::decode_rows_ok(&self.dims, cache)
+    }
+
+    /// Verification rows `x` (one sequence) with the multi-row kernels: the output and the row inputs a later
+    /// `GdnStateStep::commit_rows` advances the states by; `cache` stays as it was. `None` where those kernels or the
+    /// split projections do not apply.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn forward_verify_rows(
+        &self,
+        x: &Tensor,
+        cache: &GdnLayerCache,
+        mm: &super::projection::DecodeMatmuls,
+    ) -> Result<Option<(Tensor, backend::RowsInputs)>> {
+        let GdnInputProjection::Split { in_proj_qkv, in_proj_z, in_proj_b, in_proj_a } = &self.input_proj else {
+            return Ok(None);
+        };
+        if !backend::decode_rows_ok(&self.dims, cache) {
+            return Ok(None);
+        }
+        let (batch_size, seq_len, _) = x.dims3()?;
+        let dtype = x.dtype();
+        let d = &self.dims;
+        let act = cache.conv_state.dtype();
+        let (qkv, z, b, a, join) = self.split_projections(x, mm, in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)?;
+        // the per-row path's conversions: (projection -> x dtype -> state dtype) for b and a
+        let ba = |t: Tensor| -> Result<Tensor> { t.reshape((batch_size, seq_len, d.num_v_heads))?.to_dtype(dtype)?.to_dtype(act)?.contiguous() };
+        let rows = backend::RowsInputs {
+            qkv: qkv.reshape((batch_size, seq_len, d.conv_dim))?.to_dtype(act)?.contiguous()?,
+            b: ba(b)?,
+            a: ba(a)?,
+        };
+        let y = backend::decode_rows_verify(&rows, &self.conv1d_weight, &self.a_log, &self.dt_bias, d, cache, dtype)?;
+        join_z(join)?;
+        let z = z.reshape((batch_size, seq_len, d.num_v_heads, d.head_v_dim))?;
+        Ok(Some((self.finish_forward_with(y, z, batch_size, seq_len, &mm.lin)?, rows)))
     }
 
     /// The causal conv of rows that continue `cache.conv_state` (the prompt path with its carry).

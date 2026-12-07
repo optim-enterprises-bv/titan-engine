@@ -196,7 +196,9 @@ pub fn run() -> bool {
             }
         }
     }
-    let ok = bad_pub == 0 && bad_out == 0 && err == 0;
+    let bad_put = put_check(m);
+    let ok = bad_pub == 0 && bad_out == 0 && err == 0 && bad_put == 0;
+    println!("db_put_u32: {} words differing", bad_put);
     println!(
         "titan_doorbell: {LAYERS} layers (publish + wait/scatter or collect, one stream, no host sync), {} missed rows; \
          published mismatches {bad_pub}, output words differing {bad_out}, error word {err}; enqueue {:.1} ms, total {:.1} ms ({:.1} us/layer) -> {}",
@@ -207,4 +209,47 @@ pub fn run() -> bool {
         if ok { "PASS" } else { "FAIL" }
     );
     ok
+}
+
+/// `db_put_u32`: scattered u32 stores (addresses and values in pinned host memory) into a device map; returns the
+/// words differing from the expected map.
+fn put_check(m: cu::CUmodule) -> usize {
+    const MAP: usize = 4096;
+    const N_PUT: usize = 700;
+    let put = func(m, "db_put_u32");
+    let map = dalloc(MAP * 4);
+    let mut want = vec![0u32; MAP];
+    let mut r = Rng(0x5eed);
+    let mut pairs: Vec<(u64, u32)> = Vec::new();
+    for _ in 0..N_PUT {
+        let i = (r.next() % MAP as u64) as usize;
+        if pairs.iter().any(|&(a, _)| a == map + 4 * i as u64) {
+            continue;
+        }
+        let v = r.next() as u32;
+        want[i] = v;
+        pairs.push((map + 4 * i as u64, v));
+    }
+    let n = pairs.len();
+    let mut hp: *mut c_void = std::ptr::null_mut();
+    unsafe { ck!(cu::cuMemHostAlloc(&mut hp, n * 12, 0)) };
+    let (ha, hv) = (hp as *mut u64, unsafe { (hp as *mut u8).add(n * 8) } as *mut u32);
+    for (i, &(a, v)) in pairs.iter().enumerate() {
+        unsafe {
+            *ha.add(i) = a;
+            *hv.add(i) = v;
+        }
+    }
+    let (mut a, mut v, mut nn) = (ha as u64, hv as u64, n as u32);
+    let mut args = [&mut a as *mut u64 as *mut c_void, &mut v as *mut u64 as *mut c_void, &mut nn as *mut u32 as *mut c_void];
+    unsafe {
+        launch(put, n.div_ceil(128) as u32, 128, &mut args);
+        ck!(cu::cuCtxSynchronize());
+    }
+    let mut got = vec![0u32; MAP];
+    unsafe {
+        ck!(cu::cuMemcpyDtoH_v2(got.as_mut_ptr() as *mut c_void, map, MAP * 4));
+        ck!(cu::cuMemFreeHost(hp));
+    }
+    got.iter().zip(&want).filter(|(g, w)| g != w).count()
 }

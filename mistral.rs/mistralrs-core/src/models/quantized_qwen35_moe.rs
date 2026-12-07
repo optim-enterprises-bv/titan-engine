@@ -815,10 +815,8 @@ impl FullAttention {
             return y.transpose(1, 2)?.reshape((b_sz, n, ()));
         }
         let past = k.dim(2)? - n;
-        // rows from `first` on (their key counts at or above the flash-decode threshold) share one
-        // flash-decode call; each still equals its decode step (the kernel is row-exact)
-        // verification is not row-exact: every row on the one flash call, which reads the cache once
-        let min_kv = (n > 1).then_some(1);
+        // every row on the one flash call at any key count (it reads the fp8 cache without widening it)
+        let min_kv = Some(1);
         let first = crate::attention::flash_decode_first_row(q, &k, &v, past, n, &self.sdpa_params, min_kv);
         let mut ys = (0..first)
             .map(|r| {
@@ -890,6 +888,19 @@ impl FullAttention {
         let y = y.transpose(1, 2)?.reshape((b_sz, n, ()))?;
         let gate = candle_nn::ops::sigmoid(&gate.to_dtype(y.dtype())?)?;
         lin(&self.wo, &y.broadcast_mul(&gate)?.to_dtype(x.dtype())?)
+    }
+
+    /// `forward_decode_rows` for a CUDA graph: the rows go to the cache buffers `kv` (full capacity, see
+    /// `KvCache::device_buffers`) at the position `positions` starts with, read on the device; the graph serves every
+    /// start up to `past_max`. The caller moves the cache length on after the graph.
+    #[cfg(feature = "cuda")]
+    fn forward_decode_rows_dyn(&self, x: &Tensor, kv: &(Tensor, Tensor), positions: &Tensor, past_max: usize) -> Result<Tensor> {
+        let (q, k, v, gate) = self.decode_rows_qkv(x, positions)?;
+        let (kc, vc) = kv;
+        crate::titan_dynput::put_rows(kc, &k.to_dtype(kc.dtype())?.contiguous()?, positions, 2)?;
+        crate::titan_dynput::put_rows(vc, &v.to_dtype(vc.dtype())?.contiguous()?, positions, 2)?;
+        let y = crate::attention::flash_decode_rows_dyn(&q, kc, vc, positions, past_max, &self.sdpa_params)?;
+        self.decode_rows_out(&y, &gate, x.dtype())
     }
 
     /// `forward_decode_rows` after the attention `y`: the output gate and `wo`.
@@ -1124,9 +1135,42 @@ impl MoeBlock {
     fn forward_rows(&self, xs: &Tensor) -> Result<Tensor> {
         let (_, n, hidden) = xs.dims3()?;
         let dtype = xs.dtype();
+        // the shared expert on a parallel branch, beside the router, routed experts and CPU expert wait
+        #[cfg(feature = "cuda")]
+        if let Device::Cuda(dev) = xs.device() {
+            let flat = xs.reshape((n, hidden))?.to_dtype(DType::F32)?;
+            // every element is written by the branch before the join
+            let sh = unsafe { Tensor::empty((n, hidden), DType::F32, xs.device())? };
+            let logits = unsafe { Tensor::empty((n, self.shared.gate_inp.dim(1)?), DType::F32, xs.device())? };
+            let fork = dev.fork(vec![flat.clone(), sh.clone(), logits.clone()], || {
+                logits.slice_set(&flat.matmul(&self.shared.gate_inp)?, 0, 0)?;
+                sh.slice_set(&self.shared_rows(&flat)?, 0, 0)
+            })?;
+            let routed = (|| -> Result<_> {
+                let topk = self.route_logits(&self.router.forward(&flat)?)?;
+                let routed = self.experts.forward(&flat.reshape((n, 1, hidden))?, &topk.indices)?;
+                Ok((topk, routed))
+            })();
+            fork.join()?;
+            let (topk, routed) = routed?;
+            return self.finish_rows(&flat, &routed, &topk.values, &logits, dtype, Some(sh));
+        }
         let (flat, topk, logits) = self.route_rows(xs)?;
-        let routed = self.experts.forward(&flat.reshape((n, 1, hidden))?, &topk.indices)?;
-        self.finish_rows(&flat, &routed, &topk.values, &logits, dtype)
+        // the shared expert runs while the CPU computes the routed experts the GPU does not hold
+        let mut shared = None;
+        let routed = self.experts.forward_mid(&flat.reshape((n, 1, hidden))?, &topk.indices, &mut || {
+            shared = Some(self.shared_rows(&flat)?);
+            Ok(())
+        })?;
+        self.finish_rows(&flat, &routed, &topk.values, &logits, dtype, shared)
+    }
+
+    /// The shared expert of rows `flat` `(n, hidden)` before its gate, F32.
+    fn shared_rows(&self, flat: &Tensor) -> Result<Tensor> {
+        let sh = &self.shared;
+        let [g, u] = <[Tensor; 2]>::try_from(lin_rows_many(&[&sh.gate, &sh.up], flat)?)
+            .map_err(|_| candle_core::Error::msg("qwen35: two shared-expert projections expected"))?;
+        lin_rows(&sh.down, &crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?)?.to_dtype(DType::F32)
     }
 
     /// `forward_rows` before the routed experts: `(flat, top-k, shared-expert gate logits)`.
@@ -1141,13 +1185,14 @@ impl MoeBlock {
 
     /// `forward_rows` after the routed experts: weighted sum plus the shared expert gated by sigmoid(`logits`),
     /// `(1, n, hidden)`; one `titan_moe_epilogue_f32` (same ops, same order) for f32 routed outputs on CUDA.
-    fn finish_rows(&self, flat: &Tensor, routed: &Tensor, weights: &Tensor, logits: &Tensor, dtype: DType) -> Result<Tensor> {
+    /// `shared`: the shared expert already computed (`shared_rows`), else computed here.
+    fn finish_rows(&self, flat: &Tensor, routed: &Tensor, weights: &Tensor, logits: &Tensor, dtype: DType, shared: Option<Tensor>) -> Result<Tensor> {
         let (n, hidden) = flat.dims2()?;
-        let sh = &self.shared;
         let shared = || -> Result<Tensor> {
-            let g = lin_rows(&sh.gate, flat)?;
-            let u = lin_rows(&sh.up, flat)?;
-            lin_rows(&sh.down, &crate::ops::mul_and_act(&g, &u, crate::layers::Activation::Silu)?)?.to_dtype(DType::F32)
+            match &shared {
+                Some(s) => Ok(s.clone()),
+                None => self.shared_rows(flat),
+            }
         };
         #[cfg(feature = "cuda")]
         if routed.device().is_cuda() && routed.dtype() == DType::F32 {
@@ -1433,6 +1478,15 @@ impl Ffn {
 }
 
 impl Ffn {
+    /// Whether a batch-1 forward stays on the GPU stream (a graph segment can hold it).
+    #[cfg(feature = "cuda")]
+    fn graph_capturable(&self) -> bool {
+        match self {
+            Self::Moe(moe) => moe.experts.graph_capturable(),
+            Self::Dense(_) => true,
+        }
+    }
+
     /// Rows of a speculative verification, each bit-identical to its decode step (see `MoeBlock::forward_rows`).
     fn forward_rows(&self, xs: &Tensor) -> Result<Tensor> {
         match self {
@@ -1486,11 +1540,15 @@ pub struct ModelWeights {
     prefix_points: Mutex<HashMap<usize, Vec<Arc<HybridPrefixPoint>>>>,
     /// The captured decode segments (see `forward_trunk_graphed`).
     #[cfg(feature = "cuda")]
-    graphs: super::titan_graph::SegmentGraphs,
+    graphs: Arc<super::titan_graph::SegmentGraphs>,
+    /// Per GDN layer: (conv, recurrent) state after a verification's row 0 (`forward_decode_rows_split`)
+    gdn_spares: GdnSpares,
     /// qwen4exp: the final hyper-connection mixer (it is the output norm) and the stream count
     hc_head: Option<(HcMix, usize)>,
     ub_probe: Option<super::ubtree_probe::UbProbe>,
     dflash: Option<super::qwen35_dflash::QwenDFlash>,
+    /// The LM head's first `DRAFT_VOCAB` rows for DFlash drafts
+    dflash_head: Option<Arc<dyn QuantMethod>>,
 }
 
 #[cfg(feature = "cuda")]
@@ -1710,6 +1768,13 @@ const MTP_GROUPED_MIN_ROWS: usize = 128;
 
 /// Most rows an MTP catch-up pass takes through the flash-decode rows path (the row-exact matvec limit).
 const MTP_CATCHUP_MAX_ROWS: usize = 8;
+
+/// Past keys one captured verify or draft graph with attention inside serves: past this it is captured again.
+const DYN_KV_BUCKET: usize = 1024;
+
+/// Layers where the verify graphs with attention inside end: launching a graph costs host time per node, so the first
+/// is small (the GPU waits for it) and each later launch runs while the GPU works through the one before.
+const DYN_SEGMENT_ENDS: [usize; 2] = [1, 5];
 /// Query heads per KV head of the bitmap flash-prefill kernel (`flash_prefill_w8_sel`).
 const FLASH_SEL_REP: usize = 8;
 
@@ -1965,6 +2030,18 @@ const FFN_GATE_ROWS: usize = 128;
 /// Most rows (a batch's verifications) `lin_rows_as` takes through MMQ, past the rows kernels' `MAX_ROWS`.
 const VERIFY_MMQ_MAX_ROWS: usize = 64;
 
+/// Fewest rows that take tensor-core MMQ: the row-exact DP4A kernels are issue-bound, their time grows with each row.
+const VERIFY_MMQ_MIN_ROWS: usize = 4;
+
+/// Fewest rows a Q8_0 weight multiplies on the int8 MMA rows kernel (one weight read for every row).
+const VERIFY_MMA_MIN_ROWS: usize = 3;
+
+fn q8_0_mma_ok(q: &candle_core::quantized::QTensor, rows: usize) -> bool {
+    q.dtype() == GgmlDType::Q8_0
+        && (VERIFY_MMA_MIN_ROWS..=mistralrs_quant::mmvq_rows::MAX_ROWS).contains(&rows)
+        && q.shape().dims().last().is_some_and(|&k| k % mistralrs_quant::mmvq_rows::MMA_K_MULTIPLE == 0)
+}
+
 /// A KV cache split between the GPU and host RAM (`TITAN_KV_SPILL`) attends without per-key selection.
 fn qsa_unsupported() -> bool {
     crate::titan_hostkv::enabled() && crate::kv_cache::kv_spill()
@@ -2053,7 +2130,7 @@ fn lin_rows_shared(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Re
 fn lin_rows_mmq_shared(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Option<Vec<Tensor>>> {
     let k = x.dim(D::Minus1)?;
     let rows = x.elem_count() / k;
-    if rows <= mistralrs_quant::mmvq_rows::MAX_ROWS || rows > VERIFY_MMQ_MAX_ROWS {
+    if rows < VERIFY_MMQ_MIN_ROWS || rows > VERIFY_MMQ_MAX_ROWS {
         return Ok(None);
     }
     let Some(qs) = ws
@@ -2108,13 +2185,19 @@ fn lin_rows_q8(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Result
                 })
             })
             .collect();
-        if let (true, Some(qs)) = (rows > 1 && rows <= mistralrs_quant::mmvq_rows::MAX_ROWS, qs) {
+        let mma = qs.as_ref().is_some_and(|qs| qs.iter().all(|q| q8_0_mma_ok(q, rows)));
+        let rows_kernel = rows > 1 && rows <= mistralrs_quant::mmvq_rows::MAX_ROWS && (rows < VERIFY_MMQ_MIN_ROWS || !narrow || mma);
+        if let (true, Some(qs)) = (rows_kernel, qs) {
             let narrowed = narrow_matvec(x).filter(|_| narrow);
             let q8 = mistralrs_quant::mmvq_rows::quantize_rows(narrowed.as_ref().unwrap_or(x))?;
             return qs
                 .iter()
                 .map(|q| {
-                    let y = mistralrs_quant::mmvq_rows::plain_rows_q8(q, &q8)?;
+                    let y = if mma {
+                        mistralrs_quant::mmvq_rows::q8_0_mma_rows(q, &q8)?
+                    } else {
+                        mistralrs_quant::mmvq_rows::plain_rows_q8(q, &q8)?
+                    };
                     if narrowed.is_some() { y.to_dtype(x.dtype()) } else { Ok(y) }
                 })
                 .collect::<Result<Vec<_>>>()
@@ -2122,24 +2205,6 @@ fn lin_rows_q8(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Result
         }
     }
     Ok(None)
-}
-
-/// Each `[b, n, k]` row through `w.forward` alone, as its own one-token decode step: the rows kernels where they
-/// cover the weights (per row the same product), otherwise one call per row.
-fn lin_rows_lone(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Vec<Tensor>> {
-    if let Some(ys) = lin_rows_q8(ws, x, false)? {
-        return Ok(ys);
-    }
-    let (b, n, _) = x.dims3()?;
-    ws.iter()
-        .map(|w| {
-            let ys = (0..b)
-                .flat_map(|i| (0..n).map(move |r| (i, r)))
-                .map(|(i, r)| w.forward(&x.narrow(0, i, 1)?.narrow(1, r, 1)?))
-                .collect::<Result<Vec<_>>>()?;
-            Tensor::cat(&ys, 1)?.reshape((b, n, ()))
-        })
-        .collect()
 }
 
 fn lin_rows_many(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Vec<Tensor>> {
@@ -2151,9 +2216,25 @@ fn lin_rows_many_decode(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Vec<
 }
 
 /// The GDN matmuls of a verification (`lin_rows`), and of a batch of one-token decodes (`lin_rows_decode`).
-static VERIFY_MATMULS: DecodeMatmuls = DecodeMatmuls { lin: lin_rows, many: lin_rows_many, lone: lin_rows_lone };
+static VERIFY_MATMULS: DecodeMatmuls = DecodeMatmuls { lin: lin_rows, many: lin_rows_many };
+
+/// A verification's GDN rows with the multi-row kernels (the pool states only read): the output, and the rows'
+/// inputs pushed to `saved` for the rollback's commit.
+#[cfg(feature = "cuda")]
+fn verify_rows_multi(gdn: &GatedDeltaNet, h: &Tensor, cache: &GdnLayerCache, saved: &mut Vec<Tensor>) -> Result<Tensor> {
+    let (y, rows) = gdn
+        .forward_verify_rows(h, cache, &VERIFY_MATMULS)?
+        .ok_or_else(|| candle_core::Error::msg("qwen4exp verify: multi-row GDN not applicable"))?;
+    saved.extend([rows.qkv, rows.b, rows.a]);
+    Ok(y)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn verify_rows_multi(_: &GatedDeltaNet, _: &Tensor, _: &GdnLayerCache, _: &mut Vec<Tensor>) -> Result<Tensor> {
+    unreachable!("multi-row GDN verification is CUDA only")
+}
 static DECODE_MATMULS: DecodeMatmuls =
-    DecodeMatmuls { lin: lin_rows_decode, many: lin_rows_many_decode, lone: lin_rows_lone };
+    DecodeMatmuls { lin: lin_rows_decode, many: lin_rows_many_decode };
 
 /// Weight formats the rows kernels cover.
 #[cfg(feature = "cuda")]
@@ -2201,7 +2282,15 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
         return w.forward(x);
     }
     #[cfg(feature = "cuda")]
-    if narrow && rows > mistralrs_quant::mmvq_rows::MAX_ROWS && rows <= VERIFY_MMQ_MAX_ROWS && !w.has_bias() {
+    #[cfg(feature = "cuda")]
+    if !w.has_bias() {
+        if let Some(q) = w.get_qtensor().filter(|q| q.device().is_cuda() && q8_0_mma_ok(q, rows) && mistralrs_quant::mmvq_rows::supports(q, x)) {
+            let xn = narrow_matvec(x).filter(|_| narrow).unwrap_or_else(|| x.clone());
+            let y = mistralrs_quant::mmvq_rows::q8_0_mma_rows(&q, &mistralrs_quant::mmvq_rows::quantize_rows(&xn)?)?;
+            return y.to_dtype(x.dtype());
+        }
+    }
+    if narrow && rows >= VERIFY_MMQ_MIN_ROWS && rows <= VERIFY_MMQ_MAX_ROWS && !w.has_bias() {
         if let Some(q) = w.get_qtensor().filter(|q| q.device().is_cuda() && mistralrs_quant::supports_mmq(q.dtype())) {
             let xn = narrow_matvec(x).unwrap_or_else(|| x.clone()).reshape((rows, k))?;
             let y = mistralrs_quant::mmq_plain(&q, &xn)?;
@@ -2380,6 +2469,13 @@ enum GdnRollback {
     /// The pool holds the state after row 0. Per GDN layer: (layer, its state update, the inputs of rows 1..):
     /// the kept ones are replayed onto it, so no copy of the states (~150 MiB per sequence) is ever made.
     Replay(Vec<(usize, GdnStateStep, Vec<DecodeRowInputs>)>),
+    /// The pool holds the state after the last row and the layer's `gdn_spare` the state after row 0: a fully
+    /// accepted verification keeps the pool as is, a partial one restores the spare and replays the kept rows.
+    Spare(Vec<(usize, GdnStateStep, Vec<DecodeRowInputs>)>),
+    /// The pool holds the state before the verification (its rows only read it). Per GDN layer: (layer, its state
+    /// update, the rows' inputs): the kept rows are committed onto the pool.
+    #[cfg(feature = "cuda")]
+    Commit(Vec<(usize, GdnStateStep, crate::titan_gdn::backend::RowsInputs)>),
 }
 
 #[derive(Default)]
@@ -2758,7 +2854,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
         dtype: DType,
     ) -> Result<Self> {
         let arch = ct.arch().to_string();
-        NARROW_MATVEC.store(arch != "qwen35moe", std::sync::atomic::Ordering::Relaxed);
+        // MoE models quantize their f32 rows directly (no bf16 round trip around every matvec)
+        NARROW_MATVEC.store(!matches!(arch.as_str(), "qwen35moe" | "qwen4exp"), std::sync::atomic::Ordering::Relaxed);
         let metadata = ContentMetadata {
             path_prefix: &arch,
             metadata: ct.get_metadata(),
@@ -2971,6 +3068,8 @@ impl ModelConfig::FromGGUF for ModelWeights {
             });
         }
 
+        // DFlash drafts score the MTP draft head's vocabulary prefix
+        let dflash_head = if mistralrs_quant::titan_cfg::var("TITAN_DFLASH").is_ok() { load_draft_head(&mut ct, &prism, device)? } else { None };
         let mtp = if nextn > 0 && mtp_draft_len() > 0 {
             if nextn > 1 {
                 tracing::warn!("{arch}: {nextn} nextn blocks, using the first only");
@@ -3073,9 +3172,11 @@ impl ModelConfig::FromGGUF for ModelWeights {
             prefix_points: Mutex::new(HashMap::new()),
             #[cfg(feature = "cuda")]
             graphs: Default::default(),
+            gdn_spares: Default::default(),
             hc_head,
             ub_probe: None,
             dflash: None,
+            dflash_head,
         };
         let n_layers = model.layers.len();
         let embed = |ids: &Tensor| model.tok_embeddings.forward(ids, &model.device);
@@ -3143,6 +3244,8 @@ impl ModelWeights {
     }
 
     fn forward_inner(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        self.expert_admission(input_ids.dim(1)?)?;
         if input_ids.dim(0)? > 1
             && matches!(ctx.recurrent_batch_kind(), Some(RecurrentBatchKind::Decode))
             && self.cache.hybrid().ragged.is_some()
@@ -3161,8 +3264,18 @@ impl ModelWeights {
             // a decode step carrying staged speculative tokens
             if self.hc_head.is_some() {
                 #[cfg(feature = "cuda")]
-                if self.device.is_cuda() && self.mapper.as_ref().is_none_or(|m| m.get_unique_devices().len() == 1) && !ctx.is_paged() {
-                    return self.forward_verify_hc_graphed(input_ids, ctx);
+                if self.device.is_cuda()
+                    && self.mapper.as_ref().is_none_or(|m| m.get_unique_devices().len() == 1)
+                    && !ctx.is_paged()
+                    && self.layers.iter().all(|l| !matches!(&l.ffn, Ffn::Moe(m) if !m.experts.graph_capturable()))
+                {
+                    if let Some(logits) = self.forward_verify_hc_dyn(input_ids, ctx)? {
+                        return Ok(logits);
+                    }
+                    // the span graphs do not record DFlash taps
+                    if self.dflash.is_none() {
+                        return self.forward_verify_hc_graphed(input_ids, ctx);
+                    }
                 }
                 return self.forward_verify_hc(input_ids, ctx);
             }
@@ -3387,6 +3500,10 @@ impl ModelWeights {
                 x = ple.forward(&x, &ids_host, slot, pos)?;
             }
             let (h, inject) = hc_attn.mix(&x)?;
+            // a DFlash tap of layer i - 1 is layer i's mixed block input, what the drafter was trained on
+            if i > 0 {
+                self.tap(i - 1, &h)?;
+            }
             let h = h.to_dtype(out_dtype)?;
             let sel = match &layer.qsa {
                 Some(qsa) => qsa.select(&h, slot, pos)?,
@@ -3399,6 +3516,12 @@ impl ModelWeights {
             x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
         }
         drop(hybrid_cache);
+        if let Some(d) = &self.dflash {
+            match recurrent_metadata.state_indices_host().filter(|h| h.len() == 1) {
+                Some(_) => d.finish_pass(slot, pos, true)?,
+                None => d.discard(),
+            }
+        }
         let x = x.to_device(&self.device)?;
         if self.mtp.is_some() {
             // the MTP head reads the streams before the final mixer
@@ -3653,6 +3776,9 @@ impl ModelWeights {
                 x = ple.forward(&x, &ids_host, slot, start)?;
             }
             let (h, inject) = hc_attn.mix(&x)?;
+            if i > 0 {
+                self.tap(i - 1, &h)?;
+            }
             let h = h.to_dtype(out_dtype)?;
             let sel = match &layer.qsa {
                 Some(qsa) => qsa.select(&h, slot, start)?,
@@ -3700,6 +3826,9 @@ impl ModelWeights {
             x = q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))?;
         }
         drop(hybrid_cache);
+        if let Some(d) = &self.dflash {
+            d.finish_pass(slot, start, false)?;
+        }
         let x = x.to_device(&self.device)?;
         let (out, _) = head.mix(&x)?;
         let logits = lin_rows(&self.output, &out.to_dtype(out_dtype)?.contiguous()?)?;
@@ -3714,6 +3843,229 @@ impl ModelWeights {
     /// doorbell experts) is one segment; the PLE gather and an attention layer's QSA selection and attention run
     /// eagerly between segments. Keyed by the row count and recurrent slot.
     #[cfg(feature = "cuda")]
+    /// `forward_verify_hc_graphed` with the attention layers inside the graphs (one graph per PLE-delimited region):
+    /// they append and attend at the position read from the device. `None` (nothing changed) when some layer cannot:
+    /// a QSA layer past its dense budget, a cache off the device or not at `start`.
+    #[cfg(feature = "cuda")]
+    fn forward_verify_hc_dyn(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Option<Tensor>> {
+        use super::titan_graph::{dptr, SegKey};
+        let g = &self.graphs;
+        let (head, hc) = self.hc_head.as_ref().expect("checked by the caller");
+        let n = input_ids.dim(1)?;
+        let start = ctx.seqlen_offsets().first().copied().ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing seqlen offset"))?;
+        let recurrent_metadata = ctx
+            .recurrent_metadata()
+            .cloned()
+            .ok_or_else(|| candle_core::Error::msg("qwen4exp: hybrid recurrent metadata is required"))?;
+        let slot = recurrent_metadata
+            .state_indices_host()
+            .and_then(|h| h.first().copied())
+            .ok_or_else(|| candle_core::Error::msg("qwen4exp verify: missing recurrent slot"))? as usize;
+        let mut hybrid_cache = self.cache.hybrid();
+        let bucket = start.next_multiple_of(DYN_KV_BUCKET).max(DYN_KV_BUCKET);
+        let mut kvs = HashMap::new();
+        let mut past_max = bucket;
+        for (l, layer) in self.layers.iter().enumerate() {
+            let Mixer::Attention(attn) = &layer.mixer else { continue };
+            let Some(HybridLayerCache::Attention(kv)) = hybrid_cache.get_mut(l) else { return Ok(None) };
+            kv.reserve(bucket + n)?;
+            let Some((kc, vc)) = kv.device_buffers(start, attn.dtype) else { return Ok(None) };
+            past_max = past_max.min(kc.dim(2)?.saturating_sub(n));
+            let keys = match &layer.qsa {
+                Some(qsa) => match qsa.dyn_buffer(slot, start, n, bucket + n)? {
+                    Some(b) => Some(b),
+                    None => return Ok(None),
+                },
+                None => None,
+            };
+            kvs.insert(l, ((kc, vc), keys));
+        }
+        if past_max < start {
+            return Ok(None);
+        }
+        let rows_positions = crate::pipeline::text_positions_tensor(&[start], n, &self.device)?;
+        let ids_host: Vec<u32> = if self.layers.iter().any(|l| l.ple.is_some()) { input_ids.flatten_all()?.to_vec1()? } else { Vec::new() };
+        let x0 = self.tok_embeddings.forward(input_ids, &self.device)?;
+        let out_dtype = x0.dtype();
+        let x = q4x::hc_init(&x0, *hc)?.contiguous()?;
+        let n_layers = self.layers.len();
+        let ffn_tail = |layer: &DecoderLayer, x: &Tensor, h: &Tensor, inject: &Tensor| -> Result<Tensor> {
+            let (_, hc_ffn) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+            let x = q4x::hc_combine(x, h, inject)?;
+            let (h, inject) = hc_ffn.mix(&x)?;
+            let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
+            q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))
+        };
+        // multi-row GDN kernels: the rows read the pool states, the rollback commits the kept ones
+        #[cfg(feature = "cuda")]
+        let multi = n > 1
+            && (0..n_layers).all(|l| match (&self.layers[l].mixer, hybrid_cache.get_mut(l)) {
+                (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
+                    match (pool.conv_state_row(slot), pool.recurrent_state_row(slot)) {
+                        (Ok(conv_state), Ok(recurrent_state)) => gdn.verify_rows_ok(&GdnLayerCache { conv_state, recurrent_state }),
+                        _ => false,
+                    }
+                }
+                _ => true,
+            });
+        #[cfg(not(feature = "cuda"))]
+        let multi = false;
+        // host work first (PLE n-gram gathers, GDN pool rows and spares), then the segments launch back to back
+        let mut ple_preps = self.ple_prepare_all(&ids_host, slot, start, &x)?;
+        let mut segs = Vec::new();
+        let mut lo = 0;
+        for hi in DYN_SEGMENT_ENDS.iter().copied().filter(|&e| e < n_layers).chain([n_layers]) {
+            let mut ples = Vec::new();
+            let mut gdn_rows = Vec::new();
+            let mut extra = vec![n as u64, slot as u64, past_max as u64, hi as u64];
+            for l in lo..hi {
+                if let Some(prep) = ple_preps.remove(&l) {
+                    ples.push((l, prep));
+                }
+                match (&self.layers[l].mixer, hybrid_cache.get_mut(l)) {
+                    (Mixer::Linear(_), Some(HybridLayerCache::Recurrent(pool))) => {
+                        let cache = GdnLayerCache { conv_state: pool.conv_state_row(slot)?, recurrent_state: pool.recurrent_state_row(slot)? };
+                        let (spare_conv, spare_rec) = self.gdn_spare(l, &cache.conv_state, &cache.recurrent_state)?;
+                        extra.extend([dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?, dptr(&spare_rec)?]);
+                        gdn_rows.push((l, cache, spare_conv, spare_rec));
+                    }
+                    (Mixer::Attention(_), _) => {
+                        let ((kc, vc), keys) = &kvs[&l];
+                        extra.extend([dptr(kc)?, dptr(vc)?]);
+                        if let Some(b) = keys {
+                            extra.push(dptr(b)?);
+                        }
+                    }
+                    _ => candle_core::bail!("qwen4exp: layer {l} cache kind does not match its mixer"),
+                }
+            }
+            segs.push((lo, hi, ples, gdn_rows, extra));
+            lo = hi;
+        }
+        let per_layer = if multi { 3 } else { 3 * n.saturating_sub(1) };
+        let mut gdn_replay = Vec::new();
+        #[cfg(feature = "cuda")]
+        let mut gdn_commit = Vec::new();
+        let mut x = x;
+        for (lo, hi, ples, gdn_rows, extra) in segs {
+            let mut inputs = vec![&x, &rows_positions];
+            for (_, prep) in &ples {
+                inputs.extend([&prep.emb, &prep.kept]);
+            }
+            let n_ple = ples.len();
+            let outs = g.run(SegKey { tag: "q4v.dyn", layer: lo, extra }, &inputs, |ins| {
+                let mut x = ins[0].clone();
+                let pos = &ins[1];
+                let mut hists = Vec::with_capacity(n_ple);
+                let mut replay = Vec::new();
+                let mut taps = Vec::new();
+                let mut gdn_it = gdn_rows.iter();
+                for l in lo..hi {
+                    let layer = &self.layers[l];
+                    if let Some(ple) = &layer.ple {
+                        let k = hists.len();
+                        let (y, hist) = ple.apply(&x, &ins[2 + 2 * k], &ins[3 + 2 * k])?;
+                        x = y;
+                        hists.push(hist);
+                    }
+                    let (hc_attn, _) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+                    let (h, inject) = hc_attn.mix(&x)?;
+                    if l > 0 && self.dflash.as_ref().is_some_and(|d| d.is_tap(l - 1)) {
+                        taps.push(h.clone());
+                    }
+                    let out = match &layer.mixer {
+                        Mixer::Linear(gdn) => {
+                            let (_, cache, spare_conv, spare_rec) = gdn_it.next().expect("one pool row per GDN layer");
+                            let h = to_dtype_narrowed(&h.to_dtype(out_dtype)?, self.gdn_dtype)?;
+                            if multi {
+                                verify_rows_multi(gdn, &h, cache, &mut replay)?
+                            } else {
+                                // after the call: the spare holds the state after row 0, the pool after the last row
+                                let mut gdn_cache = cache.clone();
+                                let mut keep = |r: usize, _: &mut GdnLayerCache, inputs: DecodeRowInputs| -> Result<()> {
+                                    if r > 0 {
+                                        replay.extend([inputs.mixed_qkv, inputs.b, inputs.a]);
+                                    }
+                                    Ok(())
+                                };
+                                if n > 1 {
+                                    let mut spare = GdnLayerCache { conv_state: spare_conv.clone(), recurrent_state: spare_rec.clone() };
+                                    gdn.forward_decode_rows_split(&h, &mut gdn_cache, &mut spare, &VERIFY_MATMULS, &mut keep)?
+                                } else {
+                                    gdn.forward_decode_rows(&h, &mut gdn_cache, &VERIFY_MATMULS, &mut keep)?
+                                }
+                            }
+                        }
+                        Mixer::Attention(attn) => {
+                            let h = h.to_dtype(out_dtype)?;
+                            let (kv, keys) = &kvs[&l];
+                            if let (Some(qsa), Some(b)) = (&layer.qsa, keys) {
+                                qsa.append_keys_dyn(&h, b, pos)?;
+                            }
+                            attn.forward_decode_rows_dyn(&h, kv, pos, past_max)?
+                        }
+                    };
+                    x = ffn_tail(layer, &x, &out.to_dtype(DType::F32)?, &inject.expect("layer mixers inject"))?;
+                }
+                let mut o = vec![x];
+                o.extend(hists);
+                o.extend(replay);
+                o.extend(taps);
+                Ok(o)
+            })?;
+            x = outs[0].clone();
+            let n_gdn_out = gdn_rows.len() * per_layer;
+            for (k, l) in (lo.max(1)..hi).filter(|&l| self.dflash.as_ref().is_some_and(|d| d.is_tap(l - 1))).enumerate() {
+                // detach from the graph's output buffer, which the next replay overwrites
+                self.tap(l - 1, &outs[1 + n_ple + n_gdn_out + k].copy()?)?;
+            }
+            for (k, (l, prep)) in ples.into_iter().enumerate() {
+                if let Some(ple) = &self.layers[l].ple {
+                    ple.commit(slot, start + n, prep.tokens, outs[1 + k].clone());
+                }
+            }
+            for (k, (l, ..)) in gdn_rows.iter().enumerate() {
+                let Mixer::Linear(gdn) = &self.layers[*l].mixer else { unreachable!("gdn_rows holds GDN layers") };
+                let first = 1 + n_ple + k * per_layer;
+                let o = &outs[first..first + per_layer];
+                #[cfg(feature = "cuda")]
+                if multi {
+                    let rows = crate::titan_gdn::backend::RowsInputs { qkv: o[0].clone(), b: o[1].clone(), a: o[2].clone() };
+                    gdn_commit.push((*l, gdn.state_step(self.gdn_dtype), rows));
+                    continue;
+                }
+                let rows = o
+                    .chunks(3)
+                    .map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() })
+                    .collect();
+                gdn_replay.push((*l, gdn.state_step(self.gdn_dtype), rows));
+            }
+        }
+        for l in kvs.keys() {
+            if let Some(HybridLayerCache::Attention(kv)) = hybrid_cache.get_mut(*l) {
+                kv.set_len(start + n)?;
+            }
+            if let Some(qsa) = &self.layers[*l].qsa {
+                qsa.commit_dyn(slot, start, start + n);
+            }
+        }
+        drop(hybrid_cache);
+        if let Some(d) = &self.dflash {
+            d.finish_pass(slot, start, false)?;
+        }
+        let (out, _) = head.mix(&x)?;
+        let logits = lin_rows(&self.output, &out.to_dtype(out_dtype)?.contiguous()?)?;
+        let mut st = self.spec.lock().expect("spec state poisoned");
+        // detach from the graph's output buffer: the MTP head reads it next step
+        st.last = Some((start, x.squeeze(0)?.copy()?));
+        #[cfg(feature = "cuda")]
+        let gdn = if multi { GdnRollback::Commit(gdn_commit) } else { GdnRollback::Spare(gdn_replay) };
+        #[cfg(not(feature = "cuda"))]
+        let gdn = GdnRollback::Spare(gdn_replay);
+        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn });
+        Ok(Some(logits))
+    }
+
     fn forward_verify_hc_graphed(&self, input_ids: &Tensor, ctx: &mut ModelForwardContext<'_>) -> Result<Tensor> {
         use super::titan_graph::{dptr, SegKey};
         let g = &self.graphs;
@@ -3736,81 +4088,151 @@ impl ModelWeights {
         let mut x = q4x::hc_init(&x0, *hc)?;
         let mut hybrid_cache = self.cache.hybrid();
         let mut gdn_replay = Vec::new();
-        for (i, layer) in self.layers.iter().enumerate() {
-            let (hc_attn, hc_ffn) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
-            if let Some(ple) = &layer.ple {
+        let n_layers = self.layers.len();
+        let ffn_tail = |layer: &DecoderLayer, x: &Tensor, h: &Tensor, inject: &Tensor| -> Result<Tensor> {
+            let (_, hc_ffn) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+            let x = q4x::hc_combine(x, h, inject)?;
+            let (h, inject) = hc_ffn.mix(&x)?;
+            let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
+            q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))
+        };
+        // one graph per span: the pending attention layer's FFN tail, the GDN layers up to the next attention layer and
+        // that layer's input mix; the attention itself (QSA selection, KV append) and PLE run between the spans
+        // multi-row GDN kernels: the rows read the pool states, the rollback commits the kept ones
+        #[cfg(feature = "cuda")]
+        let multi = n > 1
+            && (0..n_layers).all(|l| match (&self.layers[l].mixer, hybrid_cache.get_mut(l)) {
+                (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
+                    match (pool.conv_state_row(slot), pool.recurrent_state_row(slot)) {
+                        (Ok(conv_state), Ok(recurrent_state)) => gdn.verify_rows_ok(&GdnLayerCache { conv_state, recurrent_state }),
+                        _ => false,
+                    }
+                }
+                _ => true,
+            });
+        #[cfg(not(feature = "cuda"))]
+        let multi = false;
+        #[cfg(feature = "cuda")]
+        let mut gdn_commit = Vec::new();
+        let mut post: Option<(usize, Tensor, Tensor)> = None;
+        let mut i = 0usize;
+        while i < n_layers {
+            if let Some(ple) = &self.layers[i].ple {
+                if let Some((a, h, inject)) = post.take() {
+                    x = g.run(SegKey { tag: "q4v.attn.post", layer: a, extra: vec![n as u64] }, &[&x, &h, &inject], |ins| {
+                        Ok(vec![ffn_tail(&self.layers[a], &ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
+                    })?
+                    .remove(0);
+                }
                 x = ple.forward(&x, &ids_host, slot, start)?.contiguous()?;
             }
-            let ffn_tail = |x: &Tensor, h: &Tensor, inject: &Tensor| -> Result<Tensor> {
-                let x = q4x::hc_combine(x, h, inject)?;
-                let (h, inject) = hc_ffn.mix(&x)?;
-                let h = layer.ffn.forward_rows(&h.to_dtype(out_dtype)?)?;
-                q4x::hc_combine(&x, &h, &inject.expect("layer mixers inject"))
-            };
-            // a tiered MoE that reads routing ids on the host (tracing, fully resident) runs outside the graph
-            let ffn_in_graph = match &layer.ffn {
-                Ffn::Moe(m) => m.experts.graph_capturable(),
-                _ => true,
-            };
-            match (&layer.mixer, hybrid_cache.get_mut(i)) {
-                (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
-                    let key = SegKey {
-                        tag: if ffn_in_graph { "q4v.gdn" } else { "q4v.gdn.mix" },
-                        layer: i,
-                        extra: vec![n as u64, slot as u64, dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?],
-                    };
-                    let outs = g.run(key, &[&x], |ins| {
-                        let (h, inject) = hc_attn.mix(&ins[0])?;
-                        let h = h.to_dtype(out_dtype)?;
-                        // row 0 updates the slot's pool rows in place (it is always kept); the drafts continue on copies
-                        let mut gdn_cache = GdnLayerCache { conv_state: pool.conv_state_row(slot)?, recurrent_state: pool.recurrent_state_row(slot)? };
-                        let mut rows = Vec::new();
-                        let out = gdn.forward_decode_rows(&to_dtype_narrowed(&h, self.gdn_dtype)?, &mut gdn_cache, &VERIFY_MATMULS, &mut |r, c, inputs| {
-                            if r == 0 && n > 1 {
-                                c.conv_state = c.conv_state.copy()?;
-                                c.recurrent_state = c.recurrent_state.copy()?;
-                            } else if r > 0 {
-                                rows.push(inputs);
+            let mut j = i;
+            let mut ends_attn = false;
+            while j < n_layers {
+                if j > i && self.layers[j].ple.is_some() {
+                    break;
+                }
+                j += 1;
+                if matches!(self.layers[j - 1].mixer, Mixer::Attention(_)) {
+                    ends_attn = true;
+                    break;
+                }
+            }
+            // GDN pool rows and spares of the span, allocated here, never inside a capture
+            let mut gdn_rows = Vec::new();
+            let mut extra = vec![n as u64, slot as u64, post.as_ref().map_or(u64::MAX, |p| p.0 as u64), j as u64];
+            for l in i..j {
+                if let (Mixer::Linear(_), Some(HybridLayerCache::Recurrent(pool))) = (&self.layers[l].mixer, hybrid_cache.get_mut(l)) {
+                    let cache = GdnLayerCache { conv_state: pool.conv_state_row(slot)?, recurrent_state: pool.recurrent_state_row(slot)? };
+                    let (spare_conv, spare_rec) = self.gdn_spare(l, &cache.conv_state, &cache.recurrent_state)?;
+                    extra.extend([dptr(&pool.conv_state)?, dptr(&pool.recurrent_state)?, dptr(&spare_rec)?]);
+                    gdn_rows.push((l, cache, spare_conv, spare_rec));
+                }
+            }
+            let mut inputs = vec![&x];
+            if let Some((_, h, inject)) = &post {
+                inputs.extend([h, inject]);
+            }
+            let post_layer = post.as_ref().map(|p| p.0);
+            let outs = g.run(SegKey { tag: "q4v.span", layer: i, extra }, &inputs, |ins| {
+                let mut x = ins[0].clone();
+                if let Some(a) = post_layer {
+                    x = ffn_tail(&self.layers[a], &x, &ins[1].to_dtype(DType::F32)?, &ins[2])?;
+                }
+                let mut replay = Vec::new();
+                for (l, cache, spare_conv, spare_rec) in &gdn_rows {
+                    let layer = &self.layers[*l];
+                    let Mixer::Linear(gdn) = &layer.mixer else { unreachable!("gdn_rows holds GDN layers") };
+                    let (hc_attn, _) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+                    let (h, inject) = hc_attn.mix(&x)?;
+                    let h = to_dtype_narrowed(&h.to_dtype(out_dtype)?, self.gdn_dtype)?;
+                    let out = if multi {
+                        verify_rows_multi(gdn, &h, cache, &mut replay)?
+                    } else {
+                        // after the call: the spare holds the state after row 0, the pool after the last row
+                        let mut gdn_cache = cache.clone();
+                        let mut keep = |r: usize, _: &mut GdnLayerCache, inputs: DecodeRowInputs| -> Result<()> {
+                            if r > 0 {
+                                replay.extend([inputs.mixed_qkv, inputs.b, inputs.a]);
                             }
                             Ok(())
-                        })?;
-                        let inject = inject.expect("layer mixers inject");
-                        let mut o = if ffn_in_graph {
-                            vec![ffn_tail(&ins[0], &out.to_dtype(DType::F32)?, &inject)?]
-                        } else {
-                            vec![out.to_dtype(DType::F32)?, inject]
                         };
-                        for r in rows {
-                            o.extend([r.mixed_qkv, r.b, r.a]);
+                        if n > 1 {
+                            let mut spare = GdnLayerCache { conv_state: spare_conv.clone(), recurrent_state: spare_rec.clone() };
+                            gdn.forward_decode_rows_split(&h, &mut gdn_cache, &mut spare, &VERIFY_MATMULS, &mut keep)?
+                        } else {
+                            gdn.forward_decode_rows(&h, &mut gdn_cache, &VERIFY_MATMULS, &mut keep)?
                         }
-                        Ok(o)
-                    })?;
-                    let lead = if ffn_in_graph { 1 } else { 2 };
-                    x = if ffn_in_graph { outs[0].clone() } else { ffn_tail(&x, &outs[0], &outs[1])? };
-                    let rows = outs[lead..].chunks(3).map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() }).collect();
-                    gdn_replay.push((i, gdn.state_step(self.gdn_dtype), rows));
-                }
-                (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) => {
-                    let pre = g.run(SegKey { tag: "q4v.attn.pre", layer: i, extra: vec![n as u64] }, &[&x], |ins| {
-                        let (h, inject) = hc_attn.mix(&ins[0])?;
-                        Ok(vec![h.to_dtype(out_dtype)?, inject.expect("layer mixers inject")])
-                    })?;
-                    let sel = match &layer.qsa {
-                        Some(qsa) => qsa.select(&pre[0], slot, start)?,
-                        None => None,
                     };
-                    let h = attn.forward_decode_rows_sel(&pre[0], kv_cache, &rows_positions, Some(flash_params), sel.as_ref())?.contiguous()?;
-                    x = if ffn_in_graph {
-                        g.run(SegKey { tag: "q4v.attn.post", layer: i, extra: vec![n as u64] }, &[&x, &h, &pre[1]], |ins| {
-                            Ok(vec![ffn_tail(&ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
-                        })?
-                        .remove(0)
-                    } else {
-                        ffn_tail(&x, &h.to_dtype(DType::F32)?, &pre[1])?
-                    };
+                    x = ffn_tail(layer, &x, &out.to_dtype(DType::F32)?, &inject.expect("layer mixers inject"))?;
                 }
-                _ => candle_core::bail!("qwen4exp: layer {i} cache kind does not match its mixer"),
+                let mut o = vec![x.clone()];
+                o.extend(replay);
+                if ends_attn {
+                    let (hc_attn, _) = self.layers[j - 1].hc.as_ref().expect("qwen4exp layers carry hyper-connections");
+                    let (h, inject) = hc_attn.mix(&x)?;
+                    o.extend([h.to_dtype(out_dtype)?, inject.expect("layer mixers inject")]);
+                }
+                Ok(o)
+            })?;
+            x = outs[0].clone();
+            let per_layer = if multi { 3 } else { 3 * n.saturating_sub(1) };
+            for (k, (l, ..)) in gdn_rows.iter().enumerate() {
+                let Mixer::Linear(gdn) = &self.layers[*l].mixer else { unreachable!("gdn_rows holds GDN layers") };
+                let o = &outs[1 + k * per_layer..1 + (k + 1) * per_layer];
+                #[cfg(feature = "cuda")]
+                if multi {
+                    let rows = crate::titan_gdn::backend::RowsInputs { qkv: o[0].clone(), b: o[1].clone(), a: o[2].clone() };
+                    gdn_commit.push((*l, gdn.state_step(self.gdn_dtype), rows));
+                    continue;
+                }
+                let rows = o
+                    .chunks(3)
+                    .map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() })
+                    .collect();
+                gdn_replay.push((*l, gdn.state_step(self.gdn_dtype), rows));
             }
+            post = None;
+            if ends_attn {
+                let a = j - 1;
+                let (pre_h, inject) = (&outs[outs.len() - 2], &outs[outs.len() - 1]);
+                let (Mixer::Attention(attn), Some(HybridLayerCache::Attention(kv_cache))) = (&self.layers[a].mixer, hybrid_cache.get_mut(a)) else {
+                    candle_core::bail!("qwen4exp: layer {a} cache kind does not match its mixer");
+                };
+                let sel = match &self.layers[a].qsa {
+                    Some(qsa) => qsa.select(pre_h, slot, start)?,
+                    None => None,
+                };
+                let h = attn.forward_decode_rows_sel(pre_h, kv_cache, &rows_positions, Some(flash_params), sel.as_ref())?.contiguous()?;
+                post = Some((a, h, inject.clone()));
+            }
+            i = j;
+        }
+        if let Some((a, h, inject)) = post.take() {
+            x = g.run(SegKey { tag: "q4v.attn.post", layer: a, extra: vec![n as u64] }, &[&x, &h, &inject], |ins| {
+                Ok(vec![ffn_tail(&self.layers[a], &ins[0], &ins[1].to_dtype(DType::F32)?, &ins[2])?])
+            })?
+            .remove(0);
         }
         drop(hybrid_cache);
         static STEPS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -3822,7 +4244,11 @@ impl ModelWeights {
         let mut st = self.spec.lock().expect("spec state poisoned");
         // detach from the graph's output buffer: the MTP head reads it next step
         st.last = Some((start, x.squeeze(0)?.copy()?));
-        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn: GdnRollback::Replay(gdn_replay) });
+        #[cfg(feature = "cuda")]
+        let gdn = if multi { GdnRollback::Commit(gdn_commit) } else { GdnRollback::Spare(gdn_replay) };
+        #[cfg(not(feature = "cuda"))]
+        let gdn = GdnRollback::Spare(gdn_replay);
+        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn });
         Ok(logits)
     }
 
@@ -4179,11 +4605,8 @@ impl ModelWeights {
         };
         let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
         let h = mtp.attn_norm.forward(&x)?;
-        // catch-up over accepted tokens (2..=MTP_CATCHUP_MAX_ROWS rows, not a prompt chunk) at or above the
-        // flash-decode threshold: the rows path instead of the masked eager attention; a draft only steers acceptance
-        let h = if (2..=MTP_CATCHUP_MAX_ROWS).contains(&m)
-            && crate::attention::flash_decode_min_kv().is_some_and(|t| past[0] + m >= t)
-        {
+        // drafts and catch-up rows (not a prompt chunk): the rows path instead of the masked eager attention
+        let h = if m <= MTP_CATCHUP_MAX_ROWS && self.device.is_cuda() {
             mtp.attn.forward_decode_rows(&h, kv, &positions, None)?
         } else {
             mtp.attn.forward_eager(&h, &mask, kv, &positions, None)?
@@ -4215,6 +4638,10 @@ impl ModelWeights {
     /// that flash-prefill takes gets the placeholder mask, catch-up rows past the flash-decode threshold the rows path).
     fn mtp_attend(&self, mtp: &MtpBlock, kv: &mut KvCache, tokens: &Tensor, h: &Tensor, start: usize) -> Result<Tensor> {
         let m = tokens.dim(1)?;
+        let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
+        if m <= MTP_CATCHUP_MAX_ROWS && self.device.is_cuda() {
+            return mtp.attn.forward_decode_rows(h, kv, &positions, None);
+        }
         let past = [kv.current_seq_len()];
         let past: &[usize] = &past;
         let mask = if m > MTP_CATCHUP_MAX_ROWS && crate::attention::flash_prefill_wanted(m, past[0] + m) {
@@ -4222,12 +4649,7 @@ impl ModelWeights {
         } else {
             CausalMasker.make_causal_mask(tokens, &past as &dyn PastKvLenCache, self.dtype, &CausalMaskConfig::default())?
         };
-        let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
-        if (2..=MTP_CATCHUP_MAX_ROWS).contains(&m) && crate::attention::flash_decode_min_kv().is_some_and(|t| past[0] + m >= t) {
-            mtp.attn.forward_decode_rows(h, kv, &positions, None)
-        } else {
-            mtp.attn.forward_eager(h, &mask, kv, &positions, None)
-        }
+        mtp.attn.forward_eager(h, &mask, kv, &positions, None)
     }
 
     /// qwen4exp `mtp_forward`: `h_prev` `(m, hc * hidden)` are trunk (or previous MTP step) streams; returns the last
@@ -4246,6 +4668,10 @@ impl ModelWeights {
     ) -> Result<(Option<Tensor>, Tensor)> {
         let m = tokens.dim(1)?;
         let raw = mtp.embed.as_ref().unwrap_or(&self.tok_embeddings).forward(tokens, &self.device)?;
+        #[cfg(feature = "cuda")]
+        if want_logits && m <= MTP_CATCHUP_MAX_ROWS && self.device.is_cuda() && mtp.ffn.graph_capturable() {
+            return self.mtp_forward_hc_graphed(mtp, q, kv, tokens, &raw, h_prev, start);
+        }
         let dt = raw.dtype();
         let e = mtp.enorm.forward(&raw.to_dtype(DType::F32)?)?;
         let width = e.dim(D::Minus1)?;
@@ -4267,6 +4693,114 @@ impl ModelWeights {
             None
         };
         Ok((logits, last.squeeze(0)?))
+    }
+
+    /// Layer `layer`'s GDN spare, shaped like the pool rows `conv` / `recurrent`; allocated on first use and kept
+    /// (captured graphs write it).
+    /// Every PLE layer's `prepare` for `tokens` at `pos`: the gathers run in parallel and their rows go up in one copy.
+    fn ple_prepare_all(&self, tokens: &[u32], slot: usize, pos: usize, x: &Tensor) -> Result<HashMap<usize, q4x::PlePrep>> {
+        use rayon::prelude::*;
+        let ples: Vec<(usize, &q4x::Ple)> = self.layers.iter().enumerate().filter_map(|(l, layer)| layer.ple.as_ref().map(|p| (l, p))).collect();
+        let Some(&(_, first)) = ples.first() else {
+            return Ok(HashMap::new());
+        };
+        let t = tokens.len();
+        let width = first.emb_width();
+        let mut hosts = ples.par_iter().map(|(_, p)| p.prepare_host(tokens, slot, pos)).collect::<Result<Vec<_>>>()?;
+        let mut flat = Vec::with_capacity(ples.len() * t * width);
+        for h in &mut hosts {
+            flat.append(&mut h.emb);
+        }
+        let all = Tensor::from_vec(flat, (ples.len(), 1, t, width), x.device())?;
+        let mut out = HashMap::with_capacity(ples.len());
+        for (i, ((l, p), h)) in ples.iter().zip(hosts).enumerate() {
+            out.insert(*l, p.prepare_finish(h, all.get(i)?, x)?);
+        }
+        Ok(out)
+    }
+
+    fn gdn_spare(&self, layer: usize, conv: &Tensor, recurrent: &Tensor) -> Result<(Tensor, Tensor)> {
+        let mut spares = self.gdn_spares.lock().expect("gdn spares poisoned");
+        if let Some((c, r)) = spares.get(&layer) {
+            if c.shape() == conv.shape() && r.shape() == recurrent.shape() && c.dtype() == conv.dtype() && r.dtype() == recurrent.dtype() {
+                return Ok((c.clone(), r.clone()));
+            }
+        }
+        let made = (conv.zeros_like()?, recurrent.zeros_like()?);
+        spares.insert(layer, made.clone());
+        Ok(made)
+    }
+
+    /// `mtp_forward_hc` of a drafting pass as two captured segments around the eager attention (its KV append and
+    /// positions change per step): the stream mixing, projections, routed experts and draft head replay as graphs.
+    #[cfg(feature = "cuda")]
+    #[allow(clippy::too_many_arguments)]
+    fn mtp_forward_hc_graphed(
+        &self,
+        mtp: &MtpBlock,
+        q: &MtpHc,
+        kv: &mut KvCache,
+        tokens: &Tensor,
+        raw: &Tensor,
+        h_prev: &Tensor,
+        start: usize,
+    ) -> Result<(Option<Tensor>, Tensor)> {
+        use super::titan_graph::{dptr, SegKey};
+        let g = &self.graphs;
+        let m = tokens.dim(1)?;
+        let dt = raw.dtype();
+        let layer = self.layers.len();
+        let h_prev = h_prev.contiguous()?;
+        let head = mtp.draft_head.as_ref().unwrap_or(&self.output);
+        // the whole step as one graph when the attention can append and attend at a device-held position
+        let bucket = start.next_multiple_of(DYN_KV_BUCKET).max(DYN_KV_BUCKET);
+        kv.reserve(bucket + m)?;
+        if let Some(kvb) = kv.device_buffers(start, mtp.attn.dtype).filter(|(k, _)| k.dim(2).is_ok_and(|c| c >= bucket + m)) {
+            let positions = crate::pipeline::text_positions_tensor(&[start], m, &self.device)?;
+            let extra = vec![m as u64, bucket as u64, dptr(&kvb.0)?, dptr(&kvb.1)?];
+            let outs = g.run(SegKey { tag: "mtp.dyn", layer, extra }, &[raw, &h_prev, &positions], |ins| {
+                let e = mtp.enorm.forward(&ins[0].to_dtype(DType::F32)?)?;
+                let width = e.dim(D::Minus1)?;
+                let hn = q4x::grouped_rms(&ins[1].unsqueeze(0)?.to_dtype(DType::F32)?, &q.hnorm, q.hc, q.eps)?;
+                let cat = Tensor::cat(&[e.unsqueeze(2)?.repeat((1, 1, q.hc, 1))?, hn.reshape((1, m, q.hc, width))?], D::Minus1)?;
+                let proj = mtp.eh_proj.forward(&cat.reshape((1, m * q.hc, 2 * width))?.contiguous()?)?;
+                let x = proj.to_dtype(DType::F32)?.reshape((1, m, q.hc * width))?;
+                let (h, inject) = q.attn.mix(&x)?;
+                let a = mtp.attn.forward_decode_rows_dyn(&h.to_dtype(dt)?, &kvb, &ins[2], bucket)?;
+                let x = q4x::hc_combine(&x, &a, &inject.expect("hc_attn injects"))?;
+                let (h, inject) = q.ffn.mix(&x)?;
+                let f = mtp.ffn.forward(&h.to_dtype(dt)?)?;
+                let x = q4x::hc_combine(&x, &f, &inject.expect("hc_ffn injects"))?;
+                let last = x.narrow(1, m - 1, 1)?;
+                let (o, _) = q.head.mix(&last)?;
+                let logits = head.forward(&o.to_dtype(dt)?.contiguous()?)?.flatten_all()?;
+                Ok(vec![last.squeeze(0)?, logits])
+            })?;
+            kv.set_len(start + m)?;
+            return Ok((Some(outs[1].clone()), outs[0].clone()));
+        }
+        let pre = g.run(SegKey { tag: "mtp.pre", layer, extra: vec![m as u64] }, &[raw, &h_prev], |ins| {
+            let e = mtp.enorm.forward(&ins[0].to_dtype(DType::F32)?)?;
+            let width = e.dim(D::Minus1)?;
+            let hn = q4x::grouped_rms(&ins[1].unsqueeze(0)?.to_dtype(DType::F32)?, &q.hnorm, q.hc, q.eps)?;
+            let cat = Tensor::cat(&[e.unsqueeze(2)?.repeat((1, 1, q.hc, 1))?, hn.reshape((1, m, q.hc, width))?], D::Minus1)?;
+            let proj = mtp.eh_proj.forward(&cat.reshape((1, m * q.hc, 2 * width))?.contiguous()?)?;
+            let x = proj.to_dtype(DType::F32)?.reshape((1, m, q.hc * width))?;
+            let (h, inject) = q.attn.mix(&x)?;
+            Ok(vec![x, h.to_dtype(dt)?, inject.expect("hc_attn injects")])
+        })?;
+        let a = self.mtp_attend(mtp, kv, tokens, &pre[1], start)?.contiguous()?;
+        let post = g.run(SegKey { tag: "mtp.post", layer, extra: vec![m as u64] }, &[&pre[0], &a, &pre[2]], |ins| {
+            let x = q4x::hc_combine(&ins[0], &ins[1], &ins[2])?;
+            let (h, inject) = q.ffn.mix(&x)?;
+            let f = mtp.ffn.forward(&h.to_dtype(dt)?)?;
+            let x = q4x::hc_combine(&x, &f, &inject.expect("hc_ffn injects"))?;
+            let last = x.narrow(1, m - 1, 1)?;
+            let (o, _) = q.head.mix(&last)?;
+            let logits = head.forward(&o.to_dtype(dt)?.contiguous()?)?.flatten_all()?;
+            Ok(vec![last.squeeze(0)?, logits])
+        })?;
+        Ok((Some(post[1].clone()), post[0].clone()))
     }
 
     /// Whether this forward runs as piecewise CUDA graphs: one decode row of one
@@ -4564,7 +5098,7 @@ impl ModelWeights {
             candle_core::bail!("qwen35 graphs: layer {} is not MoE", i - 1);
         };
         let x_attn = &carry[0];
-        let h = moe.finish_rows(&carry[1], &carry[2], &carry[3], &carry[4], x_attn.dtype())?;
+        let h = moe.finish_rows(&carry[1], &carry[2], &carry[3], &carry[4], x_attn.dtype(), None)?;
         h + x_attn
     }
 
@@ -5078,12 +5612,12 @@ impl ModelWeights {
             let tokens = Tensor::new(&toks[st.mtp_len..=pos_c], &self.device)?.unsqueeze(0)?;
             let (logits, mut h) =
                 self.mtp_forward(mtp, &mut kv, &tokens, &Tensor::cat(&h_rows, 0)?, st.mtp_len, true)?;
-            let mut draft = logits.expect("logits").argmax(D::Minus1)?.to_scalar::<u32>()?;
+            let mut draft = draft_top1(&logits.expect("logits"))?;
             let mut drafts = vec![draft];
             for i in 1..mtp.n_draft {
                 let tok = Tensor::new(&[draft], &self.device)?.unsqueeze(0)?;
                 let (logits, h_next) = self.mtp_forward(mtp, &mut kv, &tok, &h, pos_c + i, true)?;
-                draft = logits.expect("logits").argmax(D::Minus1)?.to_scalar::<u32>()?;
+                draft = draft_top1(&logits.expect("logits"))?;
                 drafts.push(draft);
                 h = h_next;
             }
@@ -5108,7 +5642,7 @@ impl ModelWeights {
             let t0 = std::time::Instant::now();
             let room = self.max_seq_len.saturating_sub(pos_c + 2);
             let embed = |ids: &Tensor| self.tok_embeddings.forward(ids, &self.device);
-            let drafts = d.propose(slot, toks, pos_c, max_len.min(room), &embed, self.output.as_ref())?;
+            let drafts = d.propose(slot, toks, pos_c, max_len.min(room), &embed, self.dflash_head.as_ref().unwrap_or(&self.output).as_ref())?;
             self.spec.lock().expect("spec state poisoned").stats.draft_time += t0.elapsed();
             return Ok(drafts);
         }
@@ -5138,6 +5672,8 @@ impl ModelWeights {
             spec: self.spec.clone(),
             hybrid: hybrid.clone(),
             dflash_pending: self.dflash.as_ref().map(|d| d.pending.clone()),
+            gdn_spares: self.gdn_spares.clone(),
+            graphs: self.graphs.clone(),
         })
     }
 }
@@ -5230,6 +5766,7 @@ impl ModelWeights {
         let slot_bytes = Self::slot_bytes(&layers);
         let per_layer = short.div_ceil(slot_bytes * layers.len()).max(1);
         self.device.synchronize()?;
+        mistralrs_quant::TieredExperts::admit_drain(&layers)?;
         let mut freed = 0usize;
         let mut kept = usize::MAX;
         for l in &layers {
@@ -5241,6 +5778,18 @@ impl ModelWeights {
         }
         crate::titan_swap::trim_pool(&self.device);
         Ok(Some((per_layer, freed, kept)))
+    }
+
+    /// Decode-sized forwards move missed experts onto the GPU between steps; a prompt first lets the moves land and
+    /// restreams the layers they changed.
+    #[cfg(feature = "cuda")]
+    fn expert_admission(&self, rows: usize) -> Result<()> {
+        let layers = self.tiered_layers();
+        if rows <= MTP_CATCHUP_MAX_ROWS {
+            return mistralrs_quant::TieredExperts::admit_boundary(&layers);
+        }
+        mistralrs_quant::TieredExperts::admit_drain(&layers)?;
+        mistralrs_quant::TieredExperts::restage_moved(&layers)
     }
 
     /// The tiered expert projections (gate, up, down) of every MoE layer whose residency can change.
@@ -5286,6 +5835,7 @@ impl ModelWeights {
             return Ok(());
         }
         self.device.synchronize()?;
+        mistralrs_quant::TieredExperts::admit_drain(&layers)?;
         let mut added = 0usize;
         let mut kept = usize::MAX;
         for l in &layers {
@@ -5427,6 +5977,7 @@ impl ModelWeights {
                 return Ok(());
             }
             self.device.synchronize()?;
+            mistralrs_quant::TieredExperts::admit_drain(&layers)?;
             self.cache.hybrid().shrink_empty_attention_to(base);
             crate::titan_swap::trim_pool(&self.device);
             if let Device::Cuda(d) = &self.device {
@@ -5736,7 +6287,13 @@ struct SpecRollback {
     spec: Arc<Mutex<SpecState>>,
     hybrid: Arc<Mutex<HybridCache>>,
     dflash_pending: Option<super::qwen35_dflash::PendingTaps>,
+    gdn_spares: GdnSpares,
+    /// the model's graphs: a commit of verification rows replays as a graph reading the verification's outputs
+    graphs: Arc<super::titan_graph::SegmentGraphs>,
 }
+
+/// Per GDN layer: (conv, recurrent) state after a verification's last row, shared with the rollback.
+type GdnSpares = Arc<Mutex<std::collections::HashMap<usize, (Tensor, Tensor)>>>;
 
 impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
     /// Keep the first `keep_len` positions of `seq_id`: the verification's rows up to and including the last
@@ -5780,6 +6337,60 @@ impl crate::speculative::unpaged::SpeculativeRollback for SpecRollback {
                     };
                     pool.scatter_conv_state_for_indices(&slot, conv)?;
                     pool.scatter_recurrent_state_for_indices(&slot, recurrent)?;
+                }
+            }
+            #[cfg(feature = "cuda")]
+            GdnRollback::Commit(layers) => {
+                use super::titan_graph::{dptr, SegKey};
+                let mut caches = Vec::with_capacity(layers.len());
+                let mut inputs = Vec::with_capacity(3 * layers.len());
+                let mut extra = vec![kept as u64, rec.slot as u64, rec.rows as u64];
+                for (layer, _, rows) in layers {
+                    let Some(HybridLayerCache::Recurrent(pool)) = hybrid.get_mut(*layer) else {
+                        candle_core::bail!("qwen35 rollback: layer {layer} is not recurrent");
+                    };
+                    let cache = GdnLayerCache { conv_state: pool.conv_state_row(rec.slot)?, recurrent_state: pool.recurrent_state_row(rec.slot)? };
+                    extra.extend([dptr(&cache.conv_state)?, dptr(&cache.recurrent_state)?]);
+                    caches.push(cache);
+                    inputs.extend([&rows.qkv, &rows.b, &rows.a]);
+                }
+                let commit = |ins: &[Tensor]| -> Result<Vec<Tensor>> {
+                    for (k, ((_, step, _), cache)) in layers.iter().zip(&caches).enumerate() {
+                        let rows = crate::titan_gdn::backend::RowsInputs { qkv: ins[3 * k].clone(), b: ins[3 * k + 1].clone(), a: ins[3 * k + 2].clone() };
+                        step.commit_rows(cache, &rows, kept)?;
+                    }
+                    Ok(Vec::new())
+                };
+                // graphed when it reads a verification graph's outputs in place (their addresses key it)
+                if self.graphs.all_stable(&inputs)? {
+                    for t in &inputs {
+                        extra.push(dptr(t)?);
+                    }
+                    self.graphs.run(SegKey { tag: "gdn.commit", layer: 0, extra }, &inputs, commit)?;
+                } else {
+                    let owned: Vec<Tensor> = inputs.iter().map(|t| (*t).clone()).collect();
+                    commit(&owned)?;
+                }
+            }
+            GdnRollback::Spare(_) if kept == rec.rows => {}
+            GdnRollback::Spare(layers) => {
+                let spares = self.gdn_spares.lock().expect("gdn spares poisoned");
+                for (layer, step, rows) in layers {
+                    let Some(HybridLayerCache::Recurrent(pool)) = hybrid.get_mut(*layer) else {
+                        candle_core::bail!("qwen35 rollback: layer {layer} is not recurrent");
+                    };
+                    let Some((conv, recurrent)) = spares.get(layer) else {
+                        candle_core::bail!("qwen35 rollback: layer {layer} has no GDN spare");
+                    };
+                    let mut cache = GdnLayerCache {
+                        conv_state: pool.conv_state_row(rec.slot)?,
+                        recurrent_state: pool.recurrent_state_row(rec.slot)?,
+                    };
+                    cache.conv_state.slice_set(conv, 0, 0)?;
+                    cache.recurrent_state.slice_set(recurrent, 0, 0)?;
+                    for row in &rows[..kept - 1] {
+                        step.apply(&mut cache, row)?;
+                    }
                 }
             }
             GdnRollback::Replay(layers) if kept > 1 => {
@@ -5926,4 +6537,14 @@ mod tests {
             assert_eq!(data, grouped, "n_k={n_k} n_v={n_v}");
         }
     }
+}
+
+/// The greedy draft token of one logits row (two-stage top-1 on CUDA, lowest index on ties).
+fn draft_top1(logits: &Tensor) -> Result<u32> {
+    #[cfg(feature = "cuda")]
+    if logits.device().is_cuda() {
+        let l = logits.flatten_all()?.to_dtype(DType::F32)?;
+        return Ok(crate::ops::cuda_top1_logits_f32_cached(&l, &mut None)?[1] as u32);
+    }
+    logits.flatten_all()?.argmax(D::Minus1)?.to_scalar::<u32>()
 }
