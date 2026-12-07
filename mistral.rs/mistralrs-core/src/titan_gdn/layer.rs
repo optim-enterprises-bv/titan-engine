@@ -39,7 +39,28 @@ pub struct GdnStateStep {
     dtype: DType,
 }
 
+#[cfg(feature = "cuda")]
+type ZJoin = Option<candle_core::cuda::Fork>;
+#[cfg(not(feature = "cuda"))]
+type ZJoin = Option<()>;
+
+fn join_z(j: ZJoin) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    if let Some(j) = j {
+        j.join()?;
+    }
+    #[cfg(not(feature = "cuda"))]
+    let _ = j;
+    Ok(())
+}
+
 impl GdnStateStep {
+    /// Advance `cache` in place by the first `keep` rows of a `GatedDeltaNet::forward_verify_rows`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn commit_rows(&self, cache: &GdnLayerCache, rows: &backend::RowsInputs, keep: usize) -> Result<()> {
+        backend::decode_rows_commit(rows, &self.conv1d_weight, &self.a_log, &self.dt_bias, &self.dims, cache, keep)
+    }
+
     pub fn apply(&self, cache: &mut GdnLayerCache, row: &DecodeRowInputs) -> Result<()> {
         let mixed =
             backend::causal_conv1d(&row.mixed_qkv, &self.conv1d_weight, &self.dims, cache, RecurrentBatchKind::Decode)?;
@@ -276,9 +297,7 @@ impl GatedDeltaNet {
         let (batch_size, seq_len, _) = x.dims3()?;
         let dtype = x.dtype();
         let d = &self.dims;
-        let mut z_fork: Option<Tensor> = None;
-        #[cfg(feature = "cuda")]
-        let mut z_join: Option<candle_core::cuda::Fork> = None;
+        let mut z_join: ZJoin = None;
         // (conv input, z, per-row (b, a)): b and a feed the recurrence one row at a time
         let (mixed_qkv, z, ba) = match &self.input_proj {
             GdnInputProjection::Split {
@@ -287,28 +306,8 @@ impl GatedDeltaNet {
                 in_proj_b,
                 in_proj_a,
             } => {
-                // z feeds only the gated norm: on CUDA it runs on a parallel branch beside the conv and recurrence
-                #[cfg(feature = "cuda")]
-                if let candle_core::Device::Cuda(dev) = x.device() {
-                    // every element is written by the branch before the join
-                    let zb = unsafe { Tensor::empty((batch_size, seq_len, d.num_v_heads * d.head_v_dim), x.dtype(), x.device())? };
-                    z_join = Some(dev.fork(vec![x.clone(), zb.clone()], || zb.slice_set(&(mm.lin)(in_proj_z, x)?, 0, 0))?);
-                    z_fork = Some(zb);
-                }
-                let (qkv, z, b, a) = match z_fork {
-                    Some(zb) => {
-                        let [qkv, b, a] = <[Tensor; 3]>::try_from((mm.many)(&[in_proj_qkv, in_proj_b, in_proj_a], x)?)
-                            .map_err(|_| candle_core::Error::msg("GDN decode rows: three input projections expected"))?;
-                        (qkv, zb, b, a)
-                    }
-                    None => {
-                        // one quantization of the rows for all four projections
-                        let [qkv, z, b, a] =
-                            <[Tensor; 4]>::try_from((mm.many)(&[in_proj_qkv, in_proj_z, in_proj_b, in_proj_a], x)?)
-                                .map_err(|_| candle_core::Error::msg("GDN decode rows: four input projections expected"))?;
-                        (qkv, z, b, a)
-                    }
-                };
+                let (qkv, z, b, a, join) = self.split_projections(x, mm, in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)?;
+                z_join = join;
                 let gate = |y: Tensor, r: usize| -> Result<Tensor> {
                     y.reshape((batch_size, seq_len, d.num_v_heads))?.narrow(1, r, 1)?.to_dtype(dtype)
                 };
@@ -383,11 +382,77 @@ impl GatedDeltaNet {
             on_row(r, cache, row)?;
         }
         let y = Tensor::cat(&ys, 1)?;
-        #[cfg(feature = "cuda")]
-        if let Some(j) = z_join {
-            j.join()?;
-        }
+        join_z(z_join)?;
         self.finish_forward_with(y, z, batch_size, seq_len, lin)
+    }
+
+    /// The four split input projections of decode rows `x`: (qkv, z, b, a) as the matmuls give them. On CUDA z, which
+    /// only the gated norm reads, runs on a parallel branch beside the rest; join it (`join_z`) before reading z.
+    #[allow(clippy::type_complexity)]
+    fn split_projections(
+        &self,
+        x: &Tensor,
+        mm: &super::projection::DecodeMatmuls,
+        in_proj_qkv: &Arc<dyn QuantMethod>,
+        in_proj_z: &Arc<dyn QuantMethod>,
+        in_proj_b: &Arc<dyn QuantMethod>,
+        in_proj_a: &Arc<dyn QuantMethod>,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor, ZJoin)> {
+        #[cfg(feature = "cuda")]
+        if let candle_core::Device::Cuda(dev) = x.device() {
+            let (batch_size, seq_len, _) = x.dims3()?;
+            let d = &self.dims;
+            // every element is written by the branch before the join
+            let zb = unsafe { Tensor::empty((batch_size, seq_len, d.num_v_heads * d.head_v_dim), x.dtype(), x.device())? };
+            let join = dev.fork(vec![x.clone(), zb.clone()], || zb.slice_set(&(mm.lin)(in_proj_z, x)?, 0, 0))?;
+            let [qkv, b, a] = <[Tensor; 3]>::try_from((mm.many)(&[in_proj_qkv, in_proj_b, in_proj_a], x)?)
+                .map_err(|_| candle_core::Error::msg("GDN decode rows: three input projections expected"))?;
+            return Ok((qkv, zb, b, a, Some(join)));
+        }
+        // one quantization of the rows for all four projections
+        let [qkv, z, b, a] = <[Tensor; 4]>::try_from((mm.many)(&[in_proj_qkv, in_proj_z, in_proj_b, in_proj_a], x)?)
+            .map_err(|_| candle_core::Error::msg("GDN decode rows: four input projections expected"))?;
+        Ok((qkv, z, b, a, None))
+    }
+
+    /// Whether `forward_verify_rows` takes rows on `cache`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn verify_rows_ok(&self, cache: &GdnLayerCache) -> bool {
+        matches!(self.input_proj, GdnInputProjection::Split { .. }) && backend::decode_rows_ok(&self.dims, cache)
+    }
+
+    /// Verification rows `x` (one sequence) with the multi-row kernels: the output and the row inputs a later
+    /// `GdnStateStep::commit_rows` advances the states by; `cache` stays as it was. `None` where those kernels or the
+    /// split projections do not apply.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn forward_verify_rows(
+        &self,
+        x: &Tensor,
+        cache: &GdnLayerCache,
+        mm: &super::projection::DecodeMatmuls,
+    ) -> Result<Option<(Tensor, backend::RowsInputs)>> {
+        let GdnInputProjection::Split { in_proj_qkv, in_proj_z, in_proj_b, in_proj_a } = &self.input_proj else {
+            return Ok(None);
+        };
+        if !backend::decode_rows_ok(&self.dims, cache) {
+            return Ok(None);
+        }
+        let (batch_size, seq_len, _) = x.dims3()?;
+        let dtype = x.dtype();
+        let d = &self.dims;
+        let act = cache.conv_state.dtype();
+        let (qkv, z, b, a, join) = self.split_projections(x, mm, in_proj_qkv, in_proj_z, in_proj_b, in_proj_a)?;
+        // the per-row path's conversions: (projection -> x dtype -> state dtype) for b and a
+        let ba = |t: Tensor| -> Result<Tensor> { t.reshape((batch_size, seq_len, d.num_v_heads))?.to_dtype(dtype)?.to_dtype(act)?.contiguous() };
+        let rows = backend::RowsInputs {
+            qkv: qkv.reshape((batch_size, seq_len, d.conv_dim))?.to_dtype(act)?.contiguous()?,
+            b: ba(b)?,
+            a: ba(a)?,
+        };
+        let y = backend::decode_rows_verify(&rows, &self.conv1d_weight, &self.a_log, &self.dt_bias, d, cache, dtype)?;
+        join_z(join)?;
+        let z = z.reshape((batch_size, seq_len, d.num_v_heads, d.head_v_dim))?;
+        Ok(Some((self.finish_forward_with(y, z, batch_size, seq_len, &mm.lin)?, rows)))
     }
 
     /// The causal conv of rows that continue `cache.conv_state` (the prompt path with its carry).

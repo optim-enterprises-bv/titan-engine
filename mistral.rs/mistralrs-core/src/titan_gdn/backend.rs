@@ -566,6 +566,156 @@ pub(crate) fn decode_row_oop(
     out.reshape((batch_size, dims.num_v_heads, 1, dims.head_v_dim))?.transpose(1, 2)?.contiguous()?.to_dtype(dtype)
 }
 
+/// Conv taps the multi-row kernels take.
+#[cfg(feature = "cuda")]
+const ROWS_CONV_K: usize = 4;
+
+/// Whether `decode_rows_verify` / `decode_rows_commit` take this layer's cache (one sequence).
+#[cfg(feature = "cuda")]
+pub(crate) fn decode_rows_ok(dims: &GdnDims, cache: &GdnLayerCache) -> bool {
+    matches!(dims.head_k_dim, 64 | 128)
+        && dims.conv_kernel_size == ROWS_CONV_K
+        && cache.recurrent_state.device().is_cuda()
+        && cache.recurrent_state.dtype() == DType::F32
+        && cache.recurrent_state.is_contiguous()
+        && cache.conv_state.is_contiguous()
+        && matches!(cache.conv_state.dtype(), DType::BF16 | DType::F16)
+        && cache.recurrent_state.dim(0).is_ok_and(|b| b == 1)
+}
+
+/// The inputs of `rows` decode rows as the multi-row kernels read them: conv inputs `(1, rows, conv_dim)` and
+/// b, a `(1, rows, num_v_heads)`, contiguous, in the conv state's dtype.
+#[cfg(feature = "cuda")]
+pub(crate) struct RowsInputs {
+    pub qkv: Tensor,
+    pub b: Tensor,
+    pub a: Tensor,
+}
+
+#[cfg(feature = "cuda")]
+struct RowsArgs {
+    weight: Tensor,
+    a_log: Tensor,
+    dt_bias: Tensor,
+    code: i32,
+    stream: i64,
+}
+
+#[cfg(feature = "cuda")]
+fn rows_args(x: &RowsInputs, conv1d_weight: &Tensor, a_log: &Tensor, dt_bias: &Tensor, act: DType) -> Result<RowsArgs> {
+    Ok(RowsArgs {
+        weight: conv1d_weight.squeeze(1)?.to_dtype(act)?.contiguous()?,
+        a_log: a_log.to_dtype(DType::F32)?.contiguous()?,
+        dt_bias: dt_bias.to_dtype(DType::F32)?.contiguous()?,
+        code: if act == DType::F16 { 0 } else { 1 },
+        stream: x.qkv.device().as_cuda_device()?.cuda_stream().cu_stream() as i64,
+    })
+}
+
+/// Outputs of all rows of `x` from `cache`'s states, which stay as they were: `(1, rows, num_v_heads, head_v_dim)`
+/// in `dtype`, the same values the per-row decode kernels give.
+#[cfg(feature = "cuda")]
+pub(crate) fn decode_rows_verify(
+    x: &RowsInputs,
+    conv1d_weight: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    dims: &GdnDims,
+    cache: &GdnLayerCache,
+    dtype: DType,
+) -> Result<Tensor> {
+    use crate::models::titan_graph::dptr;
+    let (_, rows, conv_dim) = x.qkv.dims3()?;
+    let dev = x.qkv.device().as_cuda_device()?;
+    let act = cache.conv_state.dtype();
+    let p = rows_args(x, conv1d_weight, a_log, dt_bias, act)?;
+    let convolved = uninit(dev, act, (rows, conv_dim))?;
+    let out = uninit(dev, DType::F32, (rows, dims.num_v_heads, dims.head_v_dim))?;
+    unsafe {
+        super::ffi::gdn_conv_rows(
+            dptr(&x.qkv)? as *const _,
+            dptr(&p.weight)? as *const _,
+            dptr(&cache.conv_state)? as *mut _,
+            std::ptr::null_mut(),
+            dptr(&convolved)? as *mut _,
+            rows as i32,
+            0,
+            conv_dim as i32,
+            p.code,
+            p.stream,
+        );
+        super::ffi::gdn_rows(
+            dptr(&convolved)? as *const _,
+            dptr(&x.b)? as *const _,
+            dptr(&x.a)? as *const _,
+            dptr(&p.a_log)? as *const f32,
+            dptr(&p.dt_bias)? as *const f32,
+            dptr(&cache.recurrent_state)? as *mut f32,
+            std::ptr::null_mut(),
+            dptr(&out)? as *mut f32,
+            rows as i32,
+            dims.num_k_heads as i32,
+            dims.num_v_heads as i32,
+            dims.head_k_dim as i32,
+            dims.head_v_dim as i32,
+            p.code,
+            p.stream,
+        );
+    }
+    out.reshape((1, rows, dims.num_v_heads, dims.head_v_dim))?.to_dtype(dtype)
+}
+
+/// Advance `cache`'s states in place by the first `keep` rows of `x`.
+#[cfg(feature = "cuda")]
+pub(crate) fn decode_rows_commit(
+    x: &RowsInputs,
+    conv1d_weight: &Tensor,
+    a_log: &Tensor,
+    dt_bias: &Tensor,
+    dims: &GdnDims,
+    cache: &GdnLayerCache,
+    keep: usize,
+) -> Result<()> {
+    use crate::models::titan_graph::dptr;
+    let conv_dim = x.qkv.dim(2)?;
+    let dev = x.qkv.device().as_cuda_device()?;
+    let act = cache.conv_state.dtype();
+    let p = rows_args(x, conv1d_weight, a_log, dt_bias, act)?;
+    let convolved = uninit(dev, act, (keep, conv_dim))?;
+    unsafe {
+        super::ffi::gdn_conv_rows(
+            dptr(&x.qkv)? as *const _,
+            dptr(&p.weight)? as *const _,
+            dptr(&cache.conv_state)? as *mut _,
+            dptr(&cache.conv_state)? as *mut _,
+            dptr(&convolved)? as *mut _,
+            keep as i32,
+            keep as i32,
+            conv_dim as i32,
+            p.code,
+            p.stream,
+        );
+        super::ffi::gdn_rows(
+            dptr(&convolved)? as *const _,
+            dptr(&x.b)? as *const _,
+            dptr(&x.a)? as *const _,
+            dptr(&p.a_log)? as *const f32,
+            dptr(&p.dt_bias)? as *const f32,
+            dptr(&cache.recurrent_state)? as *mut f32,
+            dptr(&cache.recurrent_state)? as *mut f32,
+            std::ptr::null_mut(),
+            keep as i32,
+            dims.num_k_heads as i32,
+            dims.num_v_heads as i32,
+            dims.head_k_dim as i32,
+            dims.head_v_dim as i32,
+            p.code,
+            p.stream,
+        );
+    }
+    Ok(())
+}
+
 /// A CUDA tensor whose contents the next kernel writes in full (no zero fill).
 #[cfg(feature = "cuda")]
 fn uninit(dev: &candle_core::CudaDevice, dtype: DType, shape: impl Into<candle_core::Shape>) -> Result<Tensor> {

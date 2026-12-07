@@ -6,7 +6,7 @@
 //! `crate::gdn` around in-place pooled-state kernels whose launchers are not ported to cuda-oxide,
 //! so upstream's own models keep `crate::gdn` and the titan models use this copy.
 
-mod backend;
+pub(crate) mod backend;
 mod cache;
 mod config;
 pub(crate) mod cuda_gdn;
