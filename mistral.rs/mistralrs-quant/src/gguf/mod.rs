@@ -34,6 +34,7 @@ mod titan_spin;
 pub mod titan_tiered;
 #[cfg(feature = "cuda")]
 mod titan_verify_mmq;
+mod titan_nvfp4_grouped;
 #[cfg(feature = "cuda")]
 
 /// Free the boxed-and-leaked workspace slots of a lazily built map. The slots are `&'static` so their guards can

@@ -46,6 +46,8 @@ const MOE_MODULE: &str = "mmvq_moe_oxide";
 /// Largest batch (tokens) of the mmvq-moe kernels: one warp per token.
 const MMVQ_MOE_MAX_BATCH: usize = 8;
 /// Fewest rows (a verify window) whose experts run as one grouped tensor-core MMQ; fewer stay on the GEMV.
+/// Rows from which a verify window's NVFP4 experts take the grouped kernel (`titan_nvfp4_grouped`).
+const NV_GROUPED_MIN_BATCH: usize = 6;
 const GROUPED_MIN_BATCH: usize = 8;
 const MATRIX_ROW_PADDING: usize = 512;
 const Q8_1_BLOCK_BYTES: usize = 36;
@@ -1091,6 +1093,18 @@ impl TieredExperts {
         let (batch, input_dim1, k) = (q.batch, q.input_dim1, q.k);
         let tasks = batch * topk;
         let nslots = cache.owner.len();
+        if self.dtype == GgmlDType::NVFP4
+            && (NV_GROUPED_MIN_BATCH..=MMVQ_MOE_MAX_BATCH).contains(&batch)
+            && tasks <= super::titan_nvfp4_grouped::MAX_TASKS
+            && nslots > 0
+            && super::titan_nvfp4_grouped::supports(self.n, k)
+        {
+            let out = super::titan_nvfp4_grouped::forward(
+                &self.dev, cache.slots_ptr, self.expert_bytes, &cache.slot_map, nslots, &q.xq, q.q8_row_bytes, ids_ptr, tasks,
+                topk, input_dim1 != 1, self.n, k,
+            )?;
+            return Ok(Some(out));
+        }
         if !(GROUPED_MIN_BATCH..=MMVQ_MOE_MAX_BATCH).contains(&batch)
             || tasks > super::titan_verify_mmq::MAX_TASKS
             || nslots == 0
