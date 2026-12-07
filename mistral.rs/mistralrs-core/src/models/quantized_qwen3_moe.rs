@@ -67,7 +67,10 @@ impl Experts {
     /// `(num_tokens, top_k)`; returns `(num_tokens, top_k, hidden)` (unweighted).
     pub(crate) fn forward(&self, xs: &Tensor, indices: &Tensor) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if matches!(self, Experts::Tiered { .. }) {
+        if let Experts::Tiered { gate, .. } = self {
+            if let Some(sc) = gate.act_scale_device() {
+                return self.forward_act_silu(xs, indices, |g, u| titan_swiglu_scaled(g, u, indices, sc), true, &mut || Ok(()));
+            }
             // the CPU twin computes misses with `titan_cpu::silu_mul`: the GPU's SwiGLU must give its bits
             return self.forward_act_silu(xs, indices, titan_swiglu, true, &mut || Ok(()));
         }
@@ -78,7 +81,10 @@ impl Experts {
     /// rows, ahead of that wait, else after the experts.
     pub(crate) fn forward_mid(&self, xs: &Tensor, indices: &Tensor, mid: &mut dyn FnMut() -> Result<()>) -> Result<Tensor> {
         #[cfg(feature = "cuda")]
-        if matches!(self, Experts::Tiered { .. }) {
+        if let Experts::Tiered { gate, .. } = self {
+            if let Some(sc) = gate.act_scale_device() {
+                return self.forward_act_silu(xs, indices, |g, u| titan_swiglu_scaled(g, u, indices, sc), true, mid);
+            }
             return self.forward_act_silu(xs, indices, titan_swiglu, true, mid);
         }
         let y = self.forward_act_silu(xs, indices, |gate, up| crate::ops::mul_and_act(gate, up, crate::layers::Activation::Silu), true, &mut || Ok(()))?;
@@ -106,6 +112,12 @@ impl Experts {
         indices: &Tensor,
         act: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let Experts::Tiered { gate, .. } = self {
+            if gate.act_scale_device().is_some() {
+                candle_core::bail!("routed experts with tensor scales take SiLU gating only");
+            }
+        }
         self.forward_act_silu(xs, indices, act, false, &mut || Ok(()))
     }
 
@@ -336,7 +348,10 @@ impl Experts {
             let n = t.dim(2)?;
             t.reshape((t.dim(0)? / topk, topk, n))
         };
-        let activated = crate::ops::mul_and_act(&to_tokens(g)?, &to_tokens(u)?, crate::layers::Activation::Silu)?;
+        let activated = match gate.act_scale_device() {
+            Some(sc) => titan_swiglu_scaled(&to_tokens(g)?, &to_tokens(u)?, indices, sc)?,
+            None => crate::ops::mul_and_act(&to_tokens(g)?, &to_tokens(u)?, crate::layers::Activation::Silu)?,
+        };
         let n = activated.dim(2)?;
         let activated = activated.reshape((tasks, n))?;
         let mut outs = Vec::with_capacity(tokens.div_ceil(piece));
@@ -421,14 +436,19 @@ pub(crate) fn load_experts<R: std::io::Seek + std::io::Read>(
                 })
                 .collect::<Result<Vec<_>>>()?;
             // the file can be mapped for another reason (qwen4exp's PLE table): owned host experts unless TITAN_TIERED_MMAP
+            let scales = expert_scales(ct, prefix)?;
             if TieredExperts::mmap_enabled() && mapped.iter().all(|(_, dtype, m)| m.is_some() && TieredExperts::supports(*dtype)) {
                 let [g, u, d] = [(0, "gate"), (1, "up"), (2, "down")].map(|(i, proj)| {
                     let (shape, dtype, m) = &mapped[i];
                     let (map, offset) = m.clone().expect("checked");
                     TieredExperts::from_mapped(map, offset, *shape, *dtype, dev, layer, proj)
                 });
+                let mut gate = g?;
+                if let Some([sg, su, sd]) = &scales {
+                    gate.set_act_scale(sg, su, sd)?;
+                }
                 return Ok(Experts::Tiered {
-                    gate: g?,
+                    gate,
                     up: u?,
                     down: d?,
                 });
@@ -438,11 +458,14 @@ pub(crate) fn load_experts<R: std::io::Seek + std::io::Read>(
                 .map(|n| ct.tensor(&format!("{prefix}.{n}.weight"), &Device::Cpu))
                 .collect::<Result<_>>()?;
             if host.iter().all(|q| TieredExperts::supports(q.dtype())) {
-                let g = TieredExperts::from_qtensor(&host[0], dev, layer, "gate");
+                let mut gate = TieredExperts::from_qtensor(&host[0], dev, layer, "gate")?;
                 let u = TieredExperts::from_qtensor(&host[1], dev, layer, "up");
                 let d = TieredExperts::from_qtensor(&host[2], dev, layer, "down");
+                if let Some([sg, su, sd]) = &scales {
+                    gate.set_act_scale(sg, su, sd)?;
+                }
                 return Ok(Experts::Tiered {
-                    gate: g?,
+                    gate,
                     up: u?,
                     down: d?,
                 });
@@ -450,12 +473,27 @@ pub(crate) fn load_experts<R: std::io::Seek + std::io::Read>(
             tracing::warn!("{prefix}: expert dtypes not all Q4_K/Q5_K; using stock experts");
         }
     }
+    if ct.has_tensor(&format!("{prefix}.ffn_gate_exps.scale")) {
+        candle_core::bail!("{prefix}: routed experts with tensor scales need TITAN_TIERED=1 on CUDA");
+    }
     let [gate, up, down] = names.map(|n| ct.tensor(&format!("{prefix}.{n}.weight"), device));
     Ok(Experts::Stock {
         gate: QMatMul::from_qtensor(gate?)?,
         up: QMatMul::from_qtensor(up?)?,
         down: QMatMul::from_qtensor(down?)?,
     })
+}
+
+/// A layer's per-expert FP32 tensor scales `<prefix>.ffn_{gate,up,down}_exps.scale`, when the experts carry them.
+#[cfg(feature = "cuda")]
+fn expert_scales<R: std::io::Seek + std::io::Read>(ct: &mut Content<'_, R>, prefix: &str) -> Result<Option<[Vec<f32>; 3]>> {
+    if !ct.has_tensor(&format!("{prefix}.ffn_gate_exps.scale")) {
+        return Ok(None);
+    }
+    let read = |ct: &mut Content<'_, R>, p: &str| -> Result<Vec<f32>> {
+        ct.tensor(&format!("{prefix}.ffn_{p}_exps.scale"), &Device::Cpu)?.dequantize(&Device::Cpu)?.flatten_all()?.to_vec1::<f32>()
+    };
+    Ok(Some([read(ct, "gate")?, read(ct, "up")?, read(ct, "down")?]))
 }
 
 /// NanoQuant factored weight `<base>.nq_{u,v,spre,spost}` (an expert stack when the scales are 2-D). `rows` / `cols`
@@ -983,6 +1021,100 @@ impl ModelWeights {
 
 #[cfg(feature = "cuda")]
 const TITAN_FUSED_PTX: &str = include_str!("titan_fused_oxide.ptx");
+
+/// `titan_cpu::silu_mul_scaled` per task: the scales `sc[2 e], sc[2 e + 1]` of the task's expert `ids[i / n_task]`.
+#[cfg(feature = "cuda")]
+const SWIGLU_SCALED_SRC: &str = r#"
+__device__ __forceinline__ float exp_portable(float x) {
+    x = fminf(fmaxf(x, -87.0f), 88.0f);
+    const float n = rintf(__fmul_rn(x, __int_as_float(0x3fb8aa3b)));
+    float r = fmaf(-n, __int_as_float(0x3f317200), x);
+    r = fmaf(-n, __int_as_float(0x35bfbe8e), r);
+    float p = __int_as_float(0x39500d01);
+    p = fmaf(p, r, __int_as_float(0x3ab60b61));
+    p = fmaf(p, r, __int_as_float(0x3c088889));
+    p = fmaf(p, r, __int_as_float(0x3d2aaaab));
+    p = fmaf(p, r, __int_as_float(0x3e2aaaab));
+    p = fmaf(p, r, 0.5f);
+    p = fmaf(p, r, 1.0f);
+    p = fmaf(p, r, 1.0f);
+    return __fmul_rn(p, __int_as_float((((int)n) + 127) << 23));
+}
+extern "C" __global__ void titan_swiglu_scaled_f32(const float* g, const float* u, const unsigned* ids, const float* sc,
+                                                   float* out, unsigned n_task, unsigned total) {
+    const unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const unsigned e = ids[i / n_task];
+    const float a = __fmul_rn(g[i], sc[2 * e]);
+    const float s = __fdiv_rn(a, __fadd_rn(1.0f, exp_portable(-a)));
+    out[i] = __fmul_rn(__fmul_rn(s, u[i]), sc[2 * e + 1]);
+}
+"#;
+
+#[cfg(feature = "cuda")]
+fn swiglu_scaled_ptx() -> Result<&'static str> {
+    use std::sync::OnceLock;
+    static PTX: OnceLock<std::result::Result<String, String>> = OnceLock::new();
+    PTX.get_or_init(|| {
+        candle_core::cuda::cudarc::nvrtc::safe::compile_ptx_with_opts(SWIGLU_SCALED_SRC, Default::default())
+            .map(|p| p.to_src())
+            .map_err(|e| format!("{e:?}"))
+    })
+    .as_ref()
+    .map(String::as_str)
+    .map_err(|e| candle_core::Error::msg(format!("titan swiglu_scaled NVRTC compile failed: {e}")))
+}
+
+/// SwiGLU of tiered experts with FP32 tensor scales: `g`, `u` `(tokens, top_k, n)` F32, `ids` `(tokens, top_k)` U32,
+/// `sc` the gate projection's `act_scale_device`.
+#[cfg(feature = "cuda")]
+fn titan_swiglu_scaled(
+    g: &Tensor,
+    u: &Tensor,
+    ids: &Tensor,
+    sc: &candle_core::cuda::cudarc::driver::CudaSlice<f32>,
+) -> Result<Tensor> {
+    use candle_core::cuda::cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
+    let Device::Cuda(dev) = g.device() else {
+        candle_core::bail!("titan swiglu_scaled: not on CUDA");
+    };
+    if g.dtype() != DType::F32 || u.dtype() != DType::F32 || g.shape() != u.shape() || ids.dtype() != DType::U32 {
+        candle_core::bail!("titan swiglu_scaled: g {:?} {:?} u {:?} ids {:?}", g.shape(), g.dtype(), u.shape(), ids.dtype());
+    }
+    let (g, u, ids) = (g.contiguous()?, u.contiguous()?, ids.contiguous()?);
+    let total = g.elem_count();
+    let tasks = ids.elem_count();
+    if tasks == 0 || total % tasks != 0 {
+        candle_core::bail!("titan swiglu_scaled: {total} values over {tasks} tasks");
+    }
+    let stream = dev.cuda_stream();
+    let ptr = |t: &Tensor| -> Result<u64> {
+        let (st, l) = t.storage_and_layout();
+        let candle_core::Storage::Cuda(cs) = &*st else {
+            candle_core::bail!("titan swiglu_scaled: not on CUDA");
+        };
+        let off = (l.start_offset() * t.dtype().size_in_bytes()) as u64;
+        let p = match t.dtype() {
+            DType::U32 => cs.as_cuda_slice::<u32>()?.device_ptr(&stream).0,
+            _ => cs.as_cuda_slice::<f32>()?.device_ptr(&stream).0,
+        };
+        Ok(p + off)
+    };
+    let (pg, pu, pi) = (ptr(&g)?, ptr(&u)?, ptr(&ids)?);
+    let ps = sc.device_ptr(&stream).0;
+    let out = unsafe { dev.alloc::<f32>(total)? };
+    let po = out.device_ptr(&stream).0;
+    let f = dev.get_or_load_custom_func("titan_swiglu_scaled_f32", "titan_swiglu_scaled", swiglu_scaled_ptx()?)?;
+    let (n_task, total32) = ((total / tasks) as u32, total as u32);
+    let mut b = f.builder();
+    b.arg(&pg).arg(&pu).arg(&pi).arg(&ps).arg(&po).arg(&n_task).arg(&total32);
+    unsafe { b.launch(LaunchConfig { grid_dim: (total.div_ceil(256) as u32, 1, 1), block_dim: (256, 1, 1), shared_mem_bytes: 0 }) }
+        .map_err(candle_core::Error::wrap)?;
+    Ok(Tensor::from((
+        candle_core::Storage::Cuda(candle_core::cuda::CudaStorage::wrap_cuda_slice(out, dev.clone())),
+        g.shape().clone(),
+    )))
+}
 
 /// SwiGLU `(g / (1 + e^-g)) * u` of the tiered experts through titan-fused's `titan_swiglu_f32` (IEEE ops and a portable
 /// exp), bit-identical to the CPU twin's `titan_cpu::silu_mul`; anything but contiguous F32 CUDA goes through

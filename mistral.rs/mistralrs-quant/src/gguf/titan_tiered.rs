@@ -251,6 +251,9 @@ pub struct TieredExperts {
     spares: std::sync::Mutex<Vec<admit::Loc>>,
     /// Residency changed since the prefill streaming was registered.
     moved: std::sync::atomic::AtomicBool,
+    /// Gate projections of experts with FP32 tensor scales: per expert (s_gate, s_up * s_down), host and device, the
+    /// SwiGLU's `s_up * s_down * silu(s_gate * g) * u`.
+    act_scale: Option<(Vec<f32>, CudaSlice<f32>)>,
 }
 
 static TRACE: crate::titan_cfg::GenCell<Option<std::sync::Mutex<std::fs::File>>> = crate::titan_cfg::GenCell::new();
@@ -566,6 +569,7 @@ impl TieredExperts {
             admit: std::sync::Mutex::new(None),
             spares: std::sync::Mutex::new(Vec::new()),
             moved: std::sync::atomic::AtomicBool::new(false),
+            act_scale: None,
         };
         if let HostStore::Owned(v) = &me.host {
             me.pin = titan_pfs::pin_host(dev, v)?;
@@ -622,6 +626,27 @@ impl TieredExperts {
 
 
 
+
+    /// Per-expert tensor scales of the routed SwiGLU (see `act_scale`), set on the gate projection.
+    pub fn set_act_scale(&mut self, s_gate: &[f32], s_up: &[f32], s_down: &[f32]) -> Result<()> {
+        if s_gate.len() != self.num_experts || s_up.len() != self.num_experts || s_down.len() != self.num_experts {
+            candle_core::bail!("titan tiered experts: {} scales for {} experts", s_gate.len(), self.num_experts);
+        }
+        let host: Vec<f32> = (0..self.num_experts).flat_map(|e| [s_gate[e], s_up[e] * s_down[e]]).collect();
+        let dev = self.dev.clone_htod(&host)?;
+        self.act_scale = Some((host, dev));
+        Ok(())
+    }
+
+    /// Expert `e`'s (s_gate, s_up * s_down), when the experts carry tensor scales.
+    pub fn act_scale_of(&self, e: usize) -> Option<(f32, f32)> {
+        self.act_scale.as_ref().map(|(h, _)| (h[2 * e], h[2 * e + 1]))
+    }
+
+    /// The scales on the device, `[num_experts, 2]` f32.
+    pub fn act_scale_device(&self) -> Option<&CudaSlice<f32>> {
+        self.act_scale.as_ref().map(|(_, d)| d)
+    }
 
     pub fn device(&self) -> &CudaDevice {
         &self.dev

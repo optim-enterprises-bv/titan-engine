@@ -1768,6 +1768,15 @@ pub fn silu_mul(g: &[f32], u: &[f32], out: &mut [f32]) {
     }
 }
 
+/// `sud * silu(sg * g) * u`: `silu_mul` of the gate scaled first, the product scaled last (the GPU's
+/// `titan_swiglu_scaled_f32`, operation for operation).
+pub fn silu_mul_scaled(g: &[f32], u: &[f32], sg: f32, sud: f32, out: &mut [f32]) {
+    for ((o, &a), &b) in out.iter_mut().zip(g).zip(u) {
+        let a = a * sg;
+        *o = a / (1.0 + exp_portable(-a)) * b * sud;
+    }
+}
+
 /// e^x from IEEE operations only, bit-identical to titan-fused's `exp_portable` (the GPU SwiGLU of the tiered
 /// experts, `titan_swiglu_f32`): n = rint(x log2 e), r = x - n ln2 (two fma), Taylor to r^7 by Horner fma, times 2^n;
 /// x clamped to [-87, 88]. libm's expf and the GPU's ex2.approx differ in the last bit now and then, which made a

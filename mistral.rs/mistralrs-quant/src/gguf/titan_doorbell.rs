@@ -655,7 +655,7 @@ fn twin_check(
         st[5] += 2 * ng as u64;
         let mut act = vec![0f32; ng];
         let mut qa_c = vec![0u8; qa_row];
-        super::super::titan_onepass_core::activate(&g_h[t * ng..(t + 1) * ng], &u_h[t * ng..(t + 1) * ng], &mut act, &mut qa_c);
+        super::super::titan_onepass_core::activate(&g_h[t * ng..(t + 1) * ng], &u_h[t * ng..(t + 1) * ng], gate.act_scale_of(e as usize), &mut act, &mut qa_c);
         let qa_g = &qa[t * qa_row..(t + 1) * qa_row];
         if qa_c[..] != qa_g[..qa_c.len()] {
             st[3] += 1;

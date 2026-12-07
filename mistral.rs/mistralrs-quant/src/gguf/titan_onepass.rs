@@ -26,6 +26,9 @@ impl ExpertRows for TieredExperts {
     fn n(&self) -> usize {
         self.n
     }
+    fn act_scale(&self, e: usize) -> Option<(f32, f32)> {
+        self.act_scale_of(e)
+    }
     fn k(&self) -> usize {
         self.k
     }
