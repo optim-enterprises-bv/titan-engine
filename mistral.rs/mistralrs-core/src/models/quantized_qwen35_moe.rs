@@ -4034,6 +4034,22 @@ impl ModelWeights {
         };
         // one graph per span: the pending attention layer's FFN tail, the GDN layers up to the next attention layer and
         // that layer's input mix; the attention itself (QSA selection, KV append) and PLE run between the spans
+        // multi-row GDN kernels: the rows read the pool states, the rollback commits the kept ones
+        #[cfg(feature = "cuda")]
+        let multi = n > 1
+            && (0..n_layers).all(|l| match (&self.layers[l].mixer, hybrid_cache.get_mut(l)) {
+                (Mixer::Linear(gdn), Some(HybridLayerCache::Recurrent(pool))) => {
+                    match (pool.conv_state_row(slot), pool.recurrent_state_row(slot)) {
+                        (Ok(conv_state), Ok(recurrent_state)) => gdn.verify_rows_ok(&GdnLayerCache { conv_state, recurrent_state }),
+                        _ => false,
+                    }
+                }
+                _ => true,
+            });
+        #[cfg(not(feature = "cuda"))]
+        let multi = false;
+        #[cfg(feature = "cuda")]
+        let mut gdn_commit = Vec::new();
         let mut post: Option<(usize, Tensor, Tensor)> = None;
         let mut i = 0usize;
         while i < n_layers {
@@ -4086,19 +4102,23 @@ impl ModelWeights {
                     let (hc_attn, _) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
                     let (h, inject) = hc_attn.mix(&x)?;
                     let h = to_dtype_narrowed(&h.to_dtype(out_dtype)?, self.gdn_dtype)?;
-                    // after the call: the spare holds the state after row 0, the pool after the last row
-                    let mut gdn_cache = cache.clone();
-                    let mut keep = |r: usize, _: &mut GdnLayerCache, inputs: DecodeRowInputs| -> Result<()> {
-                        if r > 0 {
-                            replay.extend([inputs.mixed_qkv, inputs.b, inputs.a]);
-                        }
-                        Ok(())
-                    };
-                    let out = if n > 1 {
-                        let mut spare = GdnLayerCache { conv_state: spare_conv.clone(), recurrent_state: spare_rec.clone() };
-                        gdn.forward_decode_rows_split(&h, &mut gdn_cache, &mut spare, &VERIFY_MATMULS, &mut keep)?
+                    let out = if multi {
+                        verify_rows_multi(gdn, &h, cache, &mut replay)?
                     } else {
-                        gdn.forward_decode_rows(&h, &mut gdn_cache, &VERIFY_MATMULS, &mut keep)?
+                        // after the call: the spare holds the state after row 0, the pool after the last row
+                        let mut gdn_cache = cache.clone();
+                        let mut keep = |r: usize, _: &mut GdnLayerCache, inputs: DecodeRowInputs| -> Result<()> {
+                            if r > 0 {
+                                replay.extend([inputs.mixed_qkv, inputs.b, inputs.a]);
+                            }
+                            Ok(())
+                        };
+                        if n > 1 {
+                            let mut spare = GdnLayerCache { conv_state: spare_conv.clone(), recurrent_state: spare_rec.clone() };
+                            gdn.forward_decode_rows_split(&h, &mut gdn_cache, &mut spare, &VERIFY_MATMULS, &mut keep)?
+                        } else {
+                            gdn.forward_decode_rows(&h, &mut gdn_cache, &VERIFY_MATMULS, &mut keep)?
+                        }
                     };
                     x = ffn_tail(layer, &x, &out.to_dtype(DType::F32)?, &inject.expect("layer mixers inject"))?;
                 }
@@ -4112,10 +4132,17 @@ impl ModelWeights {
                 Ok(o)
             })?;
             x = outs[0].clone();
-            let per_layer = 3 * n.saturating_sub(1);
+            let per_layer = if multi { 3 } else { 3 * n.saturating_sub(1) };
             for (k, (l, ..)) in gdn_rows.iter().enumerate() {
                 let Mixer::Linear(gdn) = &self.layers[*l].mixer else { unreachable!("gdn_rows holds GDN layers") };
-                let rows = outs[1 + k * per_layer..1 + (k + 1) * per_layer]
+                let o = &outs[1 + k * per_layer..1 + (k + 1) * per_layer];
+                #[cfg(feature = "cuda")]
+                if multi {
+                    let rows = crate::titan_gdn::backend::RowsInputs { qkv: o[0].clone(), b: o[1].clone(), a: o[2].clone() };
+                    gdn_commit.push((*l, gdn.state_step(self.gdn_dtype), rows));
+                    continue;
+                }
+                let rows = o
                     .chunks(3)
                     .map(|c| DecodeRowInputs { mixed_qkv: c[0].clone(), b: c[1].clone(), a: c[2].clone() })
                     .collect();
@@ -4153,7 +4180,11 @@ impl ModelWeights {
         let mut st = self.spec.lock().expect("spec state poisoned");
         // detach from the graph's output buffer: the MTP head reads it next step
         st.last = Some((start, x.squeeze(0)?.copy()?));
-        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn: GdnRollback::Spare(gdn_replay) });
+        #[cfg(feature = "cuda")]
+        let gdn = if multi { GdnRollback::Commit(gdn_commit) } else { GdnRollback::Spare(gdn_replay) };
+        #[cfg(not(feature = "cuda"))]
+        let gdn = GdnRollback::Spare(gdn_replay);
+        st.verify = Some(VerifyRecord { start, rows: n, slot, gdn });
         Ok(logits)
     }
 
