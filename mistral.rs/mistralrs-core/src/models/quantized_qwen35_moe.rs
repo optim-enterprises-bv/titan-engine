@@ -2028,6 +2028,9 @@ const FFN_GATE_ROWS: usize = 128;
 /// Most rows (a batch's verifications) `lin_rows_as` takes through MMQ, past the rows kernels' `MAX_ROWS`.
 const VERIFY_MMQ_MAX_ROWS: usize = 64;
 
+/// Fewest rows that take tensor-core MMQ: the row-exact DP4A kernels are issue-bound, their time grows with each row.
+const VERIFY_MMQ_MIN_ROWS: usize = 4;
+
 /// A KV cache split between the GPU and host RAM (`TITAN_KV_SPILL`) attends without per-key selection.
 fn qsa_unsupported() -> bool {
     crate::titan_hostkv::enabled() && crate::kv_cache::kv_spill()
@@ -2116,7 +2119,7 @@ fn lin_rows_shared(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Re
 fn lin_rows_mmq_shared(ws: &[&Arc<dyn QuantMethod>], x: &Tensor) -> Result<Option<Vec<Tensor>>> {
     let k = x.dim(D::Minus1)?;
     let rows = x.elem_count() / k;
-    if rows <= mistralrs_quant::mmvq_rows::MAX_ROWS || rows > VERIFY_MMQ_MAX_ROWS {
+    if rows < VERIFY_MMQ_MIN_ROWS || rows > VERIFY_MMQ_MAX_ROWS {
         return Ok(None);
     }
     let Some(qs) = ws
@@ -2171,7 +2174,8 @@ fn lin_rows_q8(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Result
                 })
             })
             .collect();
-        if let (true, Some(qs)) = (rows > 1 && rows <= mistralrs_quant::mmvq_rows::MAX_ROWS, qs) {
+        let rows_kernel = rows > 1 && rows <= mistralrs_quant::mmvq_rows::MAX_ROWS && (rows < VERIFY_MMQ_MIN_ROWS || !narrow);
+        if let (true, Some(qs)) = (rows_kernel, qs) {
             let narrowed = narrow_matvec(x).filter(|_| narrow);
             let q8 = mistralrs_quant::mmvq_rows::quantize_rows(narrowed.as_ref().unwrap_or(x))?;
             return qs
@@ -2262,7 +2266,7 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
         return w.forward(x);
     }
     #[cfg(feature = "cuda")]
-    if narrow && rows > mistralrs_quant::mmvq_rows::MAX_ROWS && rows <= VERIFY_MMQ_MAX_ROWS && !w.has_bias() {
+    if narrow && rows >= VERIFY_MMQ_MIN_ROWS && rows <= VERIFY_MMQ_MAX_ROWS && !w.has_bias() {
         if let Some(q) = w.get_qtensor().filter(|q| q.device().is_cuda() && mistralrs_quant::supports_mmq(q.dtype())) {
             let xn = narrow_matvec(x).unwrap_or_else(|| x.clone()).reshape((rows, k))?;
             let y = mistralrs_quant::mmq_plain(&q, &xn)?;
@@ -3234,7 +3238,6 @@ impl ModelWeights {
             if self.hc_head.is_some() {
                 #[cfg(feature = "cuda")]
                 if self.device.is_cuda()
-                    && self.dflash.is_none()
                     && self.mapper.as_ref().is_none_or(|m| m.get_unique_devices().len() == 1)
                     && !ctx.is_paged()
                     && self.layers.iter().all(|l| !matches!(&l.ffn, Ffn::Moe(m) if !m.experts.graph_capturable()))
@@ -3242,7 +3245,10 @@ impl ModelWeights {
                     if let Some(logits) = self.forward_verify_hc_dyn(input_ids, ctx)? {
                         return Ok(logits);
                     }
-                    return self.forward_verify_hc_graphed(input_ids, ctx);
+                    // the span graphs do not record DFlash taps
+                    if self.dflash.is_none() {
+                        return self.forward_verify_hc_graphed(input_ids, ctx);
+                    }
                 }
                 return self.forward_verify_hc(input_ids, ctx);
             }
@@ -3924,6 +3930,7 @@ impl ModelWeights {
                 let pos = &ins[1];
                 let mut hists = Vec::with_capacity(n_ple);
                 let mut replay = Vec::new();
+                let mut taps = Vec::new();
                 let mut gdn_it = gdn_rows.iter();
                 for l in lo..hi {
                     let layer = &self.layers[l];
@@ -3935,6 +3942,9 @@ impl ModelWeights {
                     }
                     let (hc_attn, _) = layer.hc.as_ref().expect("qwen4exp layers carry hyper-connections");
                     let (h, inject) = hc_attn.mix(&x)?;
+                    if l > 0 && self.dflash.as_ref().is_some_and(|d| d.is_tap(l - 1)) {
+                        taps.push(h.clone());
+                    }
                     let out = match &layer.mixer {
                         Mixer::Linear(gdn) => {
                             let (_, cache, spare_conv, spare_rec) = gdn_it.next().expect("one pool row per GDN layer");
@@ -3972,9 +3982,15 @@ impl ModelWeights {
                 let mut o = vec![x];
                 o.extend(hists);
                 o.extend(replay);
+                o.extend(taps);
                 Ok(o)
             })?;
             x = outs[0].clone();
+            let n_gdn_out = gdn_rows.len() * per_layer;
+            for (k, l) in (lo.max(1)..hi).filter(|&l| self.dflash.as_ref().is_some_and(|d| d.is_tap(l - 1))).enumerate() {
+                // detach from the graph's output buffer, which the next replay overwrites
+                self.tap(l - 1, &outs[1 + n_ple + n_gdn_out + k].copy()?)?;
+            }
             for (k, (l, prep)) in ples.into_iter().enumerate() {
                 if let Some(ple) = &self.layers[l].ple {
                     ple.commit(slot, start + n, prep.tokens, outs[1 + k].clone());
@@ -4006,6 +4022,9 @@ impl ModelWeights {
             }
         }
         drop(hybrid_cache);
+        if let Some(d) = &self.dflash {
+            d.finish_pass(slot, start, false)?;
+        }
         let (out, _) = head.mix(&x)?;
         let logits = lin_rows(&self.output, &out.to_dtype(out_dtype)?.contiguous()?)?;
         let mut st = self.spec.lock().expect("spec state poisoned");
