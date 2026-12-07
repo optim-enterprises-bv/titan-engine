@@ -656,37 +656,55 @@ impl Ple {
     /// The host side of `forward`: the n-gram rows of `tokens` uploaded, and the slot's conv rows up to `pos` as a
     /// fixed `(hist_len + STATE_REWIND, hc * e)` block (rows a rewind dropped are zeros in front).
     pub(crate) fn prepare(&self, tokens: &[u32], slot: usize, pos: usize, x: &Tensor) -> Result<PlePrep> {
-        let (b, t, hd) = x.dims3()?;
+        let (b, t, _) = x.dims3()?;
         if b != 1 || tokens.len() != t {
             candle_core::bail!("{ARCH}: PLE runs one sequence at a time, got {:?} for {} tokens", x.dims(), tokens.len());
         }
-        let n_prev = self.ngram - 1;
-        let keep_rows = self.history_len() + STATE_REWIND;
+        let mut host = self.prepare_host(tokens, slot, pos)?;
+        let emb = Tensor::from_vec(std::mem::take(&mut host.emb), (1, t, self.emb_width()), x.device())?;
+        self.prepare_finish(host, emb, x)
+    }
+
+    /// Width of one token's gathered rows.
+    pub(crate) fn emb_width(&self) -> usize {
+        self.n_heads * self.head_dim
+    }
+
+    /// `prepare`'s CPU work (thread-safe, no device calls): the slot's prior state taken out and the n-gram rows of
+    /// `tokens` gathered and dequantized.
+    pub(crate) fn prepare_host(&self, tokens: &[u32], slot: usize, pos: usize) -> Result<PleHost> {
         let prior = self.state.lock().expect("ple state poisoned").remove(&slot).filter(|s| pos > 0 && s.pos >= pos && s.pos - pos <= STATE_REWIND);
         if prior.is_none() && pos > 0 {
             tracing::warn!("{ARCH}: PLE has no history for slot {slot} at position {pos}; the n-gram window and conv restart");
         }
-        let (prev_tokens, kept) = match prior {
+        let (mut ctx_tokens, back) = match &prior {
             Some(s) => {
                 let back = s.pos - pos;
-                let mut t = s.tokens;
+                let mut t = s.tokens.clone();
                 t.truncate(t.len().saturating_sub(back));
-                let kept = if back > 0 {
-                    Tensor::cat(&[&Tensor::zeros((back, hd), DType::F32, x.device())?, &s.hist.narrow(0, 0, keep_rows - back)?], 0)?
-                } else {
-                    s.hist
-                };
-                (t, kept)
+                (t, back)
             }
-            None => (Vec::new(), Tensor::zeros((keep_rows, hd), DType::F32, x.device())?),
+            None => (Vec::new(), 0),
         };
-        let mut ctx_tokens = prev_tokens;
         ctx_tokens.extend_from_slice(tokens);
-        let rows = self.rows(&ctx_tokens, t);
-        let emb = Tensor::from_vec(self.gather(&rows)?, (1, t, self.n_heads * self.head_dim), x.device())?;
-        let keep = ctx_tokens.len().min(n_prev + STATE_REWIND);
-        let tokens = ctx_tokens[ctx_tokens.len() - keep..].to_vec();
-        Ok(PlePrep { emb, kept, tokens })
+        let emb = self.gather(&self.rows(&ctx_tokens, tokens.len()))?;
+        Ok(PleHost { hist: prior.map(|s| (s.hist, back)), ctx_tokens, emb })
+    }
+
+    /// `prepare` from its host part and the uploaded rows `emb` `(1, t, emb_width)`.
+    pub(crate) fn prepare_finish(&self, host: PleHost, emb: Tensor, x: &Tensor) -> Result<PlePrep> {
+        let hd = x.dim(D::Minus1)?;
+        let keep_rows = self.history_len() + STATE_REWIND;
+        let kept = match host.hist {
+            Some((hist, back)) if back > 0 => {
+                Tensor::cat(&[&Tensor::zeros((back, hd), DType::F32, x.device())?, &hist.narrow(0, 0, keep_rows - back)?], 0)?
+            }
+            Some((hist, _)) => hist,
+            None => Tensor::zeros((keep_rows, hd), DType::F32, x.device())?,
+        };
+        let ctx = host.ctx_tokens;
+        let keep = ctx.len().min(self.ngram - 1 + STATE_REWIND);
+        Ok(PlePrep { emb, kept, tokens: ctx[ctx.len() - keep..].to_vec() })
     }
 
     /// The device side of `forward` (capturable): `(x + ple(x), the slot's next conv rows)`.
@@ -726,6 +744,13 @@ impl Ple {
     pub(crate) fn commit(&self, slot: usize, pos: usize, tokens: Vec<u32>, hist: Tensor) {
         self.state.lock().expect("ple state poisoned").insert(slot, PleState { pos, tokens, hist });
     }
+}
+
+/// `Ple::prepare_host`'s output: the prior history `(rows, positions rewound)`, the context tokens and the rows.
+pub(crate) struct PleHost {
+    hist: Option<(Tensor, usize)>,
+    ctx_tokens: Vec<u32>,
+    pub emb: Vec<f32>,
 }
 
 /// `Ple::prepare`'s output for one pass.

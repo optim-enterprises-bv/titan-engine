@@ -3911,6 +3911,7 @@ impl ModelWeights {
         #[cfg(not(feature = "cuda"))]
         let multi = false;
         // host work first (PLE n-gram gathers, GDN pool rows and spares), then the segments launch back to back
+        let mut ple_preps = self.ple_prepare_all(&ids_host, slot, start, &x)?;
         let mut segs = Vec::new();
         let mut lo = 0;
         for hi in DYN_SEGMENT_ENDS.iter().copied().filter(|&e| e < n_layers).chain([n_layers]) {
@@ -3918,8 +3919,8 @@ impl ModelWeights {
             let mut gdn_rows = Vec::new();
             let mut extra = vec![n as u64, slot as u64, past_max as u64, hi as u64];
             for l in lo..hi {
-                if let Some(ple) = &self.layers[l].ple {
-                    ples.push((l, ple.prepare(&ids_host, slot, start, &x)?));
+                if let Some(prep) = ple_preps.remove(&l) {
+                    ples.push((l, prep));
                 }
                 match (&self.layers[l].mixer, hybrid_cache.get_mut(l)) {
                     (Mixer::Linear(_), Some(HybridLayerCache::Recurrent(pool))) => {
@@ -4696,6 +4697,28 @@ impl ModelWeights {
 
     /// Layer `layer`'s GDN spare, shaped like the pool rows `conv` / `recurrent`; allocated on first use and kept
     /// (captured graphs write it).
+    /// Every PLE layer's `prepare` for `tokens` at `pos`: the gathers run in parallel and their rows go up in one copy.
+    fn ple_prepare_all(&self, tokens: &[u32], slot: usize, pos: usize, x: &Tensor) -> Result<HashMap<usize, q4x::PlePrep>> {
+        use rayon::prelude::*;
+        let ples: Vec<(usize, &q4x::Ple)> = self.layers.iter().enumerate().filter_map(|(l, layer)| layer.ple.as_ref().map(|p| (l, p))).collect();
+        let Some(&(_, first)) = ples.first() else {
+            return Ok(HashMap::new());
+        };
+        let t = tokens.len();
+        let width = first.emb_width();
+        let mut hosts = ples.par_iter().map(|(_, p)| p.prepare_host(tokens, slot, pos)).collect::<Result<Vec<_>>>()?;
+        let mut flat = Vec::with_capacity(ples.len() * t * width);
+        for h in &mut hosts {
+            flat.append(&mut h.emb);
+        }
+        let all = Tensor::from_vec(flat, (ples.len(), 1, t, width), x.device())?;
+        let mut out = HashMap::with_capacity(ples.len());
+        for (i, ((l, p), h)) in ples.iter().zip(hosts).enumerate() {
+            out.insert(*l, p.prepare_finish(h, all.get(i)?, x)?);
+        }
+        Ok(out)
+    }
+
     fn gdn_spare(&self, layer: usize, conv: &Tensor, recurrent: &Tensor) -> Result<(Tensor, Tensor)> {
         let mut spares = self.gdn_spares.lock().expect("gdn spares poisoned");
         if let Some((c, r)) = spares.get(&layer) {
