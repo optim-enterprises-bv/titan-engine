@@ -2536,7 +2536,7 @@ impl DFlashDraftModel {
 
         // The drafter conditions on quantized target hiddens already; its own precision is a
         // tunable acceptance/speed trade (bf16 reads ~4 GB per draft block, q4k ~1.1 GB).
-        let isq = match std::env::var("MISTRALRS_DFLASH_ISQ").ok().as_deref() {
+        let isq = match mistralrs_quant::titan_cfg::var("MISTRALRS_DFLASH_ISQ").ok().as_deref() {
             Some("none" | "bf16") => None,
             Some(name) => Some(
                 crate::pipeline::parse_isq_value(name, Some(device))
