@@ -10,6 +10,9 @@ use mistralrs_quant::QuantMethod;
 
 use crate::speculative::dflash::{CtxAppend, DFlashDraftModel, DFlashLoadTarget};
 
+
+/// Drafts are verified while the drafter's running product of their probabilities stays at least this.
+const DRAFT_MIN_CHAIN: f32 = 0.3;
 /// Vocabulary rows per factor-table chunk at load.
 const FACTOR_CHUNK: usize = 4096;
 
@@ -304,6 +307,21 @@ impl QwenDFlash {
             None => {
                 let mut d = crate::titan_argmax::argmax_last(&logits)?.flatten_all()?.to_vec1::<u32>()?;
                 d.truncate(n);
+                // the drafter's own probability of each draft: verify rows only while the chain is likely to hold
+                let m = logits.max_keepdim(candle_core::D::Minus1)?;
+                let z = logits.broadcast_sub(&m)?.exp()?.sum_keepdim(candle_core::D::Minus1)?;
+                let p = z.recip()?.flatten_all()?.to_vec1::<f32>()?;
+                let mut chain = 1f32;
+                let keep = p
+                    .iter()
+                    .take(n)
+                    .position(|&pi| {
+                        chain *= pi;
+                        chain < DRAFT_MIN_CHAIN
+                    })
+                    .unwrap_or(n)
+                    .max(1);
+                d.truncate(keep);
                 d
             }
         };
