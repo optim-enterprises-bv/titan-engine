@@ -166,6 +166,8 @@ pub fn release_device_memory(device: &candle_core::Device) {
 
 /// Free VRAM below which a prompt step first trims the stream-ordered pool.
 const PROMPT_TRIM_BELOW: usize = 1 << 30;
+/// Prompts up to this many tokens never release the kernel workspaces before their step.
+const PROMPT_TRIM_MIN_TOKENS: usize = 1024;
 
 /// Before a prompt step on a nearly full device: hand the pool's unused reservations back to the driver. Decode
 /// steps leave the pool holding fragments (~400 MiB on the dense 27B with lookup verifications) that a prompt chunk's
@@ -174,8 +176,10 @@ const PROMPT_TRIM_BELOW: usize = 1 << 30;
 /// reuse, and after a long prompt they held ~1 GiB, so the next long prompt's pfs ring found no room (CPU twin
 /// prefill) and a later chunk ran out of memory. Trimming returns only unused blocks; the workspaces (and with them
 /// the captured graphs) go only on a nearly full device.
-pub(crate) fn trim_before_prompt(device: &candle_core::Device) {
-    if device_free(device) < PROMPT_TRIM_BELOW {
+pub(crate) fn trim_before_prompt(device: &candle_core::Device, tokens: usize) {
+    // a short prompt's buffers fit the trimmed pool: keep the workspaces and every captured graph (rebuilt per request
+    // otherwise, ~0.4 s with one graph set per verify window size); its OOM retry still releases them
+    if tokens > PROMPT_TRIM_MIN_TOKENS && device_free(device) < PROMPT_TRIM_BELOW {
         release_workspaces_and_trim(device);
     } else {
         #[cfg(feature = "cuda")]
