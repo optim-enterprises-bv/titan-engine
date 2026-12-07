@@ -467,6 +467,19 @@ impl KvCache {
         }
     }
 
+    /// A whole-device normal cache's buffers `(k, v)` at full capacity, when they hold `len` positions now and the
+    /// next append of `dtype` rows would land in them as is (a CUDA graph writes them in place).
+    pub fn device_buffers(&self, len: usize, dtype: DType) -> Option<(Tensor, Tensor)> {
+        let Self::Normal { k, v } = self else { return None };
+        if k.host_split.is_some() || k.current_seq_len != len || v.current_seq_len != len {
+            return None;
+        }
+        let (kd, vd) = (k.all_data.as_ref()?, v.all_data.as_ref()?);
+        let want = if matches!(dtype, DType::BF16 | DType::F16) && cuda_kv_fp8() { DType::F8E4M3 } else { dtype };
+        let ok = |d: &Tensor| d.device().is_cuda() && d.dtype() == want && d.is_contiguous();
+        (ok(kd) && ok(vd) && !crate::titan_hostkv::enabled()).then(|| (kd.clone(), vd.clone()))
+    }
+
     pub fn is_split(&self) -> bool {
         matches!(self, Self::Normal { k, .. } if k.host_split.is_some())
     }

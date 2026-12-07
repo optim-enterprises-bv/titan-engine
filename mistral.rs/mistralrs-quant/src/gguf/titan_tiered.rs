@@ -976,7 +976,8 @@ impl TieredExperts {
 
     /// The routed experts of one SiLU-gated MoE layer through the doorbell, else one synchronous CPU pass per miss.
     /// `None` when the layer does not qualify (no misses possible, a routing trace): the caller runs
-    /// `forward_gate_up` + `forward_q`.
+    /// `forward_gate_up` + `forward_q`. The doorbell runs `mid` (work independent of the experts) on the stream
+    /// before it waits for the CPU's rows; other paths leave it to the caller.
     #[allow(clippy::type_complexity)]
     pub fn forward_fast(
         gate: &TieredExperts,
@@ -985,11 +986,12 @@ impl TieredExperts {
         xs: &Tensor,
         indices: &Tensor,
         act: &dyn Fn(&Tensor, &Tensor) -> Result<Tensor>,
+        mid: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Tensor>> {
         if trace_path().is_some() || gate.all_resident() || !*gate.fast_ok.get_or_init(|| Self::onepass_ok(gate, up, down)) {
             return Ok(None);
         }
-        if let Some(y) = Self::forward_doorbell(gate, up, down, xs, indices, act)? {
+        if let Some(y) = Self::forward_doorbell(gate, up, down, xs, indices, act, mid)? {
             return Ok(Some(y));
         }
         Self::forward_onepass_sync(gate, up, down, xs, indices, act).map(Some)

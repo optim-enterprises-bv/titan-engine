@@ -95,6 +95,7 @@ mod titan_faults;
 mod titan_gdn;
 mod titan_kda;
 mod titan_inkling;
+mod titan_dynput;
 mod titan_hostkv;
 mod titan_lookup;
 #[cfg(feature = "oxide")]

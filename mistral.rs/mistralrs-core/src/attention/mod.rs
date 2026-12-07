@@ -625,6 +625,13 @@ pub(crate) fn flash_decode_supported(q: &Tensor, k: &Tensor, v: &Tensor, sdpa_pa
     }
 }
 
+/// `flash_decode_rows` with the past key count read from device memory (`past_dev`, U32), capturable in a CUDA
+/// graph that serves every past count up to `past_max`.
+#[cfg(feature = "cuda")]
+pub(crate) fn flash_decode_rows_dyn(q: &Tensor, k: &Tensor, v: &Tensor, past_dev: &Tensor, past_max: usize, sdpa_params: &SdpaParams) -> Result<Tensor> {
+    flash_decode::decode_rows_dyn(q, k, v, past_dev, past_max, sdpa_params)
+}
+
 /// `flash_decode_rows` over the keys `sel` (m, words) u32 keeps per row (QSA key blocks).
 pub(crate) fn flash_decode_rows_sel(q: &Tensor, k: &Tensor, v: &Tensor, past: usize, sdpa_params: &SdpaParams, sel: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]

@@ -519,6 +519,7 @@ impl TieredExperts {
         xs: &Tensor,
         indices: &Tensor,
         act: &dyn Fn(&Tensor, &Tensor) -> Result<Tensor>,
+        mid: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Option<Tensor>> {
         let (batch, topk) = indices.dims2()?;
         let tasks = batch * topk;
@@ -589,6 +590,8 @@ impl TieredExperts {
         let qa = down.quantize_input(&a)?;
         let mut od = down.gemv_launch(&down.cache.lock().unwrap(), &qa, ids_ptr, topk)?;
         drop(g);
+        // the CPU's rows are still coming: queue the caller's independent work ahead of the wait
+        mid()?;
         db.collect(dev, db.layout.hdr_d, db.layout.rows_d, &mut od, down.n, tasks)?;
         if let Some((g_h, u_h, xq_h)) = gu_host {
             let stream = dev.cuda_stream();

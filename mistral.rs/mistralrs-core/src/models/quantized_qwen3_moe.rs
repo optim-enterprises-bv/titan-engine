@@ -69,9 +69,21 @@ impl Experts {
         #[cfg(feature = "cuda")]
         if matches!(self, Experts::Tiered { .. }) {
             // the CPU twin computes misses with `titan_cpu::silu_mul`: the GPU's SwiGLU must give its bits
-            return self.forward_act_silu(xs, indices, titan_swiglu, true);
+            return self.forward_act_silu(xs, indices, titan_swiglu, true, &mut || Ok(()));
         }
-        self.forward_act_silu(xs, indices, |gate, up| crate::ops::mul_and_act(gate, up, crate::layers::Activation::Silu), true)
+        self.forward_act_silu(xs, indices, |gate, up| crate::ops::mul_and_act(gate, up, crate::layers::Activation::Silu), true, &mut || Ok(()))
+    }
+
+    /// `forward` running `mid` (work independent of the experts) once: where tiered experts wait for their CPU
+    /// rows, ahead of that wait, else after the experts.
+    pub(crate) fn forward_mid(&self, xs: &Tensor, indices: &Tensor, mid: &mut dyn FnMut() -> Result<()>) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if matches!(self, Experts::Tiered { .. }) {
+            return self.forward_act_silu(xs, indices, titan_swiglu, true, mid);
+        }
+        let y = self.forward_act_silu(xs, indices, |gate, up| crate::ops::mul_and_act(gate, up, crate::layers::Activation::Silu), true, &mut || Ok(()))?;
+        mid()?;
+        Ok(y)
     }
 
     /// Whether a batch-1 forward runs entirely on the GPU stream (tiered experts through the doorbell), so a CUDA graph
@@ -94,7 +106,7 @@ impl Experts {
         indices: &Tensor,
         act: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
     ) -> Result<Tensor> {
-        self.forward_act_silu(xs, indices, act, false)
+        self.forward_act_silu(xs, indices, act, false, &mut || Ok(()))
     }
 
     /// `forward` with the routed outputs reduced piecewise: `reduce(first_token, y)` maps the `(n, top_k, hidden)`
@@ -128,7 +140,31 @@ impl Experts {
         indices: &Tensor,
         act: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
         silu: bool,
+        mid: &mut dyn FnMut() -> Result<()>,
     ) -> Result<Tensor> {
+        let mut ran = false;
+        let mut once = || -> Result<()> {
+            if !ran {
+                ran = true;
+                mid()?;
+            }
+            Ok(())
+        };
+        let y = self.forward_act_silu_inner(xs, indices, act, silu, &mut once)?;
+        once()?;
+        Ok(y)
+    }
+
+    fn forward_act_silu_inner(
+        &self,
+        xs: &Tensor,
+        indices: &Tensor,
+        act: impl Fn(&Tensor, &Tensor) -> Result<Tensor>,
+        silu: bool,
+        mid: &mut dyn FnMut() -> Result<()>,
+    ) -> Result<Tensor> {
+        #[cfg(not(feature = "cuda"))]
+        let _ = mid;
         match self {
             Experts::Stock { gate, up, down } => {
                 let gate = gate.indexed_moe_forward(xs, indices)?;
@@ -164,7 +200,7 @@ impl Experts {
                     }
                 }
                 if silu {
-                    if let Some(y) = TieredExperts::forward_fast(gate, up, down, xs, indices, &act)? {
+                    if let Some(y) = TieredExperts::forward_fast(gate, up, down, xs, indices, &act, mid)? {
                         return Ok(y);
                     }
                 }

@@ -101,6 +101,15 @@ fn call_k(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &Device
 #[allow(clippy::too_many_arguments)]
 fn call_kz(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &DeviceBuffer<u8>, dv: &DeviceBuffer<u8>,
        r0: usize, rows: usize, l: usize, chunk: usize, reps: usize, fp8: bool, sel: Option<(u64, usize)>, z: usize) -> (Vec<u16>, f64) {
+    call_kzd(st, f, c, dq, dk, dv, r0, rows, l, chunk, reps, fp8, sel, z, None)
+}
+
+/// `call_kz` with `dynk = Some((base, grid_l))`: the kernels read `base` past keys from device memory (given
+/// `l - base` by value) and the grid covers `grid_l >= l` keys, as a captured CUDA graph runs them.
+#[allow(clippy::too_many_arguments)]
+fn call_kzd(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &DeviceBuffer<u8>, dv: &DeviceBuffer<u8>,
+       r0: usize, rows: usize, l: usize, chunk: usize, reps: usize, fp8: bool, sel: Option<(u64, usize)>, z: usize,
+       dynk: Option<(usize, usize)>) -> (Vec<u16>, f64) {
     let n_rep = c.n_heads / c.n_kv;
     assert!(rows % z == 0);
     let rpb = rows / z;
@@ -115,7 +124,9 @@ fn call_kz(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &Devic
         (true, false, false) => &f.f8[2],
     } };
     assert!(g <= 24);
-    let nchunks = l.div_ceil(chunk);
+    let nchunks = dynk.map_or(l, |d| d.1).div_ceil(chunk);
+    let base_buf = DeviceBuffer::from_host(st, &(dynk.map_or(0, |d| d.0) as u32).to_le_bytes()).unwrap();
+    let (l_arg, kv_ptr) = match dynk { Some((b, _)) => (l - b, base_buf.cu_deviceptr()), None => (l, 0u64) };
     let nq = rows * c.n_heads;
     let part = DeviceBuffer::from_host(st, &vec![0xffu8; nq * nchunks * D * 4]).unwrap();
     let meta = DeviceBuffer::from_host(st, &vec![0xffu8; nq * nchunks * 2 * 4]).unwrap();
@@ -125,7 +136,7 @@ fn call_kz(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &Devic
     let launch = || {
         let mut a: Vec<[u8; 8]> = vec![
             b8(qp), b8(dk.cu_deviceptr()), b8(dv.cu_deviceptr()), b8(part.cu_deviceptr()), b8(meta.cu_deviceptr()),
-            b8(scale.to_bits() as u64), b8(n_rep as u64), b8(c.n_heads as u64), b8(l as u64), b8(rpb as u64),
+            b8(scale.to_bits() as u64), b8(n_rep as u64), b8(c.n_heads as u64), b8(l_arg as u64), b8(rpb as u64),
             b8(chunk as u64), b8(nchunks as u64), b8((c.rows * D) as u64), b8(D as u64),
             b8((c.cap * D) as u64), b8((c.cap * D) as u64),
         ];
@@ -133,11 +144,13 @@ fn call_kz(st: &CudaStream, f: &Fns, c: &Case, dq: &DeviceBuffer<u8>, dk: &Devic
             a.push(b8(ptr));
             a.push(b8(ws as u64));
         }
+        a.push(b8(kv_ptr));
         let mut p: Vec<*mut std::ffi::c_void> = a.iter_mut().map(|v| v.as_mut_ptr() as *mut std::ffi::c_void).collect();
         unsafe { kdiff::cuda_core::simt::launch_kernel_on_stream(func, (nchunks as u32, c.n_kv as u32, z as u32), (256, 1, 1), 0, st, &mut p).unwrap() };
         let mut b: Vec<[u8; 8]> = vec![
             b8(part.cu_deviceptr()), b8(meta.cu_deviceptr()), b8(out.cu_deviceptr()), b8(c.n_heads as u64), b8(rows as u64),
-            b8(l as u64), b8(chunk as u64), b8(nchunks as u64), b8((c.n_heads * D) as u64), b8(D as u64),
+            b8(l_arg as u64), b8(chunk as u64), b8(nchunks as u64), b8((c.n_heads * D) as u64), b8(D as u64),
+            b8(kv_ptr),
         ];
         let mut p: Vec<*mut std::ffi::c_void> = b.iter_mut().map(|v| v.as_mut_ptr() as *mut std::ffi::c_void).collect();
         unsafe { kdiff::cuda_core::simt::launch_kernel_on_stream(&f.comb, (c.n_heads as u32, rows as u32, 1), (256, 1, 1), 0, st, &mut p).unwrap() };
@@ -360,6 +373,15 @@ pub fn run() -> bool {
                                 n_mut_caught += 1;
                             }
                         }
+                    }
+                    // (2c) device-read past keys under a grid sized past the call: bit-identical to the plain launch
+                    let past = l - rows;
+                    let (od, _) = call_kzd(&st, &f, &c, &dq, &dk, &dv, 0, rows, l, chunk, 0, false, None, 1, Some((past, l.next_multiple_of(1024) + chunk)));
+                    n_exact += 1;
+                    if od != o {
+                        n_exact_fail += 1;
+                        ok = false;
+                        println!("DEVICE-BASE FAIL heads {n_heads}/{n_kv} L {l} rows {rows} chunk {chunk}");
                     }
                     // (2b) rows split over grid z: bit-identical to the one-block launch
                     if rows > 1 {

@@ -251,6 +251,12 @@ impl CudaDevice {
     /// once, so an eager launch needs no host-to-device copy between dependent kernels. Graph captures keep their own.
     pub fn clone_htod_info<T: cudarc::driver::DeviceRepr + 'static>(&self, src: &[T]) -> Result<InfoBuf<T>> {
         let byte_len = std::mem::size_of_val(src);
+        if cuda_graph_htod_cache_enabled() && !src.is_empty() {
+            // read in place: a cloned CudaSlice is a device copy, i.e. an allocation and a copy node per kernel in a graph
+            if let Some(p) = self.cached_htod_ptr(src)? {
+                return Ok(InfoBuf::Arena(p, std::marker::PhantomData));
+            }
+        }
         if cuda_graph_htod_cache_enabled() || src.is_empty() || byte_len > CUDA_GRAPH_HTOD_CACHE_MAX_BYTES {
             return Ok(InfoBuf::Slice(self.clone_htod(src)?));
         }
@@ -361,6 +367,33 @@ impl CudaDevice {
             cache.borrow_mut().insert(key, Box::new(cached.clone()));
         });
         Ok(Some(cached))
+    }
+
+    /// Device address of the graph-capture cache's copy of `src`, uploaded on first sight (never inside a capture); the
+    /// cache keeps every entry for the thread's life, so captured kernels may read it in place.
+    fn cached_htod_ptr<T: cudarc::driver::DeviceRepr + 'static>(&self, src: &[T]) -> Result<Option<u64>> {
+        use cudarc::driver::DevicePtr;
+        let byte_len = std::mem::size_of_val(src);
+        if byte_len > CUDA_GRAPH_HTOD_CACHE_MAX_BYTES {
+            return Ok(None);
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<u8>(), byte_len) }.to_vec();
+        let key = (self.id, TypeId::of::<T>(), bytes);
+        let hit = CUDA_GRAPH_HTOD_CACHE.with(|cache| {
+            cache.borrow().get(&key).and_then(|c| c.downcast_ref::<cudarc::driver::CudaSlice<T>>()).map(|s| s.device_ptr(&self.stream).0)
+        });
+        if hit.is_some() {
+            return Ok(hit);
+        }
+        if self.cuda_graph_capture_active() {
+            crate::bail!("CUDA graph capture missing cached host data");
+        }
+        let cached = self.stream.clone_htod(src).w()?;
+        let p = cached.device_ptr(&self.stream).0;
+        CUDA_GRAPH_HTOD_CACHE.with(|cache| {
+            cache.borrow_mut().insert(key, Box::new(cached));
+        });
+        Ok(Some(p))
     }
 
     fn cuda_graph_capture_active(&self) -> bool {

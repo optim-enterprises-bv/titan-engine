@@ -637,37 +637,57 @@ impl Ple {
     /// `x + ple(x)` for one sequence: `x` `(1, t, hc * e)`, `tokens` its `t` new ids at positions `pos..pos + t` of
     /// recurrent slot `slot`.
     pub(crate) fn forward(&self, x: &Tensor, tokens: &[u32], slot: usize, pos: usize) -> Result<Tensor> {
+        let prep = self.prepare(tokens, slot, pos, x)?;
+        let (y, hist) = self.apply(x, &prep.emb, &prep.kept)?;
+        self.commit(slot, pos + tokens.len(), prep.tokens, hist);
+        Ok(y)
+    }
+
+    /// The host side of `forward`: the n-gram rows of `tokens` uploaded, and the slot's conv rows up to `pos` as a
+    /// fixed `(hist_len + STATE_REWIND, hc * e)` block (rows a rewind dropped are zeros in front).
+    pub(crate) fn prepare(&self, tokens: &[u32], slot: usize, pos: usize, x: &Tensor) -> Result<PlePrep> {
         let (b, t, hd) = x.dims3()?;
         if b != 1 || tokens.len() != t {
             candle_core::bail!("{ARCH}: PLE runs one sequence at a time, got {:?} for {} tokens", x.dims(), tokens.len());
         }
-        let e = hd / self.hc;
         let n_prev = self.ngram - 1;
-        let hist_len = self.history_len();
-        let mut states = self.state.lock().expect("ple state poisoned");
-        let keep_rows = hist_len + STATE_REWIND;
-        let prior = states.remove(&slot).filter(|s| pos > 0 && s.pos >= pos && s.pos - pos <= STATE_REWIND);
+        let keep_rows = self.history_len() + STATE_REWIND;
+        let prior = self.state.lock().expect("ple state poisoned").remove(&slot).filter(|s| pos > 0 && s.pos >= pos && s.pos - pos <= STATE_REWIND);
         if prior.is_none() && pos > 0 {
             tracing::warn!("{ARCH}: PLE has no history for slot {slot} at position {pos}; the n-gram window and conv restart");
         }
-        // `kept`: the stored conv rows up to `pos` (oldest first)
         let (prev_tokens, kept) = match prior {
             Some(s) => {
                 let back = s.pos - pos;
                 let mut t = s.tokens;
                 t.truncate(t.len().saturating_sub(back));
-                (t, s.hist.narrow(0, 0, keep_rows - back)?)
+                let kept = if back > 0 {
+                    Tensor::cat(&[&Tensor::zeros((back, hd), DType::F32, x.device())?, &s.hist.narrow(0, 0, keep_rows - back)?], 0)?
+                } else {
+                    s.hist
+                };
+                (t, kept)
             }
             None => (Vec::new(), Tensor::zeros((keep_rows, hd), DType::F32, x.device())?),
         };
-        let hist = kept.narrow(0, kept.dim(0)? - hist_len, hist_len)?;
         let mut ctx_tokens = prev_tokens;
         ctx_tokens.extend_from_slice(tokens);
         let rows = self.rows(&ctx_tokens, t);
         let emb = Tensor::from_vec(self.gather(&rows)?, (1, t, self.n_heads * self.head_dim), x.device())?;
+        let keep = ctx_tokens.len().min(n_prev + STATE_REWIND);
+        let tokens = ctx_tokens[ctx_tokens.len() - keep..].to_vec();
+        Ok(PlePrep { emb, kept, tokens })
+    }
 
-        let key = grouped_rms(&self.key.forward(&emb)?.to_dtype(DType::F32)?, &self.norm_key, self.hc, self.eps)?;
-        let value = self.value.forward(&emb)?.to_dtype(DType::F32)?; // (1, t, e)
+    /// The device side of `forward` (capturable): `(x + ple(x), the slot's next conv rows)`.
+    pub(crate) fn apply(&self, x: &Tensor, emb: &Tensor, kept: &Tensor) -> Result<(Tensor, Tensor)> {
+        let (_, t, hd) = x.dims3()?;
+        let e = hd / self.hc;
+        let hist_len = self.history_len();
+        let keep_rows = hist_len + STATE_REWIND;
+        let hist = kept.narrow(0, keep_rows - hist_len, hist_len)?;
+        let key = grouped_rms(&self.key.forward(emb)?.to_dtype(DType::F32)?, &self.norm_key, self.hc, self.eps)?;
+        let value = self.value.forward(emb)?.to_dtype(DType::F32)?; // (1, t, e)
         let query = grouped_rms(x, &self.norm_query, self.hc, self.eps)?;
         let s = ((key * query)?.reshape((1, t, self.hc, e))?.sum(D::Minus1)? / (e as f64).sqrt())?; // (1, t, hc)
         let mag = s.abs()?.maximum(PLE_GATE_FLOOR)?.sqrt()?;
@@ -687,19 +707,22 @@ impl Ple {
             });
         }
         let conv = candle_nn::ops::silu(&conv.expect("kernel > 0"))?.unsqueeze(0)?;
-
-        let keep = ctx_tokens.len().min(n_prev + STATE_REWIND);
-        let new_tokens = ctx_tokens[ctx_tokens.len() - keep..].to_vec();
-        let all = Tensor::cat(&[&kept, &normed], 0)?;
-        // a rollback deeper than this pass's rows leaves fewer rows: zeros fill the front, past any rewind's reach
-        let all = match keep_rows.checked_sub(all.dim(0)?) {
-            Some(short) if short > 0 => Tensor::cat(&[&Tensor::zeros((short, hd), DType::F32, x.device())?, &all], 0)?,
-            _ => all,
-        };
+        let all = Tensor::cat(&[kept, &normed], 0)?;
         let new_hist = all.narrow(0, all.dim(0)? - keep_rows, keep_rows)?.contiguous()?;
-        states.insert(slot, PleState { pos: pos + t, tokens: new_tokens, hist: new_hist });
-        (x + gated)? + conv
+        Ok((((x + gated)? + conv)?, new_hist))
     }
+
+    /// Store `apply`'s conv rows as `slot`'s history at `pos`.
+    pub(crate) fn commit(&self, slot: usize, pos: usize, tokens: Vec<u32>, hist: Tensor) {
+        self.state.lock().expect("ple state poisoned").insert(slot, PleState { pos, tokens, hist });
+    }
+}
+
+/// `Ple::prepare`'s output for one pass.
+pub(crate) struct PlePrep {
+    pub emb: Tensor,
+    pub kept: Tensor,
+    pub tokens: Vec<u32>,
 }
 
 /// Indexer state of one sequence slot, valid for positions `0..len`: raw keys, and the pooled (normed, rotated) key of
@@ -1026,6 +1049,42 @@ impl Qsa {
             bits.slice_set(&keep.broadcast_mul(&self.pow2)?.sum(2)?, 0, r0)?;
         }
         Ok(Some(QsaSel { bits, pos }))
+    }
+
+    /// `slot`'s key buffer, grown to hold `rows` positions, for a CUDA graph to append the rows `pos..pos + t` to with
+    /// `append_keys_dyn`; `None` when the slot has no keys up to `pos` or the pass would pool blocks or select.
+    pub(crate) fn dyn_buffer(&self, slot: usize, pos: usize, t: usize, rows: usize) -> Result<Option<Tensor>> {
+        if pos + t > self.dense_keys() {
+            return Ok(None);
+        }
+        let mut cache = self.keys.lock().expect("qsa keys poisoned");
+        let Some(c) = cache.get_mut(&slot).filter(|c| c.len >= pos) else {
+            return Ok(None);
+        };
+        if c.buf.dim(0)? < rows {
+            let grown = Tensor::zeros((key_rows(rows), self.head_dim), DType::F32, c.buf.device())?;
+            if pos > 0 {
+                grown.slice_set(&c.buf.narrow(0, 0, pos)?, 0, 0)?;
+            }
+            c.buf = grown;
+        }
+        Ok(Some(c.buf.clone()))
+    }
+
+    /// `append_keys` of `h` `(1, t, e)` without pooling, at the position `positions` (U32) starts with, into `buf`.
+    #[cfg(feature = "cuda")]
+    pub(crate) fn append_keys_dyn(&self, h: &Tensor, buf: &Tensor, positions: &Tensor) -> Result<()> {
+        let t = h.dim(1)?;
+        let raw = self.k_proj.forward(h)?.to_dtype(DType::F32)?.reshape((t, self.head_dim))?.contiguous()?;
+        crate::titan_dynput::put_rows(buf, &raw, positions, 0)
+    }
+
+    /// `slot`'s keys after `append_keys_dyn` wrote the rows `pos..len`.
+    pub(crate) fn commit_dyn(&self, slot: usize, pos: usize, len: usize) {
+        if let Some(c) = self.keys.lock().expect("qsa keys poisoned").get_mut(&slot) {
+            c.nb = c.nb.min(pos / self.ratio);
+            c.len = len;
+        }
     }
 }
 
