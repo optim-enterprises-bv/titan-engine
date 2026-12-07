@@ -45,6 +45,8 @@ const MOE_PTX: &str = include_str!("mmvq_moe_oxide.ptx");
 const MOE_MODULE: &str = "mmvq_moe_oxide";
 /// Largest batch (tokens) of the mmvq-moe kernels: one warp per token.
 const MMVQ_MOE_MAX_BATCH: usize = 8;
+/// Fewest rows (a verify window) whose experts run as one grouped tensor-core MMQ; fewer stay on the GEMV.
+const GROUPED_MIN_BATCH: usize = 4;
 const MATRIX_ROW_PADDING: usize = 512;
 const Q8_1_BLOCK_BYTES: usize = 36;
 /// Slot-map value for an expert not resident on the GPU; the kernels skip it.
@@ -186,6 +188,8 @@ fn add_time(slot: usize, since: std::time::Instant) {
 /// A q8_1-quantized expert input on the GPU, optionally with its host copy.
 pub struct QInput {
     xq: CudaSlice<u8>,
+    /// The f32 rows `xq` quantizes (the grouped MMQ of a verify window quantizes them its own way).
+    x: Tensor,
     host: Option<Vec<u8>>,
     batch: usize,
     input_dim1: usize,
@@ -703,7 +707,7 @@ impl TieredExperts {
         }
         .w()?;
         drop((g0, g1));
-        Ok(QInput { xq, host: None, batch, input_dim1, k: self.k, q8_row_bytes })
+        Ok(QInput { xq, x: x.clone(), host: None, batch, input_dim1, k: self.k, q8_row_bytes })
     }
 
     /// Whether any of these routed experts is served by the CPU (so the input must be on the host).
@@ -1056,8 +1060,34 @@ impl TieredExperts {
         Ok((out, deferred, batch, topk))
     }
 
+    /// A verify window's resident tasks on tensor cores: grouped by slot on the device, one grouped MMQ over the
+    /// resident slots (each expert's rows read once for every row routed to it). `None` outside a window's size.
+    fn grouped_window(&self, cache: &Cache, q: &QInput, ids_ptr: u64, topk: usize) -> Result<Option<CudaSlice<f32>>> {
+        let (batch, input_dim1, k) = (q.batch, q.input_dim1, q.k);
+        let tasks = batch * topk;
+        let nslots = cache.owner.len();
+        if !(GROUPED_MIN_BATCH..=MMVQ_MOE_MAX_BATCH).contains(&batch)
+            || tasks > super::titan_verify_mmq::MAX_TASKS
+            || nslots == 0
+            || q.x.dim(candle_core::D::Minus1)? != k
+            || !crate::gguf::fast_mmq::supports_grouped(self.dtype, k)
+        {
+            return Ok(None);
+        }
+        let x = q.x.reshape((batch * input_dim1, k))?;
+        let (ids_src, ids_dst, bounds) =
+            super::titan_verify_mmq::dispatch(&self.dev, ids_ptr, &cache.slot_map, tasks, topk, input_dim1 != 1, nslots)?;
+        let out = unsafe { self.dev.alloc::<f32>(tasks * self.n)? };
+        let part = crate::gguf::fast_mmq::GroupedPart { weight: cache.slots_ptr, first: 0, count: nslots, ncols_max: batch };
+        crate::gguf::fast_mmq::grouped_parts(self.dtype, self.n, &x, &ids_src, &ids_dst, &bounds, tasks, &[part], &out, &self.dev)?;
+        Ok(Some(out))
+    }
+
     /// The slot-map expert GEMV over the GPU-resident experts (misses stay zero): `[tasks, n]` f32.
     fn gemv_launch(&self, cache: &Cache, q: &QInput, ids_ptr: u64, topk: usize) -> Result<CudaSlice<f32>> {
+        if let Some(out) = self.grouped_window(cache, q, ids_ptr, topk)? {
+            return Ok(out);
+        }
         let (batch, input_dim1, k) = (q.batch, q.input_dim1, q.k);
         let k_padded = k.div_ceil(MATRIX_ROW_PADDING) * MATRIX_ROW_PADDING;
         let xq = &q.xq;
