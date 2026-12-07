@@ -159,8 +159,8 @@ mod fused {
         Ok(Some(y))
     }
 
-    /// Fewest rows whose matvec runs on tensor-core MMQ (stream-k over the long K); fewer stay on the matvec kernels.
-    const MATVEC_MMQ_MIN_ROWS: usize = 4;
+    /// Fewest rows whose matvec runs on the int8 MMA rows kernel; fewer stay on the matvec kernels.
+    const MATVEC_MMQ_MIN_ROWS: usize = 3;
 
     /// Most rows the `titan_q8_0_matvec_r*` kernels take.
     const MATVEC_ROWS: usize = 8;
@@ -191,7 +191,8 @@ mod fused {
         }
         let d = dev(&x)?;
         if rows >= MATVEC_MMQ_MIN_ROWS {
-            let y = mistralrs_quant::mmq_plain(w, &x.reshape((rows, k))?)?.to_dtype(DType::F32)?;
+            let q8 = mistralrs_quant::mmvq_rows::quantize_rows(&x.reshape((rows, k))?)?;
+            let y = mistralrs_quant::mmvq_rows::q8_0_mma_rows(w, &q8)?.to_dtype(DType::F32)?;
             let mut dims = x.dims().to_vec();
             *dims.last_mut().expect("rank > 0") = n;
             return Ok(Some(y.reshape(dims)?));

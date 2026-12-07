@@ -2031,6 +2031,15 @@ const VERIFY_MMQ_MAX_ROWS: usize = 64;
 /// Fewest rows that take tensor-core MMQ: the row-exact DP4A kernels are issue-bound, their time grows with each row.
 const VERIFY_MMQ_MIN_ROWS: usize = 4;
 
+/// Fewest rows a Q8_0 weight multiplies on the int8 MMA rows kernel (one weight read for every row).
+const VERIFY_MMA_MIN_ROWS: usize = 3;
+
+fn q8_0_mma_ok(q: &candle_core::quantized::QTensor, rows: usize) -> bool {
+    q.dtype() == GgmlDType::Q8_0
+        && (VERIFY_MMA_MIN_ROWS..=mistralrs_quant::mmvq_rows::MAX_ROWS).contains(&rows)
+        && q.shape().dims().last().is_some_and(|&k| k % mistralrs_quant::mmvq_rows::MMA_K_MULTIPLE == 0)
+}
+
 /// A KV cache split between the GPU and host RAM (`TITAN_KV_SPILL`) attends without per-key selection.
 fn qsa_unsupported() -> bool {
     crate::titan_hostkv::enabled() && crate::kv_cache::kv_spill()
@@ -2174,14 +2183,19 @@ fn lin_rows_q8(ws: &[&Arc<dyn QuantMethod>], x: &Tensor, narrow: bool) -> Result
                 })
             })
             .collect();
-        let rows_kernel = rows > 1 && rows <= mistralrs_quant::mmvq_rows::MAX_ROWS && (rows < VERIFY_MMQ_MIN_ROWS || !narrow);
+        let mma = qs.as_ref().is_some_and(|qs| qs.iter().all(|q| q8_0_mma_ok(q, rows)));
+        let rows_kernel = rows > 1 && rows <= mistralrs_quant::mmvq_rows::MAX_ROWS && (rows < VERIFY_MMQ_MIN_ROWS || !narrow || mma);
         if let (true, Some(qs)) = (rows_kernel, qs) {
             let narrowed = narrow_matvec(x).filter(|_| narrow);
             let q8 = mistralrs_quant::mmvq_rows::quantize_rows(narrowed.as_ref().unwrap_or(x))?;
             return qs
                 .iter()
                 .map(|q| {
-                    let y = mistralrs_quant::mmvq_rows::plain_rows_q8(q, &q8)?;
+                    let y = if mma {
+                        mistralrs_quant::mmvq_rows::q8_0_mma_rows(q, &q8)?
+                    } else {
+                        mistralrs_quant::mmvq_rows::plain_rows_q8(q, &q8)?
+                    };
                     if narrowed.is_some() { y.to_dtype(x.dtype()) } else { Ok(y) }
                 })
                 .collect::<Result<Vec<_>>>()
@@ -2266,6 +2280,14 @@ fn lin_rows_as(w: &Arc<dyn QuantMethod>, x: &Tensor, narrow: bool) -> Result<Ten
         return w.forward(x);
     }
     #[cfg(feature = "cuda")]
+    #[cfg(feature = "cuda")]
+    if !w.has_bias() {
+        if let Some(q) = w.get_qtensor().filter(|q| q.device().is_cuda() && q8_0_mma_ok(q, rows) && mistralrs_quant::mmvq_rows::supports(q, x)) {
+            let xn = narrow_matvec(x).filter(|_| narrow).unwrap_or_else(|| x.clone());
+            let y = mistralrs_quant::mmvq_rows::q8_0_mma_rows(&q, &mistralrs_quant::mmvq_rows::quantize_rows(&xn)?)?;
+            return y.to_dtype(x.dtype());
+        }
+    }
     if narrow && rows >= VERIFY_MMQ_MIN_ROWS && rows <= VERIFY_MMQ_MAX_ROWS && !w.has_bias() {
         if let Some(q) = w.get_qtensor().filter(|q| q.device().is_cuda() && mistralrs_quant::supports_mmq(q.dtype())) {
             let xn = narrow_matvec(x).unwrap_or_else(|| x.clone()).reshape((rows, k))?;
